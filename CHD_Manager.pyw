@@ -8637,23 +8637,67 @@ def build_nup(pkgs, dest, prog=None, stopped=lambda: False, level=3, compress=Tr
     """Packages (from nup_bundle, ids from nup_resolve) -> a .nup: the game, its updates, its extra content, each package with its own tree of files.
     Writes the files first, then the table, then the superblock. compress=False stores every file as it is (codec 0), so a reader can take any part of
     any file straight from the NUP, with no decompressing from the start of the file; the spec allows a NUP that has only such files."""
+    has_base = any(x["kind"] == 0 for x in pkgs)
+    plan = []
+    for x in pkgs:
+        npdm = Path(x["root"]) / "exefs" / "main.npdm"                # each package's main.npdm goes in its meta block
+        nb = npdm.read_bytes() if npdm.is_file() and npdm.stat().st_size < 1 << 20 else None
+        plan.append({"tid": x["tid"], "version": x["version"], "kind": x["kind"], "flags": 1 if (x["kind"] == 1 and not has_base) else 0,
+                     "meta": None if nb is None else struct.pack("<HHI", 1, 0, len(nb)) + nb,
+                     "files": [(parts, size, ("path", fp)) for parts, fp, size in nup_tree(x["root"])]})
+    if not any(x["files"] for x in plan):
+        raise UnpackError("the folder has no files in it")
+    nup_write(plan, dest, prog, stopped, level, compress)
+
+
+def _nup_chunks(src, size, n, stopped):
+    """The bytes of one file to be written into a NUP, in pieces of n: from a file on disk ('path', file) or through a reader ('reader', read, offset)."""
+    if src[0] == "path":
+        with open(src[1], "rb") as f:
+            while True:
+                if stopped():
+                    raise UnpackError("stopped")
+                b = f.read(n)
+                if not b:
+                    break
+                yield b
+        return
+    _kind, rd, rel = src
+    done = 0
+    while done < size:
+        if stopped():
+            raise UnpackError("stopped")
+        b = rd(rel + done, min(n, size - done))
+        if not b:
+            raise UnpackError("the game's data is cut short")
+        done += len(b)
+        yield b
+
+
+def nup_write(plan, dest, prog=None, stopped=lambda: False, level=3, compress=True):
+    """Writes a .nup from a plan: one dict per package, in order, with 'tid', 'version', 'kind', 'flags' (bit 0: standalone update), 'meta' (the meta block's
+    bytes, or None), 'files' [(path parts, size, source)], and optionally 'dirs' (folders to keep even when empty) and 'exefs' / 'romfs' (the path of that
+    folder in the package; default ('exefs',) / ('romfs',), None for none). A source is ('path', file), ('reader', read, offset), or ('extent', open source
+    NUP file, its file record) for a file copied from another NUP exactly as it is stored there (same compression, same checksum).
+    Writes the files first, then the table, then the superblock."""
     import hashlib
     z = _zstd() if compress else None
-    allf = []                                                # (package number, path parts, file, size)
-    for pi, x in enumerate(pkgs):
-        for parts, fp, size in nup_tree(x["root"]):
-            allf.append((pi, parts, fp, size))
-    if not allf:
-        raise UnpackError("the folder has no files in it")
+    allf = [(pi, parts, src, size) for pi, x in enumerate(plan) for parts, size, src in x["files"]]   # (package number, path parts, source, size)
     dirs = {}
-    for pi, x in enumerate(pkgs):
+    for pi, x in enumerate(plan):
         dirs[(pi,)] = {"name": "", "dirs": set(), "files": []}
-    for pi, parts, fp, size in allf:
-        for k in range(1, len(parts)):
+
+    def add_dir(pi, parts):
+        for k in range(1, len(parts) + 1):
             key = (pi,) + parts[:k]
             if key not in dirs:
                 dirs[key] = {"name": parts[k - 1], "dirs": set(), "files": []}
                 dirs[key[:-1]]["dirs"].add(key)
+    for pi, x in enumerate(plan):
+        for parts in x.get("dirs", ()):
+            add_dir(pi, tuple(parts))
+    for pi, parts, src, size in allf:
+        add_dir(pi, parts[:-1])
         dirs[(pi,) + parts[:-1]]["files"].append((pi,) + parts)
     order = sorted(dirs, key=lambda k: (k[0], len(k), [s.encode() for s in k[1:]]))
     dix = {k: i for i, k in enumerate(order)}
@@ -8675,9 +8719,8 @@ def build_nup(pkgs, dest, prog=None, stopped=lambda: False, level=3, compress=Tr
         no, nl = intern(d["name"])
         dir_rec.append([no, nl, len(children), len(kids)])
         children += [i for _n, i in kids]
-    file_names = [intern(parts[-1]) for _pi, parts, _fp, _sz in allf]
-    has_base = any(x["kind"] == 0 for x in pkgs)
-    npk = len(pkgs)
+    file_names = [intern(parts[-1]) for _pi, parts, _src, _sz in allf]
+    npk = len(plan)
     pkg_off = 0x30
     dir_off = pkg_off + 0x40 * npk
     file_off = dir_off + 0x18 * nd
@@ -8688,39 +8731,59 @@ def build_nup(pkgs, dest, prog=None, stopped=lambda: False, level=3, compress=Tr
     toc_size = pool_off + pool_size
     blob_off = 0x80 + toc_size
     blob_off += -blob_off % 16
-    uuid = hashlib.sha256(b"".join(struct.pack("<QIB", x["tid"], x["version"], x["kind"]) for x in pkgs)).digest()[:16]
+    uuid = hashlib.sha256(b"".join(struct.pack("<QIB", x["tid"], x["version"], x["kind"]) for x in plan)).digest()[:16]
     ext = [None] * nf
     metas = []
     with open(dest, "wb") as out:
         out.seek(blob_off)
-        for x in pkgs:                                       # each package's main.npdm goes in its meta block
-            npdm = Path(x["root"]) / "exefs" / "main.npdm"
-            if npdm.is_file() and npdm.stat().st_size < 1 << 20:
-                nb = npdm.read_bytes()
-                metas.append((out.tell(), 8 + len(nb)))
-                out.write(struct.pack("<HHI", 1, 0, len(nb)) + nb)
+        for x in plan:                                       # each package's meta block (a game's or update's main.npdm)
+            if x.get("meta"):
+                metas.append((out.tell(), len(x["meta"])))
+                out.write(x["meta"])
                 out.write(bytes(-out.tell() % 16))
             else:
                 metas.append((0, 0))
         total, done = max(1, sum(f[3] for f in allf)), 0
         cctx = z.ZstdCompressor(level=level) if compress else None
         size_n, shared = {}, {}                              # files of equal content share one extent (spec 3.6): found by size first, so only possible twins are read twice
-        for _pi, _parts, _fp, sz in allf:
-            size_n[sz] = size_n.get(sz, 0) + 1
-        for i, (pi, parts, fp, size) in enumerate(allf):
+        copied = {}                                          # extents copied from another NUP: one that was shared there is shared here too
+        for _pi, _parts, src, sz in allf:
+            if src[0] != "extent":
+                size_n[sz] = size_n.get(sz, 0) + 1
+        for i, (pi, parts, src, size) in enumerate(allf):
             if size == 0:
                 ext[i] = (0, 0, hashlib.sha256(b"").digest(), 0)
                 continue
-            if size_n[size] > 1:
-                dh = hashlib.sha256()
-                with open(fp, "rb") as f:
-                    while True:
+            if src[0] == "extent":                           # copied as it is stored: same bytes, same compression, same checksum
+                _k, sf, rec = src
+                key = (id(sf), rec["off"], rec["esize"])
+                if key not in copied:
+                    start = out.tell()
+                    sf.seek(rec["off"])
+                    left = rec["esize"]
+                    while left > 0:
                         if stopped():
                             raise UnpackError("stopped")
-                        b = f.read(1 << 22)
+                        b = sf.read(min(1 << 22, left))
                         if not b:
-                            break
-                        dh.update(b)
+                            raise UnpackError("the NUP it is copied from is cut short")
+                        out.write(b)
+                        left -= len(b)
+                        if prog:
+                            prog(min(1.0, (done + size * (1 - left / rec["esize"])) / total))
+                    out.write(bytes(-out.tell() % 16))
+                    copied[key] = (start, rec["esize"], rec["codec"])
+                    shared.setdefault((bytes(rec["sha"]), size), copied[key])
+                start, csize, codec = copied[key]
+                ext[i] = (start, csize, bytes(rec["sha"]), codec)
+                done += size
+                if prog:
+                    prog(done / total)
+                continue
+            if size_n[size] > 1:
+                dh = hashlib.sha256()
+                for b in _nup_chunks(src, size, 1 << 22, stopped):
+                    dh.update(b)
                 twin = shared.get((dh.digest(), size))
                 if twin:
                     ext[i] = (twin[0], twin[1], dh.digest(), twin[2])
@@ -8732,18 +8795,16 @@ def build_nup(pkgs, dest, prog=None, stopped=lambda: False, level=3, compress=Tr
             h = hashlib.sha256()
             raw_only = not compress or size > NUP_RAW_OVER                  # big files are stored as they are: Eglantine unpacks big compressed ones into a temp folder it may not have made
             co = None if raw_only else cctx.compressobj(size=size)
-            with open(fp, "rb") as f:
-                while True:
-                    if stopped():
-                        raise UnpackError("stopped")
-                    b = f.read(1 << 20)
-                    if not b:
-                        break
-                    h.update(b)
-                    out.write(b if raw_only else co.compress(b))
-                    done += len(b)
-                    if prog:
-                        prog(done / total)
+            got = 0
+            for b in _nup_chunks(src, size, 1 << 20, stopped):
+                h.update(b)
+                out.write(b if raw_only else co.compress(b))
+                done += len(b)
+                got += len(b)
+                if prog:
+                    prog(done / total)
+            if got != size:
+                raise UnpackError(f"{parts[-1]} changed size while it was being packed")
             if co is not None:
                 out.write(co.flush())
             csize = out.tell() - start
@@ -8751,25 +8812,22 @@ def build_nup(pkgs, dest, prog=None, stopped=lambda: False, level=3, compress=Tr
             if not raw_only and csize >= size:                                # no gain: store it as it is
                 out.seek(start)
                 out.truncate()
-                with open(fp, "rb") as f:
-                    while True:
-                        b = f.read(1 << 22)
-                        if not b:
-                            break
-                        out.write(b)
+                for b in _nup_chunks(src, size, 1 << 22, stopped):
+                    out.write(b)
                 csize, codec = size, 0
             out.write(bytes(-out.tell() % 16))
             ext[i] = (start, csize, h.digest(), codec)
             shared[(h.digest(), size)] = (start, csize, codec)
         toc = bytearray()
         toc += b"TOC\x01" + struct.pack("<IQQQQQ", npk, nd, nf, pool_off, pool_size, 0)
-        for pi, x in enumerate(pkgs):
-            standalone = 1 if (x["kind"] == 1 and not has_base) else 0
-            toc += struct.pack("<QIIIIBBHI", x["tid"], dix[(pi,)], dix.get((pi, "exefs"), 0xFFFFFFFF), dix.get((pi, "romfs"), 0xFFFFFFFF),
-                               x["version"], x["kind"], standalone, 0, 0) + struct.pack("<QI", metas[pi][0], metas[pi][1]) + bytes(20)
+        for pi, x in enumerate(plan):
+            sub = {k: x.get(k, (k,)) for k in ("exefs", "romfs")}
+            sub = {k: (dix.get((pi,) + tuple(v), 0xFFFFFFFF) if v is not None else 0xFFFFFFFF) for k, v in sub.items()}
+            toc += struct.pack("<QIIIIBBHI", x["tid"], dix[(pi,)], sub["exefs"], sub["romfs"],
+                               x["version"], x["kind"], x.get("flags", 0) & 1, 0, 0) + struct.pack("<QI", metas[pi][0], metas[pi][1]) + bytes(20)
         for no, nl, fc, cc in dir_rec:
             toc += struct.pack("<IIIIQ", no, nl, fc, cc, 0)
-        for (pi, parts, fp, size), (no, nl), (eo, es, sh, codec) in zip(allf, file_names, ext):
+        for (pi, parts, src, size), (no, nl), (eo, es, sh, codec) in zip(allf, file_names, ext):
             toc += struct.pack("<IIQQQ", no, nl, size, eo, es) + sh + struct.pack("<BBH", codec, 0, 0) + bytes(12)
         for c in children:
             toc += struct.pack("<I", c)
@@ -8821,7 +8879,7 @@ def nup_open(path):
             r = toc[0x30 + 0x40 * i:0x70 + 0x40 * i]
             tid, root, exe, rom, ver, kind, pf = struct.unpack("<QIIIIBB", r[:0x1A])
             mo, ms = struct.unpack("<QI", r[0x20:0x2C])
-            pk.append({"title_id": tid, "root": root, "version": ver, "kind": kind, "flags": pf, "meta": (mo, ms)})
+            pk.append({"title_id": tid, "root": root, "exefs": exe, "romfs": rom, "version": ver, "kind": kind, "flags": pf, "meta": (mo, ms)})
         d0 = 0x30 + 0x40 * npk
         dirs = [struct.unpack("<IIII", toc[d0 + 0x18 * i:d0 + 0x18 * i + 16]) for i in range(nd)]
         f0 = d0 + 0x18 * nd
@@ -8876,14 +8934,14 @@ def nup_open(path):
             raise UnpackError(f"{fl['name']} in this NUP file is damaged (its checksum doesn't match)")
 
     def tree(pi):
-        """[(path parts, is_file, file index or None)] of one package."""
+        """[(path parts, is_file, file index, or the folder's own index for a folder)] of one package."""
         out_ = []
 
         def walk(d, prefix):
             first, cnt = dirs[d][2], dirs[d][3]
             for c in children[first:first + cnt]:
                 if c < nd:
-                    out_.append((prefix + (dnames[c],), False, None))
+                    out_.append((prefix + (dnames[c],), False, c))
                     walk(c, prefix + (dnames[c],))
                 else:
                     out_.append((prefix + (files[c - nd]["name"],), True, c - nd))
