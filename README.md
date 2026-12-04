@@ -31,6 +31,8 @@ Everything in this section is by Xarishark and is not in the original project. T
 
 - **Switch games to a game folder:** the game's `exefs` and `romfs` with its newest update merged in, and its DLC in folders of its own beside it. This is the layout emulators and static recompilations read; PrimeRecomp, for one, only takes this.
 - **Switch games to NUP (experimental):** the base game, its newest update merged into the game's files, and its DLC, in one file. A file that is the same in the game and in its update is stored once. NUP works for Switch 1 games too, not only Switch 2. **NUP, uncompressed** stores every file as it is, so a program can read any part of a file straight from the NUP without unpacking it first; the file is bigger.
+- **DLC added to a NUP you already have (experimental):** drop the NUP and the DLC's NSP (or XCI) together, in either order, and they become one item that makes a new NUP with the DLC added. The NUP's own files are copied exactly as they are stored, so nothing in it is unpacked or packed again; only the DLC is packed. DLC that is already in the NUP is replaced by the one added.
+- **Decrypted NSPs** (a decrypted dump, whose files need no keys to read) are read without `keys`.
 - **Games stored compressed inside the package** (Echoes of Wisdom, Mario Party Jamboree and others) unpack fully, and every block is checked against the hashes the package stores.
 - **Collections** such as Super Mario 3D All-Stars come out with each program in its own folder.
 - **Games that keep part of their files in another package** (a sparse layout) are refused with a plain explanation, instead of giving a broken result.
@@ -88,7 +90,7 @@ Each file in the list has an **Action** drop-down; it only offers what can work 
 | **PS3: ISO, game folder, split pieces** | Folder to ISO and back; `.iso.0`/`.66600` pieces are joined | yes | yes |
 | **PS3: `.pkg`** | Unpacked to a game folder; a game folder packed into a package | yes | yes |
 | **Switch: NSP, XCI** | Package to cartridge image and back; one NSP per title; bundles with the newest update and DLC; unpacked to a game folder (`exefs` and `romfs`, the newest update merged in, DLC beside it) for emulators and recomps | yes | yes |
-| **Switch / Switch 2: NUP** | Game folder (base, updates, DLC) to NUP and back; an NSP or XCI to NUP (the base game, the newest update merged into it, and DLC; needs your `keys`; files that are the same in the game and its update are stored once). Compressed (zstd) or uncompressed. Experimental | yes | yes |
+| **Switch / Switch 2: NUP** | Game folder (base, updates, DLC) to NUP and back; an NSP or XCI to NUP (the base game, the newest update merged into it, and DLC; needs your `keys`; files that are the same in the game and its update are stored once). DLC from an NSP or XCI added to an existing NUP. Compressed (zstd) or uncompressed. Experimental | yes | yes |
 | **3DS: `.zcci`, `.zcxi`, `.z3dsx`** | Azahar's compressed 3DS files | yes | yes |
 | **3DS: `.3ds`/`.cci`, `.cia`** | Cartridge dump to CIA, and CIA back to a `.3ds`, for decrypted games | yes | yes |
 | **N64: `.z64`, `.v64`, `.n64`** | The same ROM in its three byte orders; only reordered, nothing else changes. Also a check of the ROM's header checksums | yes | yes |
@@ -166,7 +168,7 @@ The program contains **no keys, no firmware, no BIOS files, no games and no decr
 - **Wii discs to RVZ/WIA/WBFS:** your own copy of Dolphin (the program runs its `DolphinTool.exe`) or your own Wii key (a text file in the `keys` folder, or pasted in the setup window).
 - **PlayStation 3 packages (`.pkg`):** point *Settings, Formats, PlayStation 3* at your own `rpcs3.exe`, or paste your own package key.
 - **Switch packages that carry a ticket:** your own `keys` (choose the file or paste it). Games without a ticket, and XCI to NSP, need no keys.
-- **Switch games to a NUP or a game folder:** always your own `keys`, ticket or not, because every Switch game's files are encrypted.
+- **Switch games to a NUP or a game folder:** always your own `keys`, ticket or not, because every Switch game's files are encrypted. A decrypted NSP needs none, and neither does adding a decrypted DLC to a NUP.
 - **Nintendo 3DS:** nothing is decrypted. A `.3ds` or CIA must already be decrypted, and the program refuses encrypted ones and says so. Nothing from Nintendo, including certificates, is embedded in the files it builds.
 
 The program stores the keys you give it in `chd_manager_settings.json` next to it, so **don't share that file**. It is never part of the release zip.
@@ -250,6 +252,7 @@ Everything below was run on Windows 11 with chdman 0.289 unless it says otherwis
 | Switch 2 folder to NUP (base + update, a 6.5 GB game) | Eglantine, a Switch 2 emulator build | Loaded and played |
 | Switch NSP with a ticket to NUP (four base games, the largest 7.2 GB with 4,678 files) | None: read back and checked only | Unpacked with keys, every file read back against its checksum; the files look right (a GBA ROM header and the exefs `NSO0` mark) |
 | Switch NSP + its update NSP (+ DLC) to NUP (three games: updates of 25 MB, 160 MB and 454 MB; one with two DLC) | None: checked against the hashes stored in the files | The update's patch is merged into the game's files and the result matches every checksum stored in the update; the game's and the DLC's files match theirs; the NUP reads back; an update for the wrong game is refused |
+| Switch 2 NUP (base + update, 6.5 GB) + a decrypted DLC NSP to one NUP | None: read back and checked only | Made in 51 s; the NUP's own files were copied byte for byte (every one's stored bytes and checksum unchanged), the five exefs files still match the hashes the game's recompilation expects, and the DLC is a package of its own. Dropped in both orders and in two separate drops (tried with a small test NUP), the two files became one item each time |
 | Switch NSP to game folder (`exefs` and `romfs`): Metroid Prime Remastered 1.0.0 | PrimeRecomp 0.0.11, a static recompilation that only takes the extracted folder | Its setup recompiled the game from the folder (172 s); the game started, served all 341 `romfs` files, built the 1,016 shaders it ships with and played its intro video at 60 fps |
 | N64: `.n64`-named files that are really in `.v64` order, converted to `.z64` (Army Men: Sarge's Heroes, Turok: Rage Wars) | Rosalie's Mupen GUI 0.9.1 | Both play |
 | N64: a fan English translation (AI Shougi 3) and a ROM hack (Crash Bandicoot 64), each converted from `.z64` to `.v64` and to `.n64` | Rosalie's Mupen GUI 0.9.1 | All four converted files play |

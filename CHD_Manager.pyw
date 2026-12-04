@@ -4492,6 +4492,9 @@ class Job:
         self.xbox = False              # an ISO that is an Xbox 360 disc image
         self.ps3 = False               # a PlayStation 3 disc image (an ISO), or a PS3 game folder (container 'ps3folder')
         self.nsps = []                 # a Switch package (container 'swnsp'): its info, with the game's updates and extra content added to it
+        self.nup_tid = 0               # a NUP (container 'nup'): the game it is for (its base game's title id)
+        self.nup_raw_only = False      # every file in it is stored uncompressed
+        self.nup_dlc = []              # Switch packages of extra content for that game, to be added to it (nsp_info dicts)
         self.pkgs = []                 # a PS3 package (container 'ps3pkg'): its header info, with the game's other packages (updates) added to it
         self.split_stem = ""           # a PS3 image kept in pieces (container 'ps3parts'): its name without '.iso' and the piece number
         self.ps3_info = {}             # its game ID, title, region and whether its protected parts are still encrypted
@@ -4609,7 +4612,9 @@ class Job:
             return [("folder", target_label("folder"))]
         if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it (experimental)
             return [(k, target_label(k)) for k in ("nup", "nup_raw")]
-        if self.container == "nup":                 # a NUP: the folder it holds
+        if self.container == "nup":                 # a NUP: the folder it holds; with extra content added to the item, a new NUP that has it too
+            if self.nup_dlc:
+                return [(k, target_label(k)) for k in (("nup_raw", "nup") if self.nup_raw_only else ("nup", "nup_raw"))]
             return [("folder", target_label("folder"))]
         if self.container in ("swnsp", "swxci"):    # Switch files: one cartridge image or package of everything, one package per title, a NUP, or the game's own files
             titles = [t for i in self.nsps for t in i["titles"]]
@@ -4899,10 +4904,14 @@ class Job:
                 raise ValueError(str(e)) from None
             close()
             self.container, self.platform, self.types = "nup", nup_file_console(p) or "Switch / Switch 2", ["MODE1"]     # the NUP header itself doesn't say; its main.npdm does
+            base = next((x for x in pk if x["kind"] == 0 and x["title_id"]), None)
+            upd = next((x for x in pk if x["kind"] == 1 and x["title_id"]), None)
+            self.nup_tid = base["title_id"] if base else (upd["title_id"] & ~0xFFF) if upd else 0     # an update's id is its game's plus 0x800
+            self.nup_raw_only = all(x["codec"] == 0 for x in nfiles)
             self.zar_raw = sum(x["size"] for x in nfiles)
             self.size, self.src_files = p.stat().st_size, [p]
             self.auto_type = "DVD"
-            self.reason = f"NUP file ({', '.join(NUP_KINDS.get(x['kind'], 'package') for x in pk)}; {len(nfiles)} files)"
+            self.reason = self.nup_reason = f"NUP file ({', '.join(NUP_KINDS.get(x['kind'], 'package') for x in pk)}; {len(nfiles)} files)"
             return
         if p.is_dir() and psn_folder_info(p) is not None:     # a PSN game as RPCS3 keeps it (PARAM.SFO and USRDIR): can become a package for RPCS3
             ents = ps3_folder_source(p, True)[0]
@@ -5115,8 +5124,28 @@ class Job:
         self.reason = sw_reason(self.nsps)
         self._raw = None
 
+    def sw_addon_base(self):
+        """For a Switch package that holds only extra content, all for one game: that game's title id; else 0 (also when its titles can't be told
+        apart, which needs keys for an encrypted package)."""
+        if self.container not in ("swnsp", "swxci") or self.archive:
+            return 0
+        ts = [t for i in self.nsps for t in i["titles"]]
+        bases = {t["base"] for t in ts}
+        return bases.pop() if ts and all(t["kind"] == "dlc" for t in ts) and len(bases) == 1 else 0
+
+    def add_nup_dlc(self, other):
+        """A Switch package of extra content for this NUP's game joins this item: converting it then makes a new NUP that holds that content too."""
+        self.nup_dlc += other.nsps
+        self.src_files = [self.src_files[0]] + [i["path"] for i in self.nup_dlc]
+        self.size = self.path.stat().st_size + sum(i["size"] for i in self.nup_dlc)
+        n = sum(1 for i in self.nup_dlc for t in i["titles"])
+        self.reason = f"{self.nup_reason} + {n} extra content to add"
+        self._raw = None
+        if self.target not in [k for k, _ in self.available_targets()]:
+            self.set_target(self.default_target())
+
     def row(self):
-        name = self.path.name + (f"  (+{len(self.src_files) - 1} more)" if self.container in ("ps3parts", "ps3pkg", "swnsp") and len(self.src_files) > 1 else "")
+        name = self.path.name + (f"  (+{len(self.src_files) - 1} more)" if self.container in ("ps3parts", "ps3pkg", "swnsp", "nup") and len(self.src_files) > 1 else "")
         return (name, self.action_label(), self.platform, self.type_label(),
                 fmt_size(self.size), self.status, self.result, str(self.path.parent))
 
@@ -7985,30 +8014,50 @@ def sw_tik(data):
     return bytes(data[b + 0x160:b + 0x170]), bytes(data[b + 0x40:b + 0x50]), data[b + 0x145], data[b + 0x141]
 
 
+def sw_nca_plain(f, off):
+    """True for an NCA whose header is already decrypted (a decrypted dump): it reads 'NCA3' or 'NCA2' as it is, and needs no header key."""
+    f.seek(off + 0x200)
+    return f.read(4) in (b"NCA3", b"NCA2")
+
+
 def sw_nca_head(f, off, keys):
-    """An NCA's header opened with the user's header key -> a dict, and the decrypted 0xC00 bytes."""
+    """An NCA's header opened with the user's header key -> a dict, and the decrypted 0xC00 bytes. A header that is already decrypted is taken as it is
+    (no keys needed); 'plain' in the dict says so."""
     f.seek(off)
     raw = f.read(NCA_HEAD)
     if len(raw) < NCA_HEAD:
         raise ValueError("an NCA file is cut short")
-    sw_need(keys, "header_key")
-    h = sw_xts(keys["header_key"], raw)
+    plain = raw[0x200:0x204] in (b"NCA3", b"NCA2")
+    if plain:
+        h = raw
+    else:
+        sw_need(keys, "header_key")
+        h = sw_xts(keys["header_key"], raw)
     if h[0x200:0x204] not in (b"NCA3", b"NCA2"):
         raise SwitchKeyError("that header key doesn't open this game (its files came out as nonsense). Check the keys are complete and recent enough")
     gen = max(h[0x206], h[0x220])
     return {"dist": h[0x204], "ctype": h[0x205], "gen": gen, "slot": h[0x207], "size": struct.unpack("<Q", h[0x208:0x210])[0],
-            "tid": struct.unpack("<Q", h[0x210:0x218])[0], "rights": bytes(h[0x230:0x240]), "titlekey": any(h[0x230:0x240])}, h
+            "tid": struct.unpack("<Q", h[0x210:0x218])[0], "rights": bytes(h[0x230:0x240]), "titlekey": any(h[0x230:0x240]), "plain": plain}, h
+
+
+def sw_nca_unencrypted(h):
+    """True when none of an NCA's sections is encrypted (each one used is stored as it is, crypt type 1), as in a decrypted dump."""
+    spans = [struct.unpack("<II", h[0x240 + 0x10 * idx:0x248 + 0x10 * idx]) for idx in range(4)]
+    used = [idx for idx, (start, end) in enumerate(spans) if end > start]
+    return bool(used) and all(h[0x400 + 0x200 * idx + 4] == 1 for idx in used)
 
 
 def sw_section_read(f, nca_off, h, idx, key, rel, n):
     """n bytes at `rel` inside section `idx` of an NCA, opened with the section's AES-CTR key (None if it isn't an AES-CTR section)."""
     start = struct.unpack("<I", h[0x240 + 0x10 * idx:0x244 + 0x10 * idx])[0] * 0x200
     fs = h[0x400 + 0x200 * idx:0x600 + 0x200 * idx]
-    if fs[4] != 3 or not start:
+    if fs[4] not in (1, 3) or not start:
         return None
     ab = start + rel
     f.seek(nca_off + ab)
     raw = f.read(n)
+    if fs[4] == 1:                                                       # stored as it is (a decrypted dump)
+        return raw
     iv = bytes(fs[0x140:0x148][::-1]) + bytes(8)
     return _xor(raw, ctr_keystream(aes_ecb(key), iv, ab, len(raw)))
 
@@ -8037,7 +8086,9 @@ def sw_check_key(f, off, h, key):
 
 
 def sw_content_key(f, off, hd, h, keys, tiks):
-    """The AES key that opens this NCA's data: the title key from its ticket, or the key from its own key area."""
+    """The AES key that opens this NCA's data: the title key from its ticket, or the key from its own key area. None for a decrypted NCA (nothing to open)."""
+    if hd.get("plain") and sw_nca_unencrypted(h):
+        return None
     if hd["titlekey"]:
         t = tiks.get(hd["rights"])
         if t is None:
@@ -8112,7 +8163,7 @@ def nsp_info(path, keys=None):
         info["version"] = fver
         pseudo = {"kind": "", "tid": 0, "base": 0, "version": fver, "type": 0, "ncas": list(ncas), "rights": set(tiks) - {None}, "gen_idx": None, "key_idx": None}
         info["titles"] = [pseudo]
-        if keys and "header_key" in keys:
+        if (keys and "header_key" in keys) or any(sw_nca_plain(f, o) for _nm, o, _sz in ncas):    # a decrypted package tells what it holds without keys
             info["gen_idx"], info["key_idx"] = -1, -1
             heads, titles = {}, []
             for nm, o, sz in ncas:
@@ -8615,23 +8666,67 @@ def build_nup(pkgs, dest, prog=None, stopped=lambda: False, level=3, compress=Tr
     """Packages (from nup_bundle, ids from nup_resolve) -> a .nup: the game, its updates, its extra content, each package with its own tree of files.
     Writes the files first, then the table, then the superblock. compress=False stores every file as it is (codec 0), so a reader can take any part of
     any file straight from the NUP, with no decompressing from the start of the file; the spec allows a NUP that has only such files."""
+    has_base = any(x["kind"] == 0 for x in pkgs)
+    plan = []
+    for x in pkgs:
+        npdm = Path(x["root"]) / "exefs" / "main.npdm"                # each package's main.npdm goes in its meta block
+        nb = npdm.read_bytes() if npdm.is_file() and npdm.stat().st_size < 1 << 20 else None
+        plan.append({"tid": x["tid"], "version": x["version"], "kind": x["kind"], "flags": 1 if (x["kind"] == 1 and not has_base) else 0,
+                     "meta": None if nb is None else struct.pack("<HHI", 1, 0, len(nb)) + nb,
+                     "files": [(parts, size, ("path", fp)) for parts, fp, size in nup_tree(x["root"])]})
+    if not any(x["files"] for x in plan):
+        raise UnpackError("the folder has no files in it")
+    nup_write(plan, dest, prog, stopped, level, compress)
+
+
+def _nup_chunks(src, size, n, stopped):
+    """The bytes of one file to be written into a NUP, in pieces of n: from a file on disk ('path', file) or through a reader ('reader', read, offset)."""
+    if src[0] == "path":
+        with open(src[1], "rb") as f:
+            while True:
+                if stopped():
+                    raise UnpackError("stopped")
+                b = f.read(n)
+                if not b:
+                    break
+                yield b
+        return
+    _kind, rd, rel = src
+    done = 0
+    while done < size:
+        if stopped():
+            raise UnpackError("stopped")
+        b = rd(rel + done, min(n, size - done))
+        if not b:
+            raise UnpackError("the game's data is cut short")
+        done += len(b)
+        yield b
+
+
+def nup_write(plan, dest, prog=None, stopped=lambda: False, level=3, compress=True):
+    """Writes a .nup from a plan: one dict per package, in order, with 'tid', 'version', 'kind', 'flags' (bit 0: standalone update), 'meta' (the meta block's
+    bytes, or None), 'files' [(path parts, size, source)], and optionally 'dirs' (folders to keep even when empty) and 'exefs' / 'romfs' (the path of that
+    folder in the package; default ('exefs',) / ('romfs',), None for none). A source is ('path', file), ('reader', read, offset), or ('extent', open source
+    NUP file, its file record) for a file copied from another NUP exactly as it is stored there (same compression, same checksum).
+    Writes the files first, then the table, then the superblock."""
     import hashlib
     z = _zstd() if compress else None
-    allf = []                                                # (package number, path parts, file, size)
-    for pi, x in enumerate(pkgs):
-        for parts, fp, size in nup_tree(x["root"]):
-            allf.append((pi, parts, fp, size))
-    if not allf:
-        raise UnpackError("the folder has no files in it")
+    allf = [(pi, parts, src, size) for pi, x in enumerate(plan) for parts, size, src in x["files"]]   # (package number, path parts, source, size)
     dirs = {}
-    for pi, x in enumerate(pkgs):
+    for pi, x in enumerate(plan):
         dirs[(pi,)] = {"name": "", "dirs": set(), "files": []}
-    for pi, parts, fp, size in allf:
-        for k in range(1, len(parts)):
+
+    def add_dir(pi, parts):
+        for k in range(1, len(parts) + 1):
             key = (pi,) + parts[:k]
             if key not in dirs:
                 dirs[key] = {"name": parts[k - 1], "dirs": set(), "files": []}
                 dirs[key[:-1]]["dirs"].add(key)
+    for pi, x in enumerate(plan):
+        for parts in x.get("dirs", ()):
+            add_dir(pi, tuple(parts))
+    for pi, parts, src, size in allf:
+        add_dir(pi, parts[:-1])
         dirs[(pi,) + parts[:-1]]["files"].append((pi,) + parts)
     order = sorted(dirs, key=lambda k: (k[0], len(k), [s.encode() for s in k[1:]]))
     dix = {k: i for i, k in enumerate(order)}
@@ -8653,9 +8748,8 @@ def build_nup(pkgs, dest, prog=None, stopped=lambda: False, level=3, compress=Tr
         no, nl = intern(d["name"])
         dir_rec.append([no, nl, len(children), len(kids)])
         children += [i for _n, i in kids]
-    file_names = [intern(parts[-1]) for _pi, parts, _fp, _sz in allf]
-    has_base = any(x["kind"] == 0 for x in pkgs)
-    npk = len(pkgs)
+    file_names = [intern(parts[-1]) for _pi, parts, _src, _sz in allf]
+    npk = len(plan)
     pkg_off = 0x30
     dir_off = pkg_off + 0x40 * npk
     file_off = dir_off + 0x18 * nd
@@ -8666,39 +8760,59 @@ def build_nup(pkgs, dest, prog=None, stopped=lambda: False, level=3, compress=Tr
     toc_size = pool_off + pool_size
     blob_off = 0x80 + toc_size
     blob_off += -blob_off % 16
-    uuid = hashlib.sha256(b"".join(struct.pack("<QIB", x["tid"], x["version"], x["kind"]) for x in pkgs)).digest()[:16]
+    uuid = hashlib.sha256(b"".join(struct.pack("<QIB", x["tid"], x["version"], x["kind"]) for x in plan)).digest()[:16]
     ext = [None] * nf
     metas = []
     with open(dest, "wb") as out:
         out.seek(blob_off)
-        for x in pkgs:                                       # each package's main.npdm goes in its meta block
-            npdm = Path(x["root"]) / "exefs" / "main.npdm"
-            if npdm.is_file() and npdm.stat().st_size < 1 << 20:
-                nb = npdm.read_bytes()
-                metas.append((out.tell(), 8 + len(nb)))
-                out.write(struct.pack("<HHI", 1, 0, len(nb)) + nb)
+        for x in plan:                                       # each package's meta block (a game's or update's main.npdm)
+            if x.get("meta"):
+                metas.append((out.tell(), len(x["meta"])))
+                out.write(x["meta"])
                 out.write(bytes(-out.tell() % 16))
             else:
                 metas.append((0, 0))
         total, done = max(1, sum(f[3] for f in allf)), 0
         cctx = z.ZstdCompressor(level=level) if compress else None
         size_n, shared = {}, {}                              # files of equal content share one extent (spec 3.6): found by size first, so only possible twins are read twice
-        for _pi, _parts, _fp, sz in allf:
-            size_n[sz] = size_n.get(sz, 0) + 1
-        for i, (pi, parts, fp, size) in enumerate(allf):
+        copied = {}                                          # extents copied from another NUP: one that was shared there is shared here too
+        for _pi, _parts, src, sz in allf:
+            if src[0] != "extent":
+                size_n[sz] = size_n.get(sz, 0) + 1
+        for i, (pi, parts, src, size) in enumerate(allf):
             if size == 0:
                 ext[i] = (0, 0, hashlib.sha256(b"").digest(), 0)
                 continue
-            if size_n[size] > 1:
-                dh = hashlib.sha256()
-                with open(fp, "rb") as f:
-                    while True:
+            if src[0] == "extent":                           # copied as it is stored: same bytes, same compression, same checksum
+                _k, sf, rec = src
+                key = (id(sf), rec["off"], rec["esize"])
+                if key not in copied:
+                    start = out.tell()
+                    sf.seek(rec["off"])
+                    left = rec["esize"]
+                    while left > 0:
                         if stopped():
                             raise UnpackError("stopped")
-                        b = f.read(1 << 22)
+                        b = sf.read(min(1 << 22, left))
                         if not b:
-                            break
-                        dh.update(b)
+                            raise UnpackError("the NUP it is copied from is cut short")
+                        out.write(b)
+                        left -= len(b)
+                        if prog:
+                            prog(min(1.0, (done + size * (1 - left / rec["esize"])) / total))
+                    out.write(bytes(-out.tell() % 16))
+                    copied[key] = (start, rec["esize"], rec["codec"])
+                    shared.setdefault((bytes(rec["sha"]), size), copied[key])
+                start, csize, codec = copied[key]
+                ext[i] = (start, csize, bytes(rec["sha"]), codec)
+                done += size
+                if prog:
+                    prog(done / total)
+                continue
+            if size_n[size] > 1:
+                dh = hashlib.sha256()
+                for b in _nup_chunks(src, size, 1 << 22, stopped):
+                    dh.update(b)
                 twin = shared.get((dh.digest(), size))
                 if twin:
                     ext[i] = (twin[0], twin[1], dh.digest(), twin[2])
@@ -8710,18 +8824,16 @@ def build_nup(pkgs, dest, prog=None, stopped=lambda: False, level=3, compress=Tr
             h = hashlib.sha256()
             raw_only = not compress or size > NUP_RAW_OVER                  # big files are stored as they are: Eglantine unpacks big compressed ones into a temp folder it may not have made
             co = None if raw_only else cctx.compressobj(size=size)
-            with open(fp, "rb") as f:
-                while True:
-                    if stopped():
-                        raise UnpackError("stopped")
-                    b = f.read(1 << 20)
-                    if not b:
-                        break
-                    h.update(b)
-                    out.write(b if raw_only else co.compress(b))
-                    done += len(b)
-                    if prog:
-                        prog(done / total)
+            got = 0
+            for b in _nup_chunks(src, size, 1 << 20, stopped):
+                h.update(b)
+                out.write(b if raw_only else co.compress(b))
+                done += len(b)
+                got += len(b)
+                if prog:
+                    prog(done / total)
+            if got != size:
+                raise UnpackError(f"{parts[-1]} changed size while it was being packed")
             if co is not None:
                 out.write(co.flush())
             csize = out.tell() - start
@@ -8729,25 +8841,22 @@ def build_nup(pkgs, dest, prog=None, stopped=lambda: False, level=3, compress=Tr
             if not raw_only and csize >= size:                                # no gain: store it as it is
                 out.seek(start)
                 out.truncate()
-                with open(fp, "rb") as f:
-                    while True:
-                        b = f.read(1 << 22)
-                        if not b:
-                            break
-                        out.write(b)
+                for b in _nup_chunks(src, size, 1 << 22, stopped):
+                    out.write(b)
                 csize, codec = size, 0
             out.write(bytes(-out.tell() % 16))
             ext[i] = (start, csize, h.digest(), codec)
             shared[(h.digest(), size)] = (start, csize, codec)
         toc = bytearray()
         toc += b"TOC\x01" + struct.pack("<IQQQQQ", npk, nd, nf, pool_off, pool_size, 0)
-        for pi, x in enumerate(pkgs):
-            standalone = 1 if (x["kind"] == 1 and not has_base) else 0
-            toc += struct.pack("<QIIIIBBHI", x["tid"], dix[(pi,)], dix.get((pi, "exefs"), 0xFFFFFFFF), dix.get((pi, "romfs"), 0xFFFFFFFF),
-                               x["version"], x["kind"], standalone, 0, 0) + struct.pack("<QI", metas[pi][0], metas[pi][1]) + bytes(20)
+        for pi, x in enumerate(plan):
+            sub = {k: x.get(k, (k,)) for k in ("exefs", "romfs")}
+            sub = {k: (dix.get((pi,) + tuple(v), 0xFFFFFFFF) if v is not None else 0xFFFFFFFF) for k, v in sub.items()}
+            toc += struct.pack("<QIIIIBBHI", x["tid"], dix[(pi,)], sub["exefs"], sub["romfs"],
+                               x["version"], x["kind"], x.get("flags", 0) & 1, 0, 0) + struct.pack("<QI", metas[pi][0], metas[pi][1]) + bytes(20)
         for no, nl, fc, cc in dir_rec:
             toc += struct.pack("<IIIIQ", no, nl, fc, cc, 0)
-        for (pi, parts, fp, size), (no, nl), (eo, es, sh, codec) in zip(allf, file_names, ext):
+        for (pi, parts, src, size), (no, nl), (eo, es, sh, codec) in zip(allf, file_names, ext):
             toc += struct.pack("<IIQQQ", no, nl, size, eo, es) + sh + struct.pack("<BBH", codec, 0, 0) + bytes(12)
         for c in children:
             toc += struct.pack("<I", c)
@@ -8799,7 +8908,7 @@ def nup_open(path):
             r = toc[0x30 + 0x40 * i:0x70 + 0x40 * i]
             tid, root, exe, rom, ver, kind, pf = struct.unpack("<QIIIIBB", r[:0x1A])
             mo, ms = struct.unpack("<QI", r[0x20:0x2C])
-            pk.append({"title_id": tid, "root": root, "version": ver, "kind": kind, "flags": pf, "meta": (mo, ms)})
+            pk.append({"title_id": tid, "root": root, "exefs": exe, "romfs": rom, "version": ver, "kind": kind, "flags": pf, "meta": (mo, ms)})
         d0 = 0x30 + 0x40 * npk
         dirs = [struct.unpack("<IIII", toc[d0 + 0x18 * i:d0 + 0x18 * i + 16]) for i in range(nd)]
         f0 = d0 + 0x18 * nd
@@ -8854,14 +8963,14 @@ def nup_open(path):
             raise UnpackError(f"{fl['name']} in this NUP file is damaged (its checksum doesn't match)")
 
     def tree(pi):
-        """[(path parts, is_file, file index or None)] of one package."""
+        """[(path parts, is_file, file index, or the folder's own index for a folder)] of one package."""
         out_ = []
 
         def walk(d, prefix):
             first, cnt = dirs[d][2], dirs[d][3]
             for c in children[first:first + cnt]:
                 if c < nd:
-                    out_.append((prefix + (dnames[c],), False, None))
+                    out_.append((prefix + (dnames[c],), False, c))
                     walk(c, prefix + (dnames[c],))
                 else:
                     out_.append((prefix + (files[c - nd]["name"],), True, c - nd))
@@ -9312,6 +9421,109 @@ def sw_to_nup_folder(infos, keys, dest, prog=None, stopped=lambda: False, check=
     finally:
         for f in handles.values():
             f.close()
+
+
+def sw_addon_packages(infos, keys, check=False, stopped=lambda: False):
+    """The extra content in Switch packages (NSP / XCI) -> (NUP packages for nup_write, the open files they read from, titles left out). Each data NCA
+    becomes one package, as sw_to_nup_folder puts each in dlc/<id>/<n>/. A decrypted package needs no keys; an encrypted one needs the user's own.
+    `check` tests every romfs against the checksums its NCA stores. The caller closes the files once the NUP is written."""
+    chosen, left_out = sw_select(infos)
+    out, handles = [], {}
+    try:
+        for i, t in chosen:
+            if t["kind"] != "dlc":
+                raise UnpackError(f"{i['path'].name} holds a {t['kind'] or 'title'} as well; only extra content can be added to a NUP this way")
+            if i["path"] not in handles:
+                handles[i["path"]] = open(i["path"], "rb")
+            f = handles[i["path"]]
+            data = got = 0
+            for _nm, o, _sz in t["ncas"]:
+                hd, h = sw_nca_head(f, o, keys)
+                if hd["ctype"] not in (4, 5):
+                    continue
+                data += 1
+                files, _stored = sw_nca_files(f, o, hd, h, sw_content_key(f, o, hd, h, keys, i["tiks"]), None, check, stopped)
+                if not files:
+                    continue
+                got += 1
+                out.append({"tid": t["tid"], "version": 0, "kind": 2, "flags": 0, "meta": None, "exefs": None,
+                            "files": [((folder,) + tuple(parts), size, ("reader", rd, rel)) for folder, parts, rd, rel, size in files]})
+            if data and not got:                             # better to say so than to hand back a NUP that quietly lacks something
+                raise UnpackError(f"the extra content {t['tid']:016X} has data, but none this program can put into a NUP")
+    except BaseException:
+        for f in handles.values():
+            f.close()
+        raise
+    return out, list(handles.values()), left_out
+
+
+def nup_add_packages(src, extras, dest, prog=None, stopped=lambda: False, level=3, compress=True):
+    """A .nup with more packages added (extra content from sw_addon_packages) -> dest. Every file already in the NUP is copied exactly as it is stored
+    there (same bytes, same compression, same checksum; nothing is unpacked or packed again), and so are its packages' flags and meta blocks; only the
+    added files are packed (zstd unless compress is False). Extra content in the NUP with the same id as an added one is replaced by it.
+    -> (the plan that was written, for nup_verify_plan; the packages that were replaced)."""
+    pk, files, tree, _read, close = nup_open(src)
+    try:
+        sf = open(src, "rb")
+        try:
+            adding = {(x["kind"], x["tid"]) for x in extras}
+            plan, replaced = [], []
+            for pi, p in enumerate(pk):
+                if (p["kind"], p["title_id"]) in adding:
+                    replaced.append(p)
+                    continue
+                t = tree(pi)
+                where = {c: parts for parts, is_file, c in t if not is_file}
+                where[p["root"]] = ()
+
+                def path_of(ix):
+                    if ix == 0xFFFFFFFF:
+                        return None
+                    if ix not in where:
+                        raise UnpackError("this NUP keeps a package's exefs or romfs outside that package, so it can't be copied")
+                    return where[ix]
+                mo, ms = p["meta"]
+                meta = None
+                if mo and ms:
+                    sf.seek(mo)
+                    meta = sf.read(ms)
+                    if len(meta) != ms:
+                        raise UnpackError("this NUP file is cut short")
+                plan.append({"tid": p["title_id"], "version": p["version"], "kind": p["kind"], "flags": p["flags"], "meta": meta,
+                             "dirs": [parts for parts, is_file, _c in t if not is_file], "exefs": path_of(p["exefs"]), "romfs": path_of(p["romfs"]),
+                             "files": [(parts, files[fi]["size"], ("extent", sf, files[fi])) for parts, is_file, fi in t if is_file]})
+            plan += extras
+            nup_write(plan, dest, prog, stopped, level, compress)
+            return plan, replaced
+        finally:
+            sf.close()
+    finally:
+        close()
+
+
+def nup_verify_plan(path, plan, prog, stopped):
+    """Reads a NUP written by nup_write back: the same packages, each with the same files at the same sizes as the plan, and every file read in full
+    against its checksum (for a file copied from another NUP, that is the checksum it had there)."""
+    pk, files, tree, read_file, close = nup_open(path)
+    try:
+        if [(p["kind"], p["title_id"], p["version"]) for p in pk] != [(x["kind"], x["tid"], x["version"]) for x in plan]:
+            raise UnpackError("the NUP that was built doesn't hold the same packages; it was discarded")
+        for pi, x in enumerate(plan):
+            want = {tuple(parts): size for parts, size, _src in x["files"]}
+            got = {parts: files[fi]["size"] for parts, is_file, fi in tree(pi) if is_file}
+            if want != got:
+                raise UnpackError("the NUP that was built doesn't list the same files; it was discarded")
+        total, done = max(1, sum(f["size"] for f in files)), 0
+        for pi in range(len(pk)):
+            for parts, is_file, fi in tree(pi):
+                if is_file:
+                    for b in read_file(fi):
+                        if stopped():
+                            raise UnpackError("stopped")
+                        done += len(b)
+                        prog(min(1.0, done / total))
+    finally:
+        close()
 
 
 # ---- writing a disc image
@@ -11788,6 +12000,8 @@ class App:
             self.add_paths([d])
 
     DUP_ITEM, DUP_ARCHIVE = "This is already in the list.", "This archive is already in the list."
+    NUP_JOIN = ("{dlc} is extra content for the game in {nup}, so they are one item: converting it makes a new NUP with the extra content added "
+                "(the NUP's own files are copied as they are).")
 
     def refuse(self, name, why, tag="err", logline=None):
         """Something was turned away: the log says so now, and it is collected for one clear window when the batch is done."""
@@ -11965,8 +12179,9 @@ class App:
                 jobs_from += [(x, None, f, tmp) for x in files]
             else:
                 jobs_from.append((f, root, None, None))
+        jobs_from.sort(key=lambda x: x[0].suffix.lower() != ".nup")    # a NUP first, so extra content dropped with it can join it
         have = {str(j.path).lower() for j in self.jobs}
-        have |= {str(x).lower() for j in self.jobs if j.container in ("ps3pkg", "swnsp", "swxci") for x in j.src_files}
+        have |= {str(x).lower() for j in self.jobs if j.container in ("ps3pkg", "swnsp", "swxci", "nup") for x in j.src_files}
         listed = set(have)
         was_empty = not self.jobs
         added = 0
@@ -12001,6 +12216,25 @@ class App:
                     self.refresh_job(mate)
                     self.log(f"{f.name} is for the same game as {mate.nsps[0]['path'].name}, so they are one item: the game, then its newest update, then its extra content. Where the same update or extra content is in both, the newest version is used.", "info")
                     continue
+            if job.sw_addon_base():
+                mate = next((j for j in self.jobs if j.container == "nup" and j.nup_tid == job.sw_addon_base() and not j.status.startswith("Done")), None)
+                if mate is not None:
+                    mine = {(t["tid"], t["version"]) for t in job.nsps[0]["titles"]}
+                    twin = next((i for i in mate.nup_dlc if mine <= {(t["tid"], t["version"]) for t in i["titles"]}), None)
+                    if twin is not None:
+                        self.refuse(f.name, sentence(f"it is the same package as {twin['path'].name}, which is already in the list"), "warn")
+                        continue
+                    mate.add_nup_dlc(job)
+                    have.add(str(f).lower())
+                    added += 1
+                    self.refresh_job(mate)
+                    self.log(self.NUP_JOIN.format(dlc=f.name, nup=mate.path.name), "info")
+                    continue
+            if job.container == "nup" and job.nup_tid:          # extra content for this game already in the list joins it
+                for j in [j for j in self.jobs if j.sw_addon_base() == job.nup_tid and not j.status.startswith("Done") and not self.running]:
+                    job.add_nup_dlc(j)
+                    self.drop_job(j)
+                    self.log(self.NUP_JOIN.format(dlc=j.path.name, nup=job.path.name), "info")
             if job.container == "ps3pkg":
                 mate = next((j for j in self.jobs if j.container == "ps3pkg" and j.pkgs[0]["title_id"] == job.pkgs[0]["title_id"]
                              and not j.status.startswith("Done")), None)
@@ -12053,6 +12287,16 @@ class App:
             self.notify(f"Files are still being added, so {what} has to wait a moment. The bar at the bottom shows how far it is.")
         else:
             self.notify(f"A conversion is running, so {what} has to wait. Let it finish, or press Stop first.")
+
+    def drop_job(self, job):
+        """Takes one item out of the list (it joined another one)."""
+        for iid, j in list(self.tree_ids.items()):
+            if j is job:
+                del self.tree_ids[iid]
+                self.tree.delete(iid)
+        if job in self.jobs:
+            self.jobs.remove(job)
+        self.restripe()
 
     def remove_selected(self):
         if self.running or self.adding:
@@ -12794,7 +13038,7 @@ class App:
         else:
             direct = (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
                      (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
-                     (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts")) or t in ("cue_fix", "art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
+                     (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts")) or (t in ("nup", "nup_raw") and job.container == "nup") or t in ("cue_fix","art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
             if not direct:                                   # through a temporary uncompressed CHD
                 extra = raw + (raw if job.container else 0)
         if o.get("psp_drop_update") and job.platform == "PSP" and ext == ".iso" and t in ("chd", "cso", "cso2", "zso"):
@@ -12812,7 +13056,7 @@ class App:
         needs = self.space_needs(job, o)
         t = (job.target or "").partition("_d")[0]
         ext = SPACE_EXT.get(t)
-        if ext and o["exists"] == "Skip" and self.output_path(job, o, ext, make=False).exists():
+        if ext and o["exists"] == "Skip" and job.container != "nup" and self.output_path(job, o, ext, make=False).exists():    # a NUP with extra content added gets a name of its own
             return None                                      # it will be skipped, so it needs no room
         drives = {}
         for folder, n in needs:
@@ -13293,6 +13537,8 @@ class App:
             return self.do_folder_to_nup(job, o, compress=t == "nup")
         if t == "folder" and job.container == "nup":
             return self.do_nup_to_folder(job, o)
+        if t in ("nup", "nup_raw") and job.container == "nup":
+            return self.do_nup_add_dlc(job, o, compress=t == "nup")
         if t == "xci" and job.container in ("swnsp", "swxci"):
             return self.do_nsp_to_xci(job, o)
         if t == "nsp" and job.container in ("swnsp", "swxci"):
@@ -14699,6 +14945,61 @@ class App:
         self.post("log", f"OK  {out}  ({fmt_size(job.zar_raw)} → {fmt_size(job.out_size)})", "ok")
         if o["delete_src"] and verify:
             self.remove_sources(job, o)
+
+    def do_nup_add_dlc(self, job, o, compress=True):
+        """A NUP and Switch packages of extra content for its game -> a new NUP that holds that content too. The NUP's own files are copied exactly as they
+        are stored; only the extra content is packed (zstd unless compress is False). A decrypted package needs no keys. Experimental."""
+        keys = parse_switch_keys(o.get("switch_keys", ""))
+        stem = job.path.stem if "(with DLC)" in job.path.stem else job.path.stem + " (with DLC)"
+        out, _, skip = self.handle_exists(job, self.clear_of_inputs(job, self.output_path(job, o, ".nup").with_name(stem + ".nup"), "new"), o)
+        if skip:
+            return
+        part = out.with_name(out.name + ".part")
+        names = ", ".join(i["path"].name for i in job.nup_dlc)
+        self.post("log", f"\n{job.path.name}  [NUP + extra content → NUP{'' if compress else ', uncompressed'}: {names}]  (experimental: the NUP's own files are "
+                         "copied as they are stored, the extra content is added as a package of its own)", "info")
+        verify = self.verify_wanted()
+        prog = self.cso_progress(job, "Adding extra content")
+        stop = lambda: self.stop_flag  # noqa: E731
+        handles = []
+        try:
+            extras, handles, left_out = sw_addon_packages(job.nup_dlc, keys, check=verify, stopped=stop)
+            for i, t in left_out:
+                self.post("log", f"{i['path'].name}: the extra content {t['tid']:016X} version {t['version']} was left out, because a newer one is in the list.", "info")
+            plan, replaced = nup_add_packages(job.path, extras, part, lambda x: prog(x * (0.5 if verify else 1.0)), stop, compress=compress)
+            for p in replaced:
+                self.post("log", f"The extra content {p['title_id']:016X} that was already in {job.path.name} was replaced by the one added.", "info")
+            for h in handles:
+                h.close()
+            if verify:
+                self.post("log", "Reading the new NUP back, every file against its checksum…", "info")
+                nup_verify_plan(part, plan, lambda x: prog(0.5 + x * 0.5), stop)
+            os.replace(part, out)
+        except SwitchKeyError as e:
+            job.status, job.result = "Failed (setup needed)", (f"{e}. Extra content that is still encrypted needs your own keys: Settings, Formats, "
+                                                              "Nintendo Switch (a decrypted package needs none)")
+            self.post("log", f"{job.path.name}: {job.result}", "err")
+            return
+        except (UnpackError, ValueError) as e:
+            if self.stop_flag:
+                job.status = "Stopped"
+            else:
+                job.status, job.result = "Failed (can't build)", str(e)
+                self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        except OSError as e:
+            job.status, job.result = "Failed (disk)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        finally:
+            for h in handles:
+                h.close()
+            part.unlink(missing_ok=True)
+        job.out_path, job.out_size = out, out.stat().st_size
+        job.status, job.result = "Done", f"→ {out.name}"
+        self.post("log", f"OK  {out}  ({fmt_size(job.path.stat().st_size)} + extra content → {fmt_size(job.out_size)})", "ok")
+        if o["delete_src"]:                                  # never recycled: the package's ticket, icon and name data are not in a NUP
+            self.post("log", "The NUP and the extra content's packages were kept: a NUP doesn't hold everything a package does (its icon and name data, its ticket).", "info")
 
     def do_nup_to_folder(self, job, o):
         """A NUP -> the folder of files it holds (every file checked against its checksum)."""
