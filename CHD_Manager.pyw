@@ -4492,6 +4492,9 @@ class Job:
         self.xbox = False              # an ISO that is an Xbox 360 disc image
         self.ps3 = False               # a PlayStation 3 disc image (an ISO), or a PS3 game folder (container 'ps3folder')
         self.nsps = []                 # a Switch package (container 'swnsp'): its info, with the game's updates and extra content added to it
+        self.nup_tid = 0               # a NUP (container 'nup'): the game it is for (its base game's title id)
+        self.nup_raw_only = False      # every file in it is stored uncompressed
+        self.nup_dlc = []              # Switch packages of extra content for that game, to be added to it (nsp_info dicts)
         self.pkgs = []                 # a PS3 package (container 'ps3pkg'): its header info, with the game's other packages (updates) added to it
         self.split_stem = ""           # a PS3 image kept in pieces (container 'ps3parts'): its name without '.iso' and the piece number
         self.ps3_info = {}             # its game ID, title, region and whether its protected parts are still encrypted
@@ -4609,7 +4612,9 @@ class Job:
             return [("folder", target_label("folder"))]
         if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it (experimental)
             return [(k, target_label(k)) for k in ("nup", "nup_raw")]
-        if self.container == "nup":                 # a NUP: the folder it holds
+        if self.container == "nup":                 # a NUP: the folder it holds; with extra content added to the item, a new NUP that has it too
+            if self.nup_dlc:
+                return [(k, target_label(k)) for k in (("nup_raw", "nup") if self.nup_raw_only else ("nup", "nup_raw"))]
             return [("folder", target_label("folder"))]
         if self.container in ("swnsp", "swxci"):    # Switch files: one cartridge image or package of everything, one package per title, a NUP, or the game's own files
             titles = [t for i in self.nsps for t in i["titles"]]
@@ -4899,10 +4904,14 @@ class Job:
                 raise ValueError(str(e)) from None
             close()
             self.container, self.platform, self.types = "nup", nup_file_console(p) or "Switch / Switch 2", ["MODE1"]     # the NUP header itself doesn't say; its main.npdm does
+            base = next((x for x in pk if x["kind"] == 0 and x["title_id"]), None)
+            upd = next((x for x in pk if x["kind"] == 1 and x["title_id"]), None)
+            self.nup_tid = base["title_id"] if base else (upd["title_id"] & ~0xFFF) if upd else 0     # an update's id is its game's plus 0x800
+            self.nup_raw_only = all(x["codec"] == 0 for x in nfiles)
             self.zar_raw = sum(x["size"] for x in nfiles)
             self.size, self.src_files = p.stat().st_size, [p]
             self.auto_type = "DVD"
-            self.reason = f"NUP file ({', '.join(NUP_KINDS.get(x['kind'], 'package') for x in pk)}; {len(nfiles)} files)"
+            self.reason = self.nup_reason = f"NUP file ({', '.join(NUP_KINDS.get(x['kind'], 'package') for x in pk)}; {len(nfiles)} files)"
             return
         if p.is_dir() and psn_folder_info(p) is not None:     # a PSN game as RPCS3 keeps it (PARAM.SFO and USRDIR): can become a package for RPCS3
             ents = ps3_folder_source(p, True)[0]
@@ -5115,8 +5124,28 @@ class Job:
         self.reason = sw_reason(self.nsps)
         self._raw = None
 
+    def sw_addon_base(self):
+        """For a Switch package that holds only extra content, all for one game: that game's title id; else 0 (also when its titles can't be told
+        apart, which needs keys for an encrypted package)."""
+        if self.container not in ("swnsp", "swxci") or self.archive:
+            return 0
+        ts = [t for i in self.nsps for t in i["titles"]]
+        bases = {t["base"] for t in ts}
+        return bases.pop() if ts and all(t["kind"] == "dlc" for t in ts) and len(bases) == 1 else 0
+
+    def add_nup_dlc(self, other):
+        """A Switch package of extra content for this NUP's game joins this item: converting it then makes a new NUP that holds that content too."""
+        self.nup_dlc += other.nsps
+        self.src_files = [self.src_files[0]] + [i["path"] for i in self.nup_dlc]
+        self.size = self.path.stat().st_size + sum(i["size"] for i in self.nup_dlc)
+        n = sum(1 for i in self.nup_dlc for t in i["titles"])
+        self.reason = f"{self.nup_reason} + {n} extra content to add"
+        self._raw = None
+        if self.target not in [k for k, _ in self.available_targets()]:
+            self.set_target(self.default_target())
+
     def row(self):
-        name = self.path.name + (f"  (+{len(self.src_files) - 1} more)" if self.container in ("ps3parts", "ps3pkg", "swnsp") and len(self.src_files) > 1 else "")
+        name = self.path.name + (f"  (+{len(self.src_files) - 1} more)" if self.container in ("ps3parts", "ps3pkg", "swnsp", "nup") and len(self.src_files) > 1 else "")
         return (name, self.action_label(), self.platform, self.type_label(),
                 fmt_size(self.size), self.status, self.result, str(self.path.parent))
 
@@ -11971,6 +12000,8 @@ class App:
             self.add_paths([d])
 
     DUP_ITEM, DUP_ARCHIVE = "This is already in the list.", "This archive is already in the list."
+    NUP_JOIN = ("{dlc} is extra content for the game in {nup}, so they are one item: converting it makes a new NUP with the extra content added "
+                "(the NUP's own files are copied as they are).")
 
     def refuse(self, name, why, tag="err", logline=None):
         """Something was turned away: the log says so now, and it is collected for one clear window when the batch is done."""
@@ -12148,8 +12179,9 @@ class App:
                 jobs_from += [(x, None, f, tmp) for x in files]
             else:
                 jobs_from.append((f, root, None, None))
+        jobs_from.sort(key=lambda x: x[0].suffix.lower() != ".nup")    # a NUP first, so extra content dropped with it can join it
         have = {str(j.path).lower() for j in self.jobs}
-        have |= {str(x).lower() for j in self.jobs if j.container in ("ps3pkg", "swnsp", "swxci") for x in j.src_files}
+        have |= {str(x).lower() for j in self.jobs if j.container in ("ps3pkg", "swnsp", "swxci", "nup") for x in j.src_files}
         listed = set(have)
         was_empty = not self.jobs
         added = 0
@@ -12184,6 +12216,25 @@ class App:
                     self.refresh_job(mate)
                     self.log(f"{f.name} is for the same game as {mate.nsps[0]['path'].name}, so they are one item: the game, then its newest update, then its extra content. Where the same update or extra content is in both, the newest version is used.", "info")
                     continue
+            if job.sw_addon_base():
+                mate = next((j for j in self.jobs if j.container == "nup" and j.nup_tid == job.sw_addon_base() and not j.status.startswith("Done")), None)
+                if mate is not None:
+                    mine = {(t["tid"], t["version"]) for t in job.nsps[0]["titles"]}
+                    twin = next((i for i in mate.nup_dlc if mine <= {(t["tid"], t["version"]) for t in i["titles"]}), None)
+                    if twin is not None:
+                        self.refuse(f.name, sentence(f"it is the same package as {twin['path'].name}, which is already in the list"), "warn")
+                        continue
+                    mate.add_nup_dlc(job)
+                    have.add(str(f).lower())
+                    added += 1
+                    self.refresh_job(mate)
+                    self.log(self.NUP_JOIN.format(dlc=f.name, nup=mate.path.name), "info")
+                    continue
+            if job.container == "nup" and job.nup_tid:          # extra content for this game already in the list joins it
+                for j in [j for j in self.jobs if j.sw_addon_base() == job.nup_tid and not j.status.startswith("Done") and not self.running]:
+                    job.add_nup_dlc(j)
+                    self.drop_job(j)
+                    self.log(self.NUP_JOIN.format(dlc=j.path.name, nup=job.path.name), "info")
             if job.container == "ps3pkg":
                 mate = next((j for j in self.jobs if j.container == "ps3pkg" and j.pkgs[0]["title_id"] == job.pkgs[0]["title_id"]
                              and not j.status.startswith("Done")), None)
@@ -12236,6 +12287,16 @@ class App:
             self.notify(f"Files are still being added, so {what} has to wait a moment. The bar at the bottom shows how far it is.")
         else:
             self.notify(f"A conversion is running, so {what} has to wait. Let it finish, or press Stop first.")
+
+    def drop_job(self, job):
+        """Takes one item out of the list (it joined another one)."""
+        for iid, j in list(self.tree_ids.items()):
+            if j is job:
+                del self.tree_ids[iid]
+                self.tree.delete(iid)
+        if job in self.jobs:
+            self.jobs.remove(job)
+        self.restripe()
 
     def remove_selected(self):
         if self.running or self.adding:
@@ -12977,7 +13038,7 @@ class App:
         else:
             direct = (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
                      (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
-                     (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts")) or t in ("cue_fix", "art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
+                     (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts")) or (t in ("nup", "nup_raw") and job.container == "nup") or t in ("cue_fix","art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
             if not direct:                                   # through a temporary uncompressed CHD
                 extra = raw + (raw if job.container else 0)
         if o.get("psp_drop_update") and job.platform == "PSP" and ext == ".iso" and t in ("chd", "cso", "cso2", "zso"):
@@ -12995,7 +13056,7 @@ class App:
         needs = self.space_needs(job, o)
         t = (job.target or "").partition("_d")[0]
         ext = SPACE_EXT.get(t)
-        if ext and o["exists"] == "Skip" and self.output_path(job, o, ext, make=False).exists():
+        if ext and o["exists"] == "Skip" and job.container != "nup" and self.output_path(job, o, ext, make=False).exists():    # a NUP with extra content added gets a name of its own
             return None                                      # it will be skipped, so it needs no room
         drives = {}
         for folder, n in needs:
@@ -13476,6 +13537,8 @@ class App:
             return self.do_folder_to_nup(job, o, compress=t == "nup")
         if t == "folder" and job.container == "nup":
             return self.do_nup_to_folder(job, o)
+        if t in ("nup", "nup_raw") and job.container == "nup":
+            return self.do_nup_add_dlc(job, o, compress=t == "nup")
         if t == "xci" and job.container in ("swnsp", "swxci"):
             return self.do_nsp_to_xci(job, o)
         if t == "nsp" and job.container in ("swnsp", "swxci"):
@@ -14882,6 +14945,61 @@ class App:
         self.post("log", f"OK  {out}  ({fmt_size(job.zar_raw)} → {fmt_size(job.out_size)})", "ok")
         if o["delete_src"] and verify:
             self.remove_sources(job, o)
+
+    def do_nup_add_dlc(self, job, o, compress=True):
+        """A NUP and Switch packages of extra content for its game -> a new NUP that holds that content too. The NUP's own files are copied exactly as they
+        are stored; only the extra content is packed (zstd unless compress is False). A decrypted package needs no keys. Experimental."""
+        keys = parse_switch_keys(o.get("switch_keys", ""))
+        stem = job.path.stem if "(with DLC)" in job.path.stem else job.path.stem + " (with DLC)"
+        out, _, skip = self.handle_exists(job, self.clear_of_inputs(job, self.output_path(job, o, ".nup").with_name(stem + ".nup"), "new"), o)
+        if skip:
+            return
+        part = out.with_name(out.name + ".part")
+        names = ", ".join(i["path"].name for i in job.nup_dlc)
+        self.post("log", f"\n{job.path.name}  [NUP + extra content → NUP{'' if compress else ', uncompressed'}: {names}]  (experimental: the NUP's own files are "
+                         "copied as they are stored, the extra content is added as a package of its own)", "info")
+        verify = self.verify_wanted()
+        prog = self.cso_progress(job, "Adding extra content")
+        stop = lambda: self.stop_flag  # noqa: E731
+        handles = []
+        try:
+            extras, handles, left_out = sw_addon_packages(job.nup_dlc, keys, check=verify, stopped=stop)
+            for i, t in left_out:
+                self.post("log", f"{i['path'].name}: the extra content {t['tid']:016X} version {t['version']} was left out, because a newer one is in the list.", "info")
+            plan, replaced = nup_add_packages(job.path, extras, part, lambda x: prog(x * (0.5 if verify else 1.0)), stop, compress=compress)
+            for p in replaced:
+                self.post("log", f"The extra content {p['title_id']:016X} that was already in {job.path.name} was replaced by the one added.", "info")
+            for h in handles:
+                h.close()
+            if verify:
+                self.post("log", "Reading the new NUP back, every file against its checksum…", "info")
+                nup_verify_plan(part, plan, lambda x: prog(0.5 + x * 0.5), stop)
+            os.replace(part, out)
+        except SwitchKeyError as e:
+            job.status, job.result = "Failed (setup needed)", (f"{e}. Extra content that is still encrypted needs your own keys: Settings, Formats, "
+                                                              "Nintendo Switch (a decrypted package needs none)")
+            self.post("log", f"{job.path.name}: {job.result}", "err")
+            return
+        except (UnpackError, ValueError) as e:
+            if self.stop_flag:
+                job.status = "Stopped"
+            else:
+                job.status, job.result = "Failed (can't build)", str(e)
+                self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        except OSError as e:
+            job.status, job.result = "Failed (disk)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        finally:
+            for h in handles:
+                h.close()
+            part.unlink(missing_ok=True)
+        job.out_path, job.out_size = out, out.stat().st_size
+        job.status, job.result = "Done", f"→ {out.name}"
+        self.post("log", f"OK  {out}  ({fmt_size(job.path.stat().st_size)} + extra content → {fmt_size(job.out_size)})", "ok")
+        if o["delete_src"]:                                  # never recycled: the package's ticket, icon and name data are not in a NUP
+            self.post("log", "The NUP and the extra content's packages were kept: a NUP doesn't hold everything a package does (its icon and name data, its ticket).", "info")
 
     def do_nup_to_folder(self, job, o):
         """A NUP -> the folder of files it holds (every file checked against its checksum)."""
