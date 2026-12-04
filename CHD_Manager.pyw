@@ -7985,30 +7985,50 @@ def sw_tik(data):
     return bytes(data[b + 0x160:b + 0x170]), bytes(data[b + 0x40:b + 0x50]), data[b + 0x145], data[b + 0x141]
 
 
+def sw_nca_plain(f, off):
+    """True for an NCA whose header is already decrypted (a decrypted dump): it reads 'NCA3' or 'NCA2' as it is, and needs no header key."""
+    f.seek(off + 0x200)
+    return f.read(4) in (b"NCA3", b"NCA2")
+
+
 def sw_nca_head(f, off, keys):
-    """An NCA's header opened with the user's header key -> a dict, and the decrypted 0xC00 bytes."""
+    """An NCA's header opened with the user's header key -> a dict, and the decrypted 0xC00 bytes. A header that is already decrypted is taken as it is
+    (no keys needed); 'plain' in the dict says so."""
     f.seek(off)
     raw = f.read(NCA_HEAD)
     if len(raw) < NCA_HEAD:
         raise ValueError("an NCA file is cut short")
-    sw_need(keys, "header_key")
-    h = sw_xts(keys["header_key"], raw)
+    plain = raw[0x200:0x204] in (b"NCA3", b"NCA2")
+    if plain:
+        h = raw
+    else:
+        sw_need(keys, "header_key")
+        h = sw_xts(keys["header_key"], raw)
     if h[0x200:0x204] not in (b"NCA3", b"NCA2"):
         raise SwitchKeyError("that header key doesn't open this game (its files came out as nonsense). Check the keys are complete and recent enough")
     gen = max(h[0x206], h[0x220])
     return {"dist": h[0x204], "ctype": h[0x205], "gen": gen, "slot": h[0x207], "size": struct.unpack("<Q", h[0x208:0x210])[0],
-            "tid": struct.unpack("<Q", h[0x210:0x218])[0], "rights": bytes(h[0x230:0x240]), "titlekey": any(h[0x230:0x240])}, h
+            "tid": struct.unpack("<Q", h[0x210:0x218])[0], "rights": bytes(h[0x230:0x240]), "titlekey": any(h[0x230:0x240]), "plain": plain}, h
+
+
+def sw_nca_unencrypted(h):
+    """True when none of an NCA's sections is encrypted (each one used is stored as it is, crypt type 1), as in a decrypted dump."""
+    spans = [struct.unpack("<II", h[0x240 + 0x10 * idx:0x248 + 0x10 * idx]) for idx in range(4)]
+    used = [idx for idx, (start, end) in enumerate(spans) if end > start]
+    return bool(used) and all(h[0x400 + 0x200 * idx + 4] == 1 for idx in used)
 
 
 def sw_section_read(f, nca_off, h, idx, key, rel, n):
     """n bytes at `rel` inside section `idx` of an NCA, opened with the section's AES-CTR key (None if it isn't an AES-CTR section)."""
     start = struct.unpack("<I", h[0x240 + 0x10 * idx:0x244 + 0x10 * idx])[0] * 0x200
     fs = h[0x400 + 0x200 * idx:0x600 + 0x200 * idx]
-    if fs[4] != 3 or not start:
+    if fs[4] not in (1, 3) or not start:
         return None
     ab = start + rel
     f.seek(nca_off + ab)
     raw = f.read(n)
+    if fs[4] == 1:                                                       # stored as it is (a decrypted dump)
+        return raw
     iv = bytes(fs[0x140:0x148][::-1]) + bytes(8)
     return _xor(raw, ctr_keystream(aes_ecb(key), iv, ab, len(raw)))
 
@@ -8037,7 +8057,9 @@ def sw_check_key(f, off, h, key):
 
 
 def sw_content_key(f, off, hd, h, keys, tiks):
-    """The AES key that opens this NCA's data: the title key from its ticket, or the key from its own key area."""
+    """The AES key that opens this NCA's data: the title key from its ticket, or the key from its own key area. None for a decrypted NCA (nothing to open)."""
+    if hd.get("plain") and sw_nca_unencrypted(h):
+        return None
     if hd["titlekey"]:
         t = tiks.get(hd["rights"])
         if t is None:
@@ -8112,7 +8134,7 @@ def nsp_info(path, keys=None):
         info["version"] = fver
         pseudo = {"kind": "", "tid": 0, "base": 0, "version": fver, "type": 0, "ncas": list(ncas), "rights": set(tiks) - {None}, "gen_idx": None, "key_idx": None}
         info["titles"] = [pseudo]
-        if keys and "header_key" in keys:
+        if (keys and "header_key" in keys) or any(sw_nca_plain(f, o) for _nm, o, _sz in ncas):    # a decrypted package tells what it holds without keys
             info["gen_idx"], info["key_idx"] = -1, -1
             heads, titles = {}, []
             for nm, o, sz in ncas:
