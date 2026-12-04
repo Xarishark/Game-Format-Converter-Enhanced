@@ -9394,6 +9394,109 @@ def sw_to_nup_folder(infos, keys, dest, prog=None, stopped=lambda: False, check=
             f.close()
 
 
+def sw_addon_packages(infos, keys, check=False, stopped=lambda: False):
+    """The extra content in Switch packages (NSP / XCI) -> (NUP packages for nup_write, the open files they read from, titles left out). Each data NCA
+    becomes one package, as sw_to_nup_folder puts each in dlc/<id>/<n>/. A decrypted package needs no keys; an encrypted one needs the user's own.
+    `check` tests every romfs against the checksums its NCA stores. The caller closes the files once the NUP is written."""
+    chosen, left_out = sw_select(infos)
+    out, handles = [], {}
+    try:
+        for i, t in chosen:
+            if t["kind"] != "dlc":
+                raise UnpackError(f"{i['path'].name} holds a {t['kind'] or 'title'} as well; only extra content can be added to a NUP this way")
+            if i["path"] not in handles:
+                handles[i["path"]] = open(i["path"], "rb")
+            f = handles[i["path"]]
+            data = got = 0
+            for _nm, o, _sz in t["ncas"]:
+                hd, h = sw_nca_head(f, o, keys)
+                if hd["ctype"] not in (4, 5):
+                    continue
+                data += 1
+                files, _stored = sw_nca_files(f, o, hd, h, sw_content_key(f, o, hd, h, keys, i["tiks"]), None, check, stopped)
+                if not files:
+                    continue
+                got += 1
+                out.append({"tid": t["tid"], "version": 0, "kind": 2, "flags": 0, "meta": None, "exefs": None,
+                            "files": [((folder,) + tuple(parts), size, ("reader", rd, rel)) for folder, parts, rd, rel, size in files]})
+            if data and not got:                             # better to say so than to hand back a NUP that quietly lacks something
+                raise UnpackError(f"the extra content {t['tid']:016X} has data, but none this program can put into a NUP")
+    except BaseException:
+        for f in handles.values():
+            f.close()
+        raise
+    return out, list(handles.values()), left_out
+
+
+def nup_add_packages(src, extras, dest, prog=None, stopped=lambda: False, level=3, compress=True):
+    """A .nup with more packages added (extra content from sw_addon_packages) -> dest. Every file already in the NUP is copied exactly as it is stored
+    there (same bytes, same compression, same checksum; nothing is unpacked or packed again), and so are its packages' flags and meta blocks; only the
+    added files are packed (zstd unless compress is False). Extra content in the NUP with the same id as an added one is replaced by it.
+    -> (the plan that was written, for nup_verify_plan; the packages that were replaced)."""
+    pk, files, tree, _read, close = nup_open(src)
+    try:
+        sf = open(src, "rb")
+        try:
+            adding = {(x["kind"], x["tid"]) for x in extras}
+            plan, replaced = [], []
+            for pi, p in enumerate(pk):
+                if (p["kind"], p["title_id"]) in adding:
+                    replaced.append(p)
+                    continue
+                t = tree(pi)
+                where = {c: parts for parts, is_file, c in t if not is_file}
+                where[p["root"]] = ()
+
+                def path_of(ix):
+                    if ix == 0xFFFFFFFF:
+                        return None
+                    if ix not in where:
+                        raise UnpackError("this NUP keeps a package's exefs or romfs outside that package, so it can't be copied")
+                    return where[ix]
+                mo, ms = p["meta"]
+                meta = None
+                if mo and ms:
+                    sf.seek(mo)
+                    meta = sf.read(ms)
+                    if len(meta) != ms:
+                        raise UnpackError("this NUP file is cut short")
+                plan.append({"tid": p["title_id"], "version": p["version"], "kind": p["kind"], "flags": p["flags"], "meta": meta,
+                             "dirs": [parts for parts, is_file, _c in t if not is_file], "exefs": path_of(p["exefs"]), "romfs": path_of(p["romfs"]),
+                             "files": [(parts, files[fi]["size"], ("extent", sf, files[fi])) for parts, is_file, fi in t if is_file]})
+            plan += extras
+            nup_write(plan, dest, prog, stopped, level, compress)
+            return plan, replaced
+        finally:
+            sf.close()
+    finally:
+        close()
+
+
+def nup_verify_plan(path, plan, prog, stopped):
+    """Reads a NUP written by nup_write back: the same packages, each with the same files at the same sizes as the plan, and every file read in full
+    against its checksum (for a file copied from another NUP, that is the checksum it had there)."""
+    pk, files, tree, read_file, close = nup_open(path)
+    try:
+        if [(p["kind"], p["title_id"], p["version"]) for p in pk] != [(x["kind"], x["tid"], x["version"]) for x in plan]:
+            raise UnpackError("the NUP that was built doesn't hold the same packages; it was discarded")
+        for pi, x in enumerate(plan):
+            want = {tuple(parts): size for parts, size, _src in x["files"]}
+            got = {parts: files[fi]["size"] for parts, is_file, fi in tree(pi) if is_file}
+            if want != got:
+                raise UnpackError("the NUP that was built doesn't list the same files; it was discarded")
+        total, done = max(1, sum(f["size"] for f in files)), 0
+        for pi in range(len(pk)):
+            for parts, is_file, fi in tree(pi):
+                if is_file:
+                    for b in read_file(fi):
+                        if stopped():
+                            raise UnpackError("stopped")
+                        done += len(b)
+                        prog(min(1.0, done / total))
+    finally:
+        close()
+
+
 # ---- writing a disc image
 class _P3Node:
     __slots__ = ("name", "is_dir", "size", "src", "kids", "pname", "jname", "lba", "ex", "dbytes", "num", "stamp", "skey")
