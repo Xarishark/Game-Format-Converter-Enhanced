@@ -4563,6 +4563,8 @@ class Job:
         self.ps3_info = {}             # its game ID, title, region and whether its protected parts are still encrypted
         self.ps4 = {}                  # a PS4 game folder (container 'ps4folder'): ps4_folder_info's findings
         self.vita = {}                 # a PS Vita dump (container 'vitazip' or 'vitafolder', or a 'pszar' made from one): vita_info's findings
+        self.psn, self.psp = {}, {}    # a PSP or PS Vita package (container 'psppkg' or 'vitapkg'): psn_pkg_header's findings; a PSP one's psp_pkg_info
+        self.licence = (None, "")      # a PS Vita package's licence (bytes) and where it was found, as last looked up
         self.no_target = ""            # recognised, but there is nothing it can become yet: why, in words (said when it is added; it isn't listed)
         self.warn = ""                 # something to tell the person when the item is added (it still works as far as it can)
         self.note = ""                 # something to tell the person when it is finished
@@ -4599,7 +4601,7 @@ class Job:
                 return sum(chd_logical_size(c) or c.stat().st_size * 3 for c in self.m3u_chds)
             if self.container == "cso":
                 return read_cso_header(p)[0]
-            if self.container in ("psnfolder", "swfolder", "nup", "pszar", "ps4pkg", "vitazip", "vitafolder"):
+            if self.container in ("psnfolder", "swfolder", "nup", "pszar", "ps4pkg", "vitazip", "vitafolder", "vitapkg", "psppkg"):
                 return self.zar_raw
             if self.container in ("z3ds", "cia3ds"):
                 return self.z3_raw
@@ -4679,6 +4681,8 @@ class Job:
         """[(key, label)] of everything this item can safely become. Nothing is offered that is known not to work."""
         if self.container in VITA_TARGETS:          # a PS Vita dump: a ZAR of it; a zip also the folder it holds
             return [(k, job_target_label(self, k)) for k in VITA_TARGETS[self.container]]
+        if self.container in PSN_PKG_TARGETS:       # a PSP or PS Vita package: what pkg2zip makes of it
+            return psn_pkg_targets(self)
         if self.container == "pszar":               # a PS4, PS3 or PS Vita ZAR: its files, back out as the game folder they came from
             return [] if self.no_target else [("folder", "→ Game folder (loose files)")]
         if self.container == "zar":                 # Xbox 360: the files become a disc image, or a CHD of one
@@ -4928,6 +4932,8 @@ class Job:
                 self.zar_raw = pk.total + sum(e[6] for e in pk.ents)
                 pk.close()
             return
+        if ext == ".pkg" and not p.is_dir() and psn_pkg_kind(p):     # a PSP or PS Vita package
+            return psn_pkg_analyze(self)
         if ext == ".pkg" and not p.is_dir():
             info = pkg_info(p)
             self.container, self.platform, self.types = "ps3pkg", "PS3", ["MODE1"]
@@ -8732,6 +8738,515 @@ def build_pkg(ents, read, dest, key, content_id, prog, stopped, content_type=5, 
         if stream != data_size:
             raise UnpackError("the package came out the wrong size; it was discarded")
         g.write(sha.digest() + bytes(PKG_TRAILER - 20))
+
+
+# ---- PSP and PS Vita packages (.pkg), unpacked as pkg2zip (github.com/mmozeiko/pkg2zip) unpacks them. They have the PS3 package's outer
+# layout (7F 'PKG', with a second header, 7F 'ext', at 0xC0); byte 0xE7 says which key opens them: 1 the PSP package key (and the PS3 one for
+# files marked so), 2 to 4 one of the three PS Vita package keys, from which the package's own key is made with its IV. These keys come from
+# the user's own RPCS3 (or Vita3K) in Console setup. A Vita game, patch or DLC comes out in the NoNpDrm layout pkg2zip writes
+# (app/TITLEID, patch/TITLEID, addcont/TITLEID/LABEL): its files stay as the package holds them (PFS-encrypted, as on the console), with
+# sce_sys/package/head.bin, tail.bin, stat.bin and, for a game or DLC, work.bin: the game's licence (a decoded zRIF), which NoNpDrm and
+# Vita3K need to run it. pkg2zip writes no work.bin for a patch, and a patch needs no licence here either. Licences are found by
+# themselves: beside the package (work.bin, <CONTENT_ID>.rif, any .rif, or a zRIF in a text file), else in the one licence list the
+# user chose in Console setup (a NoPayStation-style .tsv, text files of zRIFs, or a folder of work.bin/.rif files); only its path is kept.
+# A PSP game becomes the EBOOT.PBP layout pkg2zip -p writes (pspemu/PSP/GAME/ID); a PS1 classic its EBOOT.PBP and DOCUMENT.DAT, as
+# pkg2zip writes them.
+PSN_PKG_KINDS = {6: "psx", 7: "psp", 0xE: "psp", 0xF: "psp", 0x10: "psp", 0x15: "vita", 0x16: "vita"}
+PSN_PKG_OTHER = {9: "a PSP theme", 0x18: "a PlayStation Mobile game", 0x1D: "a PlayStation Mobile game", 0x1F: "a PS Vita theme"}
+PSP_PKG_TYPES = {7: "PSP", 0xE: "PSP-Go", 0xF: "PSP-Mini", 0x10: "PSP-NeoGeo"}
+PSN_PKG_TARGETS = ("vitapkg", "psppkg")
+VITA_LICENCES = [""]                    # the licence list chosen in Console setup (a file or a folder), from the settings
+ZRIF_DICT_Z = (b"eNpjYBgFo2AU0AsYAIElGt8MRJiDCAsw3xhEmIAIU4N4AwNdRxcXZ3+/EJCAkW6Ac7C7ARwYgviuQAaIdoPSzlDaBUo7QmknIM3ACIZM78+u7kx3VWYEAGJ9HV0=")
+# (zRIF's zlib dictionary, from pkg2zip's zrif2rif.py: zeros and content ID pieces such as '-PCSE000', no key)
+CONTENT_ID_RE = re.compile(r"[A-Z]{2}[0-9]{4}-[A-Z]{4}[0-9]{5}_[0-9]{2}-[A-Za-z0-9_]{16}")
+_ZRIF_DICT = []                        # the dictionary itself, made once
+
+
+class PsnKeyNeeded(UnpackError):
+    """The package keys this package needs aren't set up."""
+
+
+def psn_pkg_kind(path):
+    """True when a .pkg is a PSP or PS Vita package (the PS3 layout with package type 2), from its first bytes."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(8)
+    except OSError:
+        return False
+    return len(h) == 8 and h[:4] == b"\x7fPKG" and struct.unpack(">H", h[6:8])[0] == 2
+
+
+def psn_pkg_header(path):
+    """The plain headers of a PSP or PS Vita package -> {'path', 'size', 'enc_off', 'enc_size', 'count', 'items_off', 'items_size',
+    'sfo' (the plain param.sfo of a Vita package, else b''), 'content_type', 'kind' ('psp', 'psx' or 'vita'), 'key_type', 'iv',
+    'content_id', 'id'}. Raises ValueError with a plain sentence when it isn't one that can be unpacked."""
+    path = Path(path)
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        h = f.read(0x100)
+        if len(h) < 0x100 or h[:4] != b"\x7fPKG" or h[0xC0:0xC4] != b"\x7fext":
+            raise ValueError("this isn't a PSP or PS Vita package (it doesn't start like one)")
+        rev, _typ, meta_off, meta_cnt, _msz, count, total, enc_off, enc_size = struct.unpack(">HHIIIIQQQ", h[4:0x30])
+        if size < total or size < enc_off + enc_size or enc_size < count * 32:
+            raise ValueError("this package is damaged or cut short (the file is smaller than its header says); download it again")
+        f.seek(meta_off)
+        meta = f.read(min(max(_msz, 0x400), 1 << 20))
+        info = {"path": path, "size": size, "enc_off": enc_off, "enc_size": enc_size, "count": count, "items_off": 0, "items_size": 0,
+                "content_type": 0, "key_type": h[0xE7] & 7, "iv": bytes(h[0x70:0x80]), "sfo": b"",
+                "content_id": h[0x30:0x60].split(b"\0")[0].decode("ascii", "replace")}
+        off, sfo = 0, (0, 0)
+        for _ in range(min(meta_cnt, 64)):
+            if off + 16 > len(meta):
+                break
+            pid, ln = struct.unpack(">II", meta[off:off + 8])
+            if pid == 2:
+                info["content_type"] = struct.unpack(">I", meta[off + 8:off + 12])[0]
+            elif pid == 13:
+                info["items_off"], info["items_size"] = struct.unpack(">II", meta[off + 8:off + 16])
+            elif pid == 14:
+                sfo = struct.unpack(">II", meta[off + 8:off + 16])
+            off += 8 + ln
+        ct = info["content_type"]
+        if ct not in PSN_PKG_KINDS:
+            what = PSN_PKG_OTHER.get(ct, f"a kind of package (type {ct:#x})")
+            raise ValueError(f"this package holds {what}, not a PSP or PS Vita game, patch or DLC, so it isn't unpacked here")
+        info["kind"] = PSN_PKG_KINDS[ct]
+        if rev != 0x8000:
+            raise ValueError("this is a debug package, not a retail one; only retail packages can be unpacked")
+        if (info["kind"] == "vita") != (info["key_type"] in (2, 3, 4)) or info["key_type"] == 0:
+            raise ValueError(f"this package says it is opened with a kind of key (type {info['key_type']}) that doesn't fit what it holds; it may be damaged")
+        if info["kind"] == "vita" and 16 <= sfo[1] <= 1 << 16:
+            f.seek(sfo[0])
+            info["sfo"] = f.read(sfo[1])
+    cid = info["content_id"]
+    info["id"] = cid[7:16] if len(cid) >= 16 else cid
+    return info
+
+
+def psn_pkg_keys(info):
+    """(the package's own key, the PS3 package key or None) for a PSP or PS Vita package, from the key store. Raises PsnKeyNeeded."""
+    store, kt = key_store(), info["key_type"]
+    if kt == 1:
+        if "psp_pkg" not in store:
+            raise PsnKeyNeeded("this needs the PSP package key: Console setup, PSP packages, and choose your RPCS3")
+        return store["psp_pkg"], store.get("ps3_pkg")
+    vk = store.get(f"vita_pkg_{kt - 1}")
+    if not vk:
+        raise PsnKeyNeeded("this needs the PS Vita package keys: Console setup, PS Vita packages, and choose your RPCS3 or Vita3K")
+    return aes_ecb(vk)(info["iv"]), None
+
+
+class PsnPkg:
+    """An open PSP or PS Vita package: its files (self.items: dicts with 'name', 'off', 'size', 'dir', 'enc' (the AES function that opens
+    it)) and their bytes (read(item, pos, n), decrypted; raw(pos, n) as stored)."""
+
+    def __init__(self, info):
+        self.info = info
+        main, ps3 = psn_pkg_keys(info)
+        self.f = open(info["path"], "rb")
+        try:
+            self.enc, self.enc_ps3 = aes_ecb(main), (aes_ecb(ps3) if ps3 else None)
+            self.items = self._items()
+        except BaseException:
+            self.f.close()
+            raise
+
+    def close(self):
+        self.f.close()
+
+    def raw(self, pos, n):
+        self.f.seek(pos)
+        d = self.f.read(n)
+        if len(d) != n:
+            raise UnpackError("this package is cut short")
+        return d
+
+    def stream(self, enc, pos, n):
+        """n bytes of the encrypted area from pos, decrypted with enc (AES-CTR, the counter being the IV plus the block number)."""
+        return _xor(self.raw(self.info["enc_off"] + pos, n), ctr_keystream(enc, self.info["iv"], pos, n)) if n else b""
+
+    def _items(self):
+        info = self.info
+        count, base, dsize = info["count"], info["items_off"], info["enc_size"]
+        if not 0 < count < 1_000_000 or base + count * 32 > dsize:
+            raise UnpackError("this package's file table is damaged")
+        table = self.stream(self.enc, base, count * 32)
+        out = []
+        for i in range(count):
+            e = table[32 * i:32 * i + 32]
+            name_off, name_size, off, size = struct.unpack(">IIQQ", e[:24])
+            psp_type, flags = e[24], e[27]
+            if name_size > 1024 or name_off + name_size > dsize or off + size > dsize:
+                raise PkgKeyError("that key doesn't open this package (its file list came out as nonsense)")
+            enc = self.enc
+            if info["kind"] in ("psp", "psx") and psp_type != 0x90:     # pkg2zip: these files of a PSP package use the PS3 package key
+                if self.enc_ps3 is None:
+                    raise PsnKeyNeeded("this PSP package also needs the PS3 package key: Console setup, PS3 packages, and choose your RPCS3")
+                enc = self.enc_ps3
+            raw = self.stream(enc, name_off, name_size).split(b"\0")[0]
+            try:
+                name = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raise PkgKeyError("that key doesn't open this package (its file names came out as nonsense)") from None
+            if not name or any(ord(c) < 32 for c in name):
+                raise PkgKeyError("that key doesn't open this package (its file names came out as nonsense)")
+            out.append({"name": name, "off": off, "size": size, "dir": flags in (4, 18), "enc": enc})
+        return out
+
+    def find(self, name):
+        return next((i for i in self.items if i["name"] == name and not i["dir"]), None)
+
+    def read(self, item, pos, n):
+        return self.stream(item["enc"], item["off"] + pos, n)
+
+    def chunks(self, item, chunk=1 << 20):
+        pos, left = 0, item["size"]
+        while left > 0:
+            n = min(chunk, left)
+            yield self.read(item, pos, n)
+            pos += n
+            left -= n
+
+
+def _psn_parts(name):
+    """A file name from a package -> its path parts as bytes; raises UnpackError for one that would point outside its folder."""
+    parts = [x for x in name.replace("\\", "/").split("/") if x not in ("", ".")]
+    if not parts or ".." in parts or ":" in parts[0]:
+        raise UnpackError(f"this package holds a file name that isn't a plain path ({name!r}); nothing was unpacked")
+    return tuple(x.encode("utf-8") for x in parts)
+
+
+def _psn_source(pk, files, prefix=()):
+    """(entries, read, close) for [(name, src, size)] (src: a package item, ('raw', pos) or ('mem', bytes)), each folder listed once,
+    every path under prefix (path parts as bytes). close closes the package."""
+    ents, seen = [], set()
+    for k in range(1, len(prefix) + 1):
+        seen.add(prefix[:k])
+        ents.append((prefix[:k], False, None, 0))
+    for name, src, size in files:
+        parts = prefix + (_psn_parts(name) if isinstance(name, str) else name)
+        for k in range(len(prefix) + 1, len(parts) + (0 if src is not None else 1)):
+            if parts[:k] not in seen:
+                seen.add(parts[:k])
+                ents.append((parts[:k], False, None, 0))
+        if src is not None:
+            ents.append((parts, True, src, size))
+
+    def read(src, size, chunk=1 << 20):
+        if isinstance(src, dict):
+            yield from pk.chunks(dict(src, size=size), chunk)
+        elif src[0] == "mem":
+            yield src[1][:size]
+        else:
+            pos = src[1]
+            while size > 0:
+                n = min(chunk, size)
+                yield pk.raw(pos, n)
+                pos += n
+                size -= n
+    return ents, read, pk.close
+
+
+def vita_pkg_info(info):
+    """A Vita package's plain param.sfo -> vita_info's findings (what a dump of it would say), with 'prefix': the folders pkg2zip puts it
+    in (app/TITLEID, patch/TITLEID or addcont/TITLEID/LABEL), and 'min_fw'."""
+    sfo = read_sfo(info["sfo"]) if info["sfo"] else {}
+    if not sfo:
+        raise ValueError("this PS Vita package has no readable param.sfo, so it is probably damaged")
+    text = lambda v: " ".join(str(v).split())                     # noqa: E731
+    cid = str(sfo.get("CONTENT_ID", "")).strip() or info["content_id"]
+    tid = cid[7:16] if len(cid) >= 16 else info["id"]
+    kind = "DLC" if info["content_type"] == 0x16 else "patch" if str(sfo.get("CATEGORY", "")).strip() == "gp" else "game"
+    title = text(sfo.get("TITLE", "")) or text(sfo.get("STITLE", ""))
+    label = cid[20:36] if len(cid) >= 36 else ""
+    if not re.fullmatch(r"[A-Z]{4}[0-9]{5}", tid) or (kind == "DLC" and not re.fullmatch(r"[A-Za-z0-9_]{1,16}", label)):
+        raise ValueError(f"this PS Vita package's content ID ({cid}) isn't in the usual shape, so it wasn't trusted")
+    prefix = (b"addcont", tid.encode(), label.encode()) if kind == "DLC" else (b"patch" if kind == "patch" else b"app", tid.encode())
+    return {"id": tid, "title": title, "kind": kind, "version": str(sfo.get("APP_VER", "")).strip(), "content_id": cid,
+            "region": VITA_REGIONS.get(cid[:2].upper(), ""), "dlcs": [(b"", cid, title)] if kind == "DLC" else [], "decrypted": False,
+            "why": "", "maidump": False, "license": False, "prefix": prefix, "min_fw": str(sfo.get("PSP2_DISP_VER", "")).strip()}
+
+
+def vita_pkg_source(info, vita, rif, prefix=()):
+    """(entries, read, close) for what pkg2zip unpacks from a PS Vita package, relative to the game's folder (under prefix, when given):
+    its files as the package holds them, sce_sys/package/digs.bin as body.bin (stored, not decrypted), head.bin (the package up to the
+    end of its file table), tail.bin (what follows its encrypted area), stat.bin (768 zero bytes) and work.bin (the licence; not for a
+    patch). Raises PsnKeyNeeded when the keys aren't set up."""
+    pk = PsnPkg(info)
+    try:
+        files = []
+        for it in pk.items:
+            if it["dir"]:
+                files.append((it["name"], None, 0))
+            elif it["name"] == "sce_sys/package/digs.bin":
+                files.append(("sce_sys/package/body.bin", ("raw", info["enc_off"] + it["off"]), it["size"]))
+            else:
+                files.append((it["name"], it, it["size"]))
+        head = info["enc_off"] + info["items_size"]
+        tail = info["enc_off"] + info["enc_size"]
+        files += [("sce_sys/package", None, 0), ("sce_sys/package/head.bin", ("raw", 0), head),
+                  ("sce_sys/package/tail.bin", ("raw", tail), info["size"] - tail), ("sce_sys/package/stat.bin", ("mem", bytes(768)), 768)]
+        if rif and vita["kind"] != "patch":
+            files.append(("sce_sys/package/work.bin", ("mem", rif), len(rif)))
+        names = {}
+        for n, src, size in files:                       # a later entry of the same name (pkg2zip writes over) wins; folders stay first
+            names[n] = (n, src, size) if src is not None or n not in names else names[n]
+        return _psn_source(pk, list(names.values()), prefix)
+    except BaseException:
+        pk.close()
+        raise
+
+
+# ---- licences (zRIF, work.bin, .rif): never asked for; looked up beside the package and in the licence list
+def zrif_decode(text):
+    """A zRIF string -> the licence it holds (512 bytes for a Vita game or DLC, 1024 for PSM), or None when it isn't one."""
+    import base64
+    t = re.sub(r"\s", "", str(text))
+    try:
+        raw = base64.b64decode(t + "=" * (-len(t) % 4), validate=True)
+        if len(raw) < 6 or raw[0] & 0x0F != 8 or ((raw[0] << 8) | raw[1]) % 31:
+            return None
+        if not _ZRIF_DICT:
+            _ZRIF_DICT.append(zlib.decompress(base64.b64decode(ZRIF_DICT_Z)))
+        d = zlib.decompressobj(wbits=10, zdict=_ZRIF_DICT[0])
+        rif = d.decompress(raw, 2048) + d.flush()
+    except (ValueError, zlib.error):
+        return None
+    return rif if len(rif) in (512, 1024) and rif_content_id(rif) else None
+
+
+def rif_content_id(rif):
+    """The content ID a licence is for (work.bin, a .rif, a decoded zRIF), or '' when it isn't one."""
+    off = 0x50 if len(rif) == 1024 else 0x10
+    cid = bytes(rif[off:off + 0x30]).split(b"\0")[0].decode("ascii", "replace")
+    return cid if CONTENT_ID_RE.fullmatch(cid) else ""
+
+
+LICENCE_TEXT = (".txt", ".tsv", ".csv", ".zrif", ".json", ".lst")
+_ZRIF_TOKEN = re.compile(rb"[A-Za-z0-9+/]{40,}={0,2}")
+
+
+def _licences_in_file(p, out):
+    """The licences in one file, added to out {content ID: licence bytes}: a work.bin or .rif (512 or 1024 bytes), or any text
+    holding zRIF strings (a NoPayStation .tsv, a list of zRIFs)."""
+    try:
+        size = p.stat().st_size
+        if size in (512, 1024) and p.suffix.lower() in (".bin", ".rif"):
+            rif = p.read_bytes()
+            if rif_content_id(rif):
+                out.setdefault(rif_content_id(rif), rif)
+        elif p.suffix.lower() in LICENCE_TEXT and size <= 64 << 20:
+            for m in _ZRIF_TOKEN.finditer(p.read_bytes()):
+                rif = zrif_decode(m.group().decode("ascii"))
+                if rif:
+                    out.setdefault(rif_content_id(rif), rif)
+    except OSError:
+        pass
+
+
+def licences_in(path, depth=4, limit=50_000):
+    """{content ID: licence bytes} in a licence list: one file, or a folder (looked through up to depth levels down)."""
+    p, out = Path(path), {}
+    if p.is_file():
+        _licences_in_file(p, out)
+    elif p.is_dir():
+        seen = 0
+        for dp, dns, fns in os.walk(p):
+            if len(Path(dp).relative_to(p).parts) >= depth:
+                dns[:] = []
+            for fn in fns:
+                seen += 1
+                if seen > limit:
+                    return out
+                if fn.lower().endswith((".bin", ".rif") + LICENCE_TEXT):
+                    _licences_in_file(Path(dp, fn), out)
+    return out
+
+
+_LICENCE_CACHE = {}                   # path -> (a stamp of the file or folder, {content ID: licence}); only the path is ever saved
+
+
+def licence_index(path):
+    """The licences in the licence list at path, read once and kept while the file (or folder) is unchanged."""
+    if not path:
+        return {}
+    p = Path(path)
+    try:
+        st = p.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    got = _LICENCE_CACHE.get(str(p))
+    if got and got[0] == stamp and (p.is_file() or time.time() - got[2] < 30):
+        return got[1]
+    idx = licences_in(p)
+    _LICENCE_CACHE[str(p)] = (stamp, idx, time.time())
+    return idx
+
+
+def licence_list_line(path):
+    """One line for the PS Vita card of Console setup: the chosen licence list and how many licences it holds."""
+    if not path:
+        return ("Licences are found by themselves beside each package (work.bin, <CONTENT_ID>.rif, or a zRIF in a text file). "
+                "A licence list (a NoPayStation .tsv, zRIF text files or a folder of work.bin/.rif files) can add more.")
+    if not Path(path).exists():
+        return f"Licence list: {path} (not found)."
+    n = len(licence_index(path))
+    return f"Licence list: {Path(path).name}, {n} licence{'s' if n != 1 else ''}."
+
+
+def vita_licence(info, vita):
+    """The licence for a Vita package's content -> (licence bytes, where it was found), or (None, '') when there is none. Looked for
+    beside the package first (work.bin, <CONTENT_ID>.rif or .bin, any .rif or .bin, a zRIF in a text file in its folder), then in the
+    licence list. Only a licence for this content ID is taken (pkg2zip checks the same)."""
+    cid, folder = vita["content_id"], Path(info["path"]).parent
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        names = []
+    low = {n.lower(): n for n in names}
+    first = [low[n] for n in ("work.bin", f"{cid}.rif".lower(), f"{cid}.bin".lower()) if n in low]
+    rest = [n for n in names if n not in first and n.lower().endswith((".rif", ".bin") + LICENCE_TEXT)]
+    for n in first + rest:
+        found = {}
+        _licences_in_file(folder / n, found)
+        if cid in found:
+            return found[cid], f"{n} beside the package"
+    lst = VITA_LICENCES[0]
+    rif = licence_index(lst).get(cid) if lst else None
+    if rif:
+        return rif, f"the licence list ({Path(lst).name})"
+    return None, ""
+
+
+def vita_licence_missing(job):
+    """Look up a Vita package's licence again (job.licence) -> why it is missing, in words, or '' (found, or a patch, which needs none)."""
+    v = job.vita
+    if v.get("kind") == "patch":
+        job.licence = (None, "")
+        return ""
+    job.licence = vita_licence(job.psn, v)
+    if job.licence[0]:
+        return ""
+    return (f"licence missing: no licence for {v['content_id']} was found beside the package (work.bin, {v['content_id']}.rif, or a zRIF "
+            "in a text file) or in the licence list (Console setup, PS Vita packages, Licence list…)")
+
+
+def vita_licence_status(job):
+    """Show in the list whether a Vita package's licence is there: 'Missing licence' with the reason, or back to 'Queued' once found."""
+    why = vita_licence_missing(job)
+    if why:
+        job.status, job.result = "Missing licence", why
+    elif job.status == "Missing licence":
+        job.status, job.result = "Queued", ""
+
+
+def psp_title(sfo):
+    """The title pkg2zip names a PSP package's ISO and folder after: STITLE (else TITLE), with what file names can't hold left out."""
+    t = str(sfo.get("STITLE", "") or sfo.get("TITLE", ""))
+    t = "".join(" -" if c == ":" else " " if c == "\n" else c for c in t if c in ":\n" or (ord(c) >= 32 and c not in '<>"/\\|?*' and ord(c) != 127))
+    return t.strip(" .")
+
+
+def psp_pkg_info(info):
+    """A PSP package opened with the user's keys -> {'title', 'category', 'type' (pkg2zip's PSP, PSP-Go, PSP-Mini, PSP-NeoGeo, PSP-PCEngine
+    or PSX), 'iso' (whether its EBOOT.PBP holds a game image: NPUMDIMG), 'iso_size'}."""
+    pk = PsnPkg(info)
+    try:
+        out = {"title": "", "category": "", "iso": False, "iso_size": 0}
+        sfo_item = pk.find("PARAM.SFO")
+        if sfo_item and 16 <= sfo_item["size"] <= 1 << 16:
+            sfo = read_sfo(pk.read(sfo_item, 0, sfo_item["size"]))
+            out["title"], out["category"] = psp_title(sfo), str(sfo.get("CATEGORY", "")).strip()
+        ct = info["content_type"]
+        out["type"] = "PSX" if info["kind"] == "psx" else ("PSP-PCEngine" if out["category"] == "HG" else "PSP") if ct == 7 else PSP_PKG_TYPES[ct]
+        eb = pk.find("USRDIR/CONTENT/EBOOT.PBP")
+        if info["kind"] == "psp" and eb and eb["size"] >= 0x28:
+            head = pk.read(eb, 0, 0x28)
+            po = struct.unpack_from("<I", head, 0x24)[0]
+            if head[:4] == b"\0PBP" and po % 16 == 0 and po + 256 <= eb["size"]:
+                ps = pk.read(eb, po, 0x10)
+                if ps[:8] == b"NPUMDIMG":
+                    out["iso"] = True
+                    out["iso_size"] = eb["size"]
+        return out
+    finally:
+        pk.close()
+
+
+def psp_folder_source(info, psp, prefix=()):
+    """(entries, read, close) for the EBOOT.PBP layout of a PSP or PS1 package, as pkg2zip writes it: pspemu/PSP/GAME/ID/ holding, for a PS1
+    classic, EBOOT.PBP and DOCUMENT.DAT (mmozeiko's pkg2zip); for a PSP package every file of USRDIR/CONTENT (pkg2zip -p, lusid1's)."""
+    pk = PsnPkg(info)
+    try:
+        game = (b"pspemu", b"PSP", b"GAME", info["id"][:9].encode())
+        files = []
+        for it in pk.items:
+            n = it["name"]
+            if it["dir"] or not n.startswith("USRDIR/CONTENT/"):
+                continue
+            rest = n[len("USRDIR/CONTENT/"):]
+            if info["kind"] == "psx" and rest not in ("EBOOT.PBP", "DOCUMENT.DAT"):
+                continue
+            files.append((game + _psn_parts(rest), it, it["size"]))
+        if not any(f[0][-1] == b"EBOOT.PBP" for f in files):
+            raise UnpackError("this package holds no USRDIR/CONTENT/EBOOT.PBP, so there is no PSP game in it to unpack")
+        return _psn_source(pk, files, prefix)
+    except BaseException:
+        pk.close()
+        raise
+
+
+def psn_pkg_analyze(job):
+    """Job._analyze for a PSP or PS Vita package: fills the job in. Listing needs no keys (a Vita package's param.sfo is stored plain);
+    with them, a PSP package's title is read too. A Vita game or DLC without its licence is listed as 'Missing licence'."""
+    p = job.path
+    info = job.psn = psn_pkg_header(p)
+    job.size, job.src_files, job.auto_type, job.types = info["size"], [p], "DVD", ["MODE1"]
+    job.zar_raw = info["enc_size"]
+    if info["kind"] == "vita":
+        v = job.vita = vita_pkg_info(info)
+        job.container, job.platform = "vitapkg", "PS Vita"
+        tags = [x for x in (v["id"], v["version"] and "version " + v["version"], v["region"]) if x]
+        job.reason = (f"PS Vita {v['kind']} package: " + (v["title"] or "title unknown") + (f" ({', '.join(tags)})" if tags else "")
+                      + "; unpacked as pkg2zip does (NoNpDrm layout)")
+        try:
+            psn_pkg_keys(info)
+        except PsnKeyNeeded as e:
+            job.warn = str(e)
+        vita_licence_status(job)
+        return
+    job.container, job.platform = "psppkg", "PSP"
+    job.psp = {"title": "", "category": "", "type": "PSX" if info["kind"] == "psx" else PSP_PKG_TYPES[info["content_type"]], "iso": info["kind"] == "psp",
+               "iso_size": 0, "known": False}
+    try:
+        job.psp.update(psp_pkg_info(info), known=True)
+    except PsnKeyNeeded as e:
+        job.warn = str(e)
+    except UnpackError as e:
+        job.warn = f"it can't be unpacked: {e}"
+    x = job.psp
+    what = {"PSX": "PS1 classic", "PSP-Mini": "PSP mini", "PSP-Go": "PSP Go game", "PSP-NeoGeo": "PSP NeoGeo game",
+            "PSP-PCEngine": "PSP PC Engine game"}.get(x["type"], "PSP game")
+    job.reason = f"{what} package: " + (x["title"] or "title unknown") + f" ({info['id']})"
+    if x["iso"] and x["known"]:
+        job.zar_raw = x["iso_size"]
+
+
+def psn_pkg_targets(job):
+    """[(key, label)] for a PSP or PS Vita package."""
+    if job.container == "vitapkg":
+        return [("folder", "→ Folder, NoNpDrm layout as pkg2zip writes it (files stay encrypted)"), ("zar", job_target_label(job, "zar"))]
+    return [("folder", "→ EBOOT.PBP in pspemu/PSP/GAME (as pkg2zip writes it)")]
+
+
+def psn_pkg_stem(job):
+    """The name of what a package becomes: a Vita one as a dump of it is named (vita_stem); a PSP one as pkg2zip names it."""
+    if job.container == "vitapkg":
+        return vita_stem(job.vita, job.home.stem)
+    x, gid = job.psp, job.psn["id"]
+    title = x.get("title") or gid
+    return f"{title} [{gid}] [{x.get('type', 'PSP')}]"
 
 
 # ---- Nintendo Switch: NSP <-> XCI (the user's own keys; none are shipped)
@@ -15530,6 +16045,8 @@ class App:
             return ps4_zar_stem(job.ps4, job.home.stem) if (job.target or "").startswith("zar") else ps4_pkg_folder_stem(job.ps4, job.home.stem)
         if job.container in VITA_TARGETS:             # a Vita dump: named by its title ID and kind, as a PS4 folder is
             return vita_stem(job.vita, job.home.stem)
+        if job.container in PSN_PKG_TARGETS:          # a PSP or Vita package: its file name is a code; named as a dump of it, or as pkg2zip names it
+            return psn_pkg_stem(job)
         stem = job.home.name if job.container in ("xfolder", "ps3folder", "psnfolder", "swfolder") else job.split_stem if job.container == "ps3parts" else job.home.stem
         if job.container == "god":                    # the package's file name is a code: the game's own name (and its disc number, when it has several) is what a person looks for
             g = job.god
@@ -16107,6 +16624,8 @@ class App:
             return self.do_ps3_to_iso(job, o)
         if t == "iso" and job.container == "ps3parts":
             return self.do_join_ps3(job, o)
+        if job.container in PSN_PKG_TARGETS:
+            return self.do_psn_pkg(job, o)
         if t == "zar":
             return self.do_to_zar(job, o)
         if t == "pkg" and job.container == "psnfolder":
@@ -16847,6 +17366,8 @@ class App:
             return ps3_folder_source(job.path, bool(getattr(self, "cur_opts", {}).get("ps3_update")))
         if job.container in VITA_TARGETS:
             return vita_job_source(job.path, job.container)
+        if job.container == "vitapkg":
+            return vita_pkg_source(job.psn, job.vita, job.licence[0])
         return iso_source(job.path)
 
     def verify_wanted(self):
@@ -16912,7 +17433,7 @@ class App:
         prog(1.0)
 
     def xbox_job_is_iso(self, job):
-        return job.container not in ("zar", "xfolder", "ps4folder", "ps4pkg", "ps3folder", "vitazip", "vitafolder")
+        return job.container not in ("zar", "xfolder", "ps4folder", "ps4pkg", "ps3folder", "vitazip", "vitafolder", "vitapkg")
 
     def do_zar_to_iso(self, job, o):
         ext = ".xiso.iso" if job.target == "xiso" else ".iso"
@@ -16957,7 +17478,8 @@ class App:
         part = out.with_name(out.name + ".part")
         what = (f"PS4 {job.ps4['kind']} folder" if job.container == "ps4folder" else f"PS4 {job.ps4['kind']} package" if job.container == "ps4pkg"
                 else "PS3 game folder" if job.container == "ps3folder"
-                else f"PS Vita {job.vita['kind']} {'zip' if job.container == 'vitazip' else 'folder'}" if job.container in VITA_TARGETS else "Xbox 360")
+                else f"PS Vita {job.vita['kind']} {'zip' if job.container == 'vitazip' else 'folder'}" if job.container in VITA_TARGETS
+                else f"PS Vita {job.vita['kind']} package" if job.container == "vitapkg" else "Xbox 360")
         self.post("log", f"\n{job.path.name}  [{what} → ZAR]", "info")
         if job.container == "ps3folder":
             self.post("log", f"{job.path.name}: a PS3 ZAR is experimental. Only RPCS3 test builds read one (pull request 19437, not merged yet); "
@@ -16965,7 +17487,7 @@ class App:
             if not o.get("ps3_update") and _child(job.path, "PS3_UPDATE") is not None:
                 self.post("log", f"{job.path.name}: the files in PS3_UPDATE (a system update that no emulator uses) are left out; the folder is kept, empty. "
                                  "Settings, Formats can keep them.", "info")
-        if job.container in VITA_TARGETS:
+        if job.container in VITA_TARGETS or job.container == "vitapkg":
             self.post("log", f"{job.path.name}: no PS Vita emulator or decompilation tool reads a ZAR yet. It keeps the dump's files as they are, "
                              "and Game Format Converter Enhanced turns it back into the folder.", "info")
         try:
@@ -17076,6 +17598,64 @@ class App:
         self.post("log", f"OK  {finals[0]}  ({fmt_size(job.size)} → {fmt_size(job.out_size)})", "ok")
         if o["delete_src"]:
             self.remove_sources(job, o)
+
+    def do_psn_pkg(self, job, o):
+        """A PSP or PS Vita package, unpacked as pkg2zip does: a Vita game, patch or DLC -> its NoNpDrm folder (app/, patch/ or addcont/)
+        or a ZAR of the game's folder; a PSP or PS1 package -> its EBOOT.PBP folder (pspemu/PSP/GAME/ID). A Vita game or DLC whose licence
+        isn't found is skipped, with the reason in its row."""
+        t = (job.target or "").partition("_d")[0]
+        if job.container == "vitapkg":
+            why = vita_licence_missing(job)
+            if why:
+                job.status, job.result = "Skipped (licence missing)", why
+                self.post("log", f"{job.path.name}: skipped, {why}.", "warn")
+                return
+            if job.licence[1]:
+                self.post("log", f"{job.path.name}: licence for {job.vita['content_id']} from {job.licence[1]}.", "info")
+            if t == "zar":
+                return self.do_to_zar(job, o)
+        out, skip = self.folder_target(job, o)
+        if skip:
+            return
+        what = f"PS Vita {job.vita['kind']} package" if job.container == "vitapkg" else f"{job.psp.get('type', 'PSP')} package"
+        self.post("log", f"\n{job.path.name}  [{what} → folder, as pkg2zip unpacks it, opened with your own keys]", "info")
+        ok = False
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            if job.container == "vitapkg":
+                ents, read, close = vita_pkg_source(job.psn, job.vita, job.licence[0], job.vita["prefix"])
+            else:
+                ents, read, close = psp_folder_source(job.psn, job.psp)
+            try:
+                self.unpack_entries(job, ents, read, out, self.cso_progress(job, "Unpacking"), "utf-8", lambda r: ps3_folder_source(r, True))
+            finally:
+                close()
+            ok = True
+        except PsnKeyNeeded as e:
+            job.status, job.result = "Failed (setup needed)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+        except PkgKeyError as e:
+            job.status, job.result = "Failed (wrong key)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+        except UnpackError as e:
+            if self.stop_flag:
+                job.status = "Stopped"
+            else:
+                job.status, job.result = "Failed (can't unpack)", str(e)
+                self.post("log", f"{job.path.name}: {e}", "err")
+        except OSError as e:
+            job.status, job.result = "Failed (disk)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+        finally:
+            if not ok:
+                shutil.rmtree(out, ignore_errors=True)
+        if ok:
+            self.folder_finish(job, out)
+            if job.container == "vitapkg":
+                self.post("log", "The files stay encrypted as in the package (the NoNpDrm layout pkg2zip writes): NoNpDrm on a Vita, or Vita3K, runs "
+                                 "them with sce_sys/package/work.bin" + (" (a patch needs none)." if job.vita["kind"] == "patch" else "."), "info")
+            if o["delete_src"]:
+                self.remove_sources(job, o)
 
     def do_pkg_to_folder(self, job, o):
         """PS3 packages (a game, then its updates) -> the game's folder, opened with the package key from the key store."""
