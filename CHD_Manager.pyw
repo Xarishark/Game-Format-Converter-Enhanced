@@ -13306,12 +13306,6 @@ class App:
                         variable=v["ps3_split"]).grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(g4, text="Keep the PS3_UPDATE folder when making an ISO (a system update on real discs; no emulator uses it)",
                         variable=v["ps3_update"]).grid(row=1, column=0, sticky="w", pady=(6, 0))
-        g6 = ttk.LabelFrame(f, text=" Keys (Wii; PS3, PSP, PS Vita and PS4 packages; Switch) ", padding=10)
-        g6.grid(row=5, column=0, sticky="ew", pady=(8, 0))
-        ttk.Label(g6, style="Muted.TLabel", wraplength=560, justify="left",
-                  text="The keys these need are taken once from your own emulator (for the Switch, your own prod.keys), all in one window. "
-                       "Game Format Converter Enhanced contains no keys and never downloads them.").grid(row=0, column=0, sticky="w")
-        ttk.Button(g6, text="Console setup…", command=self.show_console_setup).grid(row=1, column=0, sticky="w", pady=(8, 0))
 
         # --- Output
         f = tab("Output")
