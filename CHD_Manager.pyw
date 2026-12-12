@@ -7368,7 +7368,7 @@ def ps_game_folder_of(path):
 PS4_KEYS = {}                  # the user's own PS4 package keys, filled in by the key store: {'dk3': ..., 'fake': ..., 'debugrif': ...}
 PS4_KEY_NAMES = {"dk3": "PkgDerivedKey3Keyset", "fake": "FakeKeyset", "debugrif": "DebugRifKeyset"}
 PS4_KEY_HELP = ("PS4 packages are opened with keys that Game Format Converter Enhanced doesn't contain and never downloads. They are read from "
-                "your own copy of a program that has them: shadPS4 0.7.0 or older, or the ShadPs4Plus PkgExtractor (Settings, Formats, PlayStation 4)")
+                "your own copy of a program that has them: shadPS4 0.7.0 or older, or the ShadPs4Plus PkgExtractor (cli: --keys-from with that program, its folder or its download)")
 PS4_PKG_PATCH_FLAGS = 0x40300000         # the content flags shadPS4's installer takes for a patch (FIRST_PATCH, PATCHGO, SUBSEQUENT/DELTA/CUMULATIVE_PATCH)
 PS4_SECTOR = 0x1000                      # the PFS image's XTS sector
 
@@ -11751,6 +11751,12 @@ def apply_stored_keys():
             WII_KEYS[i] = store[k]
     if not PKG_KEY[0] and "ps3_pkg" in store:
         PKG_KEY[0] = store["ps3_pkg"]
+    for short, stored in (("dk3", "ps4_pkg_derived_key3"), ("fake", "ps4_fake"), ("debugrif", "ps4_debug_rif")):
+        k = ps4_keyset(stored) if stored in store else None    # the PS4 package reader takes its keys from PS4_KEYS
+        if k:
+            PS4_KEYS[short] = k
+        else:
+            PS4_KEYS.pop(short, None)                               # taken out of the store: no longer usable
 
 
 def pkg_key_for(o):
