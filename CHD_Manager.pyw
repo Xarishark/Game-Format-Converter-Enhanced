@@ -4730,8 +4730,8 @@ class Job:
             return [(k, job_target_label(self, k)) for k in PS4_FOLDER_TARGETS]
         if self.container == "ps4pkg":              # a PS4 package: the game folder shadPS4's installer would make, or a ZAR of it, made straight from the package
             return [] if self.no_target else [(k, job_target_label(self, k)) for k in ("folder", "zar")]
-        if self.container == "ps5pkg":              # a PS5 package: only recognised
-            return []
+        if self.container == "ps5pkg":              # a PS5 fake package: the game folder SharpEmu's installer would make, or a ZAR of it, made straight from the package
+            return [] if self.no_target else [(k, job_target_label(self, k)) for k in ("folder", "zar")]
         if self.container == "ps5folder":           # a PS5 game folder: a ZAR of it, which KytyPS5 and SharpEmu run as it is
             return [("zar", job_target_label(self, "zar"))]
         if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it (experimental)
@@ -4905,13 +4905,28 @@ class Job:
                 self.warn = ("it needs your own keys to be converted to an XCI, and none are set up yet "
                              "(Console setup, Switch: choose your prod.keys file)")
             return
-        if ext == ".pkg" and not p.is_dir() and pkg_console(p) in ("PS5", "PS5 part"):     # a PS5 package: recognised, and nothing can open it
-            cid = re.search(r"[A-Z]{2}[0-9]{4}-([A-Z]{4}[0-9]{5})_[0-9]{2}-[A-Z0-9]{16}", p.name)
+        if ext == ".pkg" and not p.is_dir() and pkg_console(p) in ("PS5", "PS5 part"):     # a PS5 package (one file, or a set of pieces): a fake one unpacks without keys
+            n = self.ps5 = ps5_pkg_info(p)
             self.container, self.platform, self.types = "ps5pkg", "PS5", ["MODE1"]
-            self.size, self.src_files = p.stat().st_size, [p]
-            self.reason = ("PS5 package" if pkg_console(p) == "PS5" else "a piece of a PS5 package split into parts") + (f" ({cid.group(1)})" if cid else "")
-            self.no_target = ("PS5 packages can't be unpacked: their contents are encrypted for a PS5 console, and Game Format Converter Enhanced "
-                              "has no way to decrypt them. Nothing in it was changed")
+            self.path = self.home = n["pieces"][0]                  # a set of pieces is one item, whichever piece was added
+            self.size, self.src_files = n["size"], n["pieces"]
+            self.zar_raw = n["size"]                                # until the package is opened: about its own size (its files are stored compressed)
+            self.auto_type = "DVD"
+            pieces = f" in {len(n['pieces'])} pieces" if len(n["pieces"]) > 1 else ""
+            self.reason = ps5_reason(n, "package" + pieces)
+            if n["retail"]:
+                self.no_target = "It can't be unpacked: " + PS5_RETAIL + ". Nothing in it was changed"
+                return
+            try:
+                pk = Ps5Pkg(p)                                       # opened now, so a package that can't be unpacked is said at once
+            except UnpackError as e:
+                self.no_target = f"It can't be unpacked: {e}. Nothing in it was changed"
+            else:
+                self.zar_raw = pk.total + sum(size for _p, _o, size in pk.sys)
+                if pk.locked:
+                    self.warn = ("it is extra content that only grants the content (a key-only package: its file system is locked to the console and "
+                                 "holds no game files), so only its sce_sys files (param.json, the icon) come out")
+                pk.close()
             return
         if ext == ".pkg" and not p.is_dir() and pkg_console(p) == "PS4":   # a PS4 package: the game folder as shadPS4's installer writes it, or a ZAR of that
             n = self.ps4 = ps4_pkg_info(p)
@@ -8155,6 +8170,1495 @@ def ps5_folder_info(path):
 def ps5_reason(info, what):
     return (f"PS5 {what}, {info['kind']}: " + (info["title"] or "title unknown")
             + f" ({', '.join(x for x in (info['id'], info['version'] and 'version ' + info['version'], info['region']) if x)})")
+
+
+# --------------------------------------------------------------------------- PlayStation 5: packages (.pkg)
+# A PS5 package starts with 7F 'FIH', a little-endian header. A big one may come in pieces (name_0.pkg, name_1.pkg, ...), which are one
+# file cut up: the whole set is one item, whichever piece is added. In it are an outer PFS file system and, at its end, the CNT container
+# (the PS4 package's 7F 'CNT' format) holding sce_sys's small files (param.json, icon0.png, ...), most of them stored plain. The outer
+# PFS holds two files: pfs_image.dat, the game's own PFS image cut into 256 KiB blocks, each stored as it is or compressed with Oodle
+# Kraken (its block headers left out), and naps_pkg_layout.dat, which says where each block is and how it is compressed. The image's
+# files are under 'uroot'; its superblock, inodes and folders come after the last file. A fake package (fPKG, made for homebrew-enabled
+# consoles) leaves the outer PFS unencrypted (its seed reads 'PPRPLAIN-NOAUTH!'), so it opens without any key: there are no PS5 package
+# keys in this program, and none are taken from an emulator either. A retail package (PlayStation Store or disc) is encrypted for the
+# console it was bought on and can't be opened anywhere else. Extra content whose outer PFS is encrypted only grants the content (a key-only
+# package, as SharpEmu calls it): its sce_sys files are all there is. The files come out as SharpEmu's installer writes them: the CNT
+# container's files in sce_sys, then the image's files (a file of the same name wins); a game in a folder named after its title ID, extra
+# content in addcont/<label> beside it (where SharpEmu looks for it). The layouts follow SharpEmu (src/SharpEmu.HLE/FileSystem/Pkg,
+# GPL-2.0-or-later); the Kraken decoder below is a port of its Kraken.cs (from pkg-to-anyps5, PS5PCEM and LibProsperoPKG, GPL-3.0-or-later).
+PS5_SEED = b"PPRPLAIN-NOAUTH!"           # the outer PFS seed of a fake package: nothing in it is encrypted
+PS5_UBLOCK = 0x40000                     # the inner image's blocks (logical size)
+PS5_RETAIL = ("it is a retail package (from the PlayStation Store or a disc). Its contents are encrypted for the PS5 it was bought on and can't "
+              "be decrypted anywhere else; only fake packages (fPKG, made for homebrew-enabled consoles) can be unpacked")
+PS5_LOCKED = ("its file system is encrypted, as only a retail package's is (one from the PlayStation Store or a disc, locked to the PS5 it was "
+              "bought on), so it can't be unpacked anywhere else")
+PS5_CNT_BOOK = {0x1, 0x10, 0x20, 0x80, 0x100, 0x200}      # the container's own digests, keys and name table: not files of the game
+PS5_CNT_NAMES = {0x400: "license.dat", 0x401: "license.info", 0x402: "nptitle.dat", 0x40A: "imagedigs.dat", 0x1001: "playgo-chunk.dat",
+                 0x1200: "icon0.png", 0x1220: "pic0.png", 0x1240: "snd0.at9", 0x1280: "icon0.dds", 0x12A0: "pic0.dds", 0x2000: "param.json",
+                 0x2010: "playgo-hash-table.dat", 0x2011: "playgo-ficm.dat"}      # entries the name table may leave out
+
+
+def ps5_pkg_pieces(path):
+    """A PS5 package -> ([its piece files in order], problem). A file named like name_3.pkg is one piece of a set that starts with name_0.pkg
+    (which has the 7F 'FIH' header); a package of one file is its only piece. problem is '' when the set is whole as far as names go."""
+    p = Path(path)
+    m = re.fullmatch(r"(.+)_([0-9]+)\.pkg", p.name, re.I)
+    if not m:
+        return [p], ""
+    first = p.with_name(f"{m.group(1)}_0{p.suffix}")
+    try:
+        with open(first, "rb") as f:
+            if f.read(4) != b"\x7fFIH":
+                return [p], ""
+    except OSError:
+        return [p], f"the first piece of this split PS5 package ({first.name}) isn't next to it"
+    out, i = [], 0
+    while True:
+        q = p.with_name(f"{m.group(1)}_{i}{p.suffix}")
+        if not q.is_file():
+            break
+        out.append(q)
+        i += 1
+    return out, ""
+
+
+def ps5_split_first(path):
+    """name_N.pkg, a piece of a split PS5 package -> its first piece (name_0.pkg), which stands for the set; None for anything else."""
+    p = Path(path)
+    m = re.fullmatch(r"(.+)_([0-9]+)\.pkg", p.name, re.I)
+    if not m or not p.is_file():
+        return None
+    first = p.with_name(f"{m.group(1)}_0{p.suffix}")
+    try:
+        with open(first, "rb") as f:
+            return first if f.read(4) == b"\x7fFIH" else None
+    except OSError:
+        return None
+
+
+class _Ps5Parts:
+    """The pieces of a PS5 package, read as the one file they were cut from."""
+
+    def __init__(self, paths):
+        self.files = []
+        try:
+            for x in paths:
+                self.files.append(open(x, "rb"))
+        except BaseException:
+            self.close()
+            raise
+        self.bases, off = [], 0
+        for f in self.files:
+            self.bases.append(off)
+            off += os.fstat(f.fileno()).st_size
+        self.size = off
+
+    def at(self, off, n):
+        if off < 0 or n < 0 or off + n > self.size:
+            raise UnpackError("this PS5 package is cut short (a piece is missing or smaller than it should be)")
+        out = []
+        i = bisect.bisect_right(self.bases, off) - 1
+        while n > 0:
+            end = self.bases[i + 1] if i + 1 < len(self.bases) else self.size
+            f = self.files[i]
+            f.seek(off - self.bases[i])
+            b = f.read(min(n, end - off))
+            if not b:
+                raise UnpackError("this PS5 package is cut short (a piece is missing or smaller than it should be)")
+            out.append(b)
+            off += len(b)
+            n -= len(b)
+            i += 1
+        return out[0] if len(out) == 1 else b"".join(out)
+
+    def close(self):
+        for f in self.files:
+            f.close()
+
+
+def _ps5_dirents(buf, bs):
+    """[(inode, type, name)] of a PFS folder's records (2 a file, 3 a folder); '.' and '..' are left out."""
+    out, pos = [], 0
+    while pos + 16 <= len(buf):
+        ino, typ, nlen, rsz = struct.unpack_from("<IIII", buf, pos)
+        if not (ino or typ or nlen or rsz):                     # the rest of the block is empty
+            pos += bs - pos % bs
+            continue
+        if rsz < 16 or rsz > 0x1000 or nlen > rsz - 16 or pos + rsz > len(buf):
+            raise UnpackError("this PS5 package has a folder in its file system that is damaged")
+        name = buf[pos + 16:pos + 16 + nlen].split(b"\0")[0]
+        pos += rsz
+        if name in (b".", b"..") and typ in (3, 4, 5):
+            continue
+        out.append((ino, typ, name))
+    return out
+
+
+def ps5_pkg_info(path):
+    """The plain parts of a PS5 package -> {'id', 'title', 'kind', 'version', 'content_id', 'region', 'label', 'retail', 'locked', 'pieces',
+    'size'}. locked: the outer PFS is encrypted (retail, or a key-only DLC). Raises ValueError with a plain sentence when it can't be read."""
+    pieces, problem = ps5_pkg_pieces(path)
+    if problem:
+        raise ValueError(problem)
+    src = _Ps5Parts(pieces)
+    try:
+        h = src.at(0, 0x100)
+        if h[:4] != b"\x7fFIH":
+            raise ValueError("this isn't a PS5 package (it doesn't start like one)")
+        pfs_off, pfs_size, sb_off = struct.unpack_from("<QQQ", h, 0x10)
+        cnt_off, = struct.unpack_from("<Q", h, 0x58)
+        cid, param, locked = "", None, True
+        if cnt_off + 0x80 <= src.size and src.at(cnt_off, 4) == b"\x7fCNT":
+            c = src.at(cnt_off, 0x80)
+            cid = c[0x40:0x64].split(b"\0")[0].decode("ascii", "replace")
+            count, table = struct.unpack_from(">II", c, 0x10)[0], struct.unpack_from(">I", c, 0x18)[0]
+            ents = src.at(cnt_off + table, 32 * min(count, 4096))
+            for i in range(len(ents) // 32):
+                eid, _nm, f1, _f2, off, sz = struct.unpack_from(">IIIIII", ents, 32 * i)
+                if eid == 0x2000 and not f1 & 0x80000000 and sz <= 4 << 20:
+                    param = ps5_param(src.at(cnt_off + off, sz))
+        if pfs_off and pfs_off + pfs_size <= src.size:
+            at = sb_off if pfs_off <= sb_off <= pfs_off + pfs_size - 0x400 else pfs_off
+            sb = src.at(at, 0x400)
+            locked = bool(struct.unpack_from("<H", sb, 0x1C)[0] & 4) and sb[0x370:0x380] != PS5_SEED
+        size = src.size
+    except struct.error:
+        raise ValueError("this PS5 package is damaged (its header doesn't make sense)") from None
+    except UnpackError as e:
+        raise ValueError(str(e)) from None
+    finally:
+        src.close()
+    n = param or {}
+    m = re.search(r"[A-Z]{2}[0-9]{4}-([A-Z]{4}[0-9]{5})_[0-9]{2}-([A-Z0-9]{16})", cid or pieces[0].name)
+    cid = n.get("content_id") or cid or (m.group(0) if m else "")
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", cid.split("-")[2] if cid.count("-") >= 2 else "").strip(" .")
+    return {"id": n.get("id") or (m.group(1) if m else ""), "title": n.get("title", ""), "kind": n.get("kind", "game"),
+            "version": n.get("version", ""), "content_id": cid, "region": PS4_REGIONS.get(cid[:2].upper(), ""), "label": label,
+            "retail": h[5] != 0, "locked": locked, "cnt": param is not None or bool(cid), "pieces": pieces, "size": size}
+
+
+def ps5_pkg_folder_stem(info, fallback):
+    """The folder a PS5 package's files go into: its title ID for a game, addcont/<label> for extra content (SharpEmu looks for extra content
+    in the addcont folder beside the game's)."""
+    if info.get("kind", "").startswith("DLC"):
+        return str(Path("addcont", info.get("label") or fallback))
+    return info.get("id") or fallback
+
+
+class Ps5Pkg:
+    """An open PS5 fake package: its sce_sys files and the files of its inner image, read (and Kraken blocks decoded) as they are asked for.
+    Raises UnpackError when it can't be opened."""
+
+    def __init__(self, path):
+        self.pieces, problem = ps5_pkg_pieces(path)
+        if problem:
+            raise UnpackError(problem)
+        self.src = _Ps5Parts(self.pieces)
+        self.pool, self.ahead, self.last, self.order = None, {}, (-1, b""), []
+        try:
+            self._open()
+        except (struct.error, ValueError, IndexError, KeyError) as e:
+            self.src.close()
+            raise UnpackError(f"this PS5 package is damaged or laid out in a way that isn't understood ({e})") from None
+        except BaseException:
+            self.src.close()
+            raise
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+            self.pool = None
+        self.src.close()
+
+    def _open(self):
+        at = self.src.at
+        h = at(0, 0x100)
+        if h[:4] != b"\x7fFIH":
+            raise UnpackError("this isn't a PS5 package")
+        if h[5] != 0:
+            raise UnpackError(PS5_RETAIL)
+        self.pfs_off, self.pfs_size, sb_off = struct.unpack_from("<QQQ", h, 0x10)
+        cnt_off, = struct.unpack_from("<Q", h, 0x58)
+        if not self.pfs_off or self.pfs_off + self.pfs_size > self.src.size or cnt_off + 0x80 > self.src.size:
+            raise UnpackError("this PS5 package is cut short (a piece is missing, or the download didn't finish)")
+        # the CNT container: sce_sys's files, those stored plain (the encrypted ones are the console's licence files)
+        c = at(cnt_off, 0x80)
+        if c[:4] != b"\x7fCNT":
+            raise UnpackError("this PS5 package has no CNT container where its header says, so it is damaged")
+        count, = struct.unpack_from(">I", c, 0x10)
+        table, = struct.unpack_from(">I", c, 0x18)
+        if not 0 < count <= 4096:
+            raise UnpackError("this PS5 package's CNT container is damaged")
+        ents = [struct.unpack_from(">IIIIII", at(cnt_off + table, 32 * count), 32 * i) for i in range(count)]
+        names = next((at(cnt_off + e[4], e[5]) for e in ents if e[0] == 0x200 and not e[2] & 0x80000000), b"")
+        self.sys = []
+        for eid, nm, f1, _f2, off, size in ents:
+            if not size or f1 & 0x80000000 or eid in PS5_CNT_BOOK:
+                continue
+            name = names[nm:].split(b"\0")[0].decode("utf-8", "replace") if 0 < nm < len(names) else PS5_CNT_NAMES.get(eid, "")
+            name = name.replace("\\", "/").lstrip("/")
+            while name.lower().startswith("sce_sys/"):
+                name = name[8:]
+            parts = tuple(x for x in name.split("/") if x)
+            if not parts:
+                continue
+            if any(x in (".", "..") or "\0" in x for x in parts):
+                raise UnpackError(f"this PS5 package holds a name that isn't a plain file name ({name[:40]!r})")
+            self.sys.append((("sce_sys",) + parts, cnt_off + off, size))
+        # the outer PFS (its superblock sits near the end of the segment, where the header points, or at its start)
+        sb = at(sb_off if self.pfs_off <= sb_off <= self.pfs_off + self.pfs_size - 0x400 else self.pfs_off, 0x400)
+        ver, magic = struct.unpack_from("<QQ", sb)
+        mode, = struct.unpack_from("<H", sb, 0x1C)
+        self.bs, = struct.unpack_from("<I", sb, 0x20)
+        ninodes, iblocks = struct.unpack_from("<Q", sb, 0x30)[0], max(1, struct.unpack_from("<Q", sb, 0x40)[0])
+        itab, = struct.unpack_from("<Q", sb, 0xD8)
+        if magic != 20130315 or ver not in (1, 2) or not self.bs or self.bs % 0x1000 or self.bs > 1 << 20:
+            raise UnpackError("this PS5 package has no PFS file system where its header says, so it is damaged")
+        self.tree, self.total = [], 0
+        if mode & 4 and sb[0x370:0x380] != PS5_SEED:
+            self.locked = True                   # a key-only DLC: its sce_sys files are all there is to it
+            param = next((ps5_param(at(o, n)) for p, o, n in self.sys if p == ("sce_sys", "param.json") and n <= 4 << 20), None)
+            if not param or not param["kind"].startswith("DLC"):
+                raise UnpackError(PS5_LOCKED)
+            return
+        self.locked = False
+        if not 0 < ninodes <= 1 << 20 or (itab + iblocks) * self.bs > self.pfs_size:
+            raise UnpackError("this PS5 package's file system has a header that doesn't make sense")
+        # inodes: signed images put a 32-byte hash before each block pointer; 64-bit ones have 8-byte pointers
+        self.isz, first, self.stride, self.ptr_at = {0: (0xA8, 0x64, 4, 0), 1: (0x2C8, 0x64, 36, 32), 2: (0x100, 0x68, 8, 0), 3: (0x310, 0x68, 40, 32)}[mode & 3]
+        self.ptr = "<Q" if mode & 2 else "<I"
+        raw, per = at(self.pfs_off + itab * self.bs, iblocks * self.bs), self.bs // self.isz
+        self.inodes = []
+        for i in range(ninodes):
+            o = (i // per) * self.bs + (i % per) * self.isz
+            if o + self.isz > len(raw):
+                raise UnpackError("this PS5 package's inode table is cut short")
+            self.inodes.append((struct.unpack_from("<Q", raw, o + 8)[0], [self._ptr(raw, o + first, k) for k in range(17)]))
+        img, lay = self._find(b"pfs_image.dat"), self._find(b"naps_pkg_layout.dat")
+        if img is None or lay is None:
+            raise UnpackError("this PS5 package's file system has no pfs_image.dat or naps_pkg_layout.dat, which isn't a layout that can be read here")
+        lsize, lblocks = self._blocklist(lay)
+        if lsize > 256 << 20:
+            raise UnpackError("this PS5 package's block layout is far bigger than any layout")
+        self.img_size, self.img_blocks = self._blocklist(img)
+        self._layout(self._outer(lblocks, 0, lsize))
+        self._inner_tree()
+
+    def _ptr(self, buf, base, k):
+        return struct.unpack_from(self.ptr, buf, base + k * self.stride + self.ptr_at)[0]
+
+    def _blocklist(self, ino):
+        """(size, [outer block numbers]) of an outer PFS file."""
+        size, ptrs = self.inodes[ino]
+        if size > self.pfs_size:
+            raise UnpackError("a file in this PS5 package's file system is bigger than the package")
+        count = -(-size // self.bs)
+        out, per = ptrs[:min(count, 12)], self.bs // self.stride
+
+        def walk(blk, depth):
+            buf = self.src.at(self.pfs_off + blk * self.bs, self.bs)
+            for i in range(per):
+                if len(out) >= count:
+                    return
+                if depth == 0:
+                    out.append(self._ptr(buf, 0, i))
+                else:
+                    walk(self._ptr(buf, 0, i), depth - 1)
+        level = 0
+        while len(out) < count:
+            if level >= 3:
+                raise UnpackError("a file in this PS5 package's file system is bigger than its block pointers can reach")
+            walk(ptrs[12 + level], level)
+            level += 1
+        return size, out
+
+    def _outer(self, blocks, off, n):
+        """Bytes off..off+n of an outer PFS file with the block list `blocks`; runs of consecutive blocks are read at once."""
+        parts, bs = [], self.bs
+        while n > 0:
+            i, within = divmod(off, bs)
+            run = 1
+            while i + run < len(blocks) and blocks[i + run] == blocks[i] + run and run * bs - within < n:
+                run += 1
+            k = min(run * bs - within, n)
+            parts.append(self.src.at(self.pfs_off + blocks[i] * bs + within, k))
+            off += k
+            n -= k
+        return parts[0] if len(parts) == 1 else b"".join(parts)
+
+    def _find(self, name):
+        """The inode of the outer PFS file called `name`, wherever it is in its tree."""
+        stack, seen = [0], set()
+        while stack:
+            d = stack.pop()
+            if d in seen or d >= len(self.inodes):
+                continue
+            seen.add(d)
+            size, blocks = self._blocklist(d)
+            if size > 8 << 20:
+                raise UnpackError("this PS5 package's file system has a folder that is far too big")
+            for ino, typ, nm in _ps5_dirents(self._outer(blocks, 0, size), self.bs):
+                if typ == 3:
+                    stack.append(ino)
+                elif typ == 2 and nm == name:
+                    return ino
+        return None
+
+    def _layout(self, blob):
+        """naps_pkg_layout.dat -> self.blocks [(logical start, stored at, stored size, size, Kraken, first chunk's size, flags)] covering the
+        image: a 16-byte header of counts, the stored image's block digests, shuffle patterns, the file boundaries (6 bytes each: a 5-byte
+        offset and a kind; kind 0x40 marks the end of the image and regions with nothing stored), the u2c table, then 9-byte records: a
+        run base (where on disk the following blocks start), or a block (its offset within a 256 KiB unit, its first Kraken chunk's
+        size and its compression flags). The u2c table may or may not be padded to 16 bytes: both places are tried."""
+        w0, w1 = struct.unpack_from("<QQ", blob)
+        nfiles, nshuffle, nublocks = (w0 & 0xFFFFFF) + 1, (w0 >> 28) & 0xF, (w0 >> 32) & 0xFFFFFF
+        nouter, nrec = w1 & 0xFFFFFF, ((w1 >> 24) & 0xFFFFFF) + 2
+        pos = 16 + nouter * 8 + nshuffle * 8
+        if pos + nfiles * 6 > len(blob):
+            raise UnpackError("this PS5 package's block layout is cut short")
+        bounds = sorted((int.from_bytes(blob[pos + 6 * i:pos + 6 * i + 5], "little"), blob[pos + 6 * i + 5]) for i in range(nfiles))
+        offs = [o for o, _k in bounds]
+        mounts = [o for o, k in bounds if k == 0x40]
+        self.mount = mounts[-1] if mounts else 0
+        if not self.mount:
+            raise UnpackError("this PS5 package's block layout doesn't say how big its image is")
+        fend = pos + nfiles * 6
+        starts = []
+        for u in ((fend + 15) // 16 * 16, fend):
+            s = (u + ((nublocks + 8) >> 3) * 10 + 7) // 8 * 8
+            if s not in starts:
+                starts.append(s)
+        stored = nouter * 0x10000
+
+        def records(s):
+            if s + nrec * 9 > len(blob):
+                return None
+            recs = []
+            for i in range(nrec):
+                lo, hi = int.from_bytes(blob[s + 9 * i:s + 9 * i + 8], "little"), blob[s + 9 * i + 8]
+                if (lo >> 18) & 1:
+                    recs.append((True, lo & 0x3FFFF, 0, 0, ((lo >> 49) & 0x7FFF) | ((hi & 0x1FF) << 15)))
+                else:
+                    recs.append((False, lo & 0x3FFFF, ((lo >> 38) & 0x1FFFF) + 1, ((lo >> 56) & 7) | (((lo >> 59) & 0xF) << 4), 0))
+            for i, r in enumerate(recs):
+                if r[0] and (i + 1 >= len(recs) or recs[i + 1][0] or (r[4] // 2) * PS5_UBLOCK + recs[i + 1][1] >= stored):
+                    return None
+            return recs
+
+        def nxt(cur):
+            i = bisect.bisect_right(offs, cur)
+            return min(offs[i], self.mount) if i < len(offs) else self.mount
+
+        def walk(recs):
+            out, disk, unc, i = [], 0, 0, 0
+
+            def sparse(unc):
+                while unc < self.mount:
+                    j = bisect.bisect_left(offs, unc)
+                    if j >= len(offs) or bounds[j][1] != 0x40 or bounds[j][0] != unc:
+                        break
+                    n = min(PS5_UBLOCK, nxt(unc) - unc)
+                    if n <= 0:
+                        raise UnpackError("this PS5 package's block layout has an empty region")
+                    out.append((unc, 0, 0, n, False, 0, 0))
+                    unc += n
+                return unc
+            while i < len(recs):
+                r = recs[i]
+                if r[0]:
+                    disk = (r[4] // 2) * PS5_UBLOCK + recs[i + 1][1]
+                    i += 1
+                    continue
+                unc = sparse(unc)
+                if unc >= self.mount or i + 1 >= len(recs):
+                    break
+                n = min(PS5_UBLOCK, max(nxt(unc) - unc, 0))
+                if n == 0:
+                    break
+                diff = recs[i + 1][1] - r[1]                # where the next record starts within its unit marks this one's end
+                if diff <= 0:
+                    diff += PS5_UBLOCK
+                out.append((unc, disk, diff, n, bool(r[3] & 2) or diff != n, r[2], r[3]))
+                disk += diff
+                unc += n
+                if unc >= self.mount:
+                    break
+                i += 1
+            unc = sparse(unc)
+            if unc != self.mount:
+                raise UnpackError("this PS5 package's block layout doesn't cover its image")
+            return out
+        walks = []
+        for s in starts:
+            recs = records(s)
+            if recs is not None:
+                try:
+                    walks.append(walk(recs))
+                except UnpackError:
+                    pass
+        if len(walks) != 1:
+            raise UnpackError("this PS5 package's block layout can't be read" + (" (it can be read two ways)" if walks else ""))
+        self.blocks, self.bounds = walks[0], offs
+        self.starts = [b[0] for b in self.blocks]
+        if any(b[1] + b[2] > self.img_size for b in self.blocks):
+            raise UnpackError("this PS5 package's block layout points past the end of its image")
+
+    def _block(self, i):
+        """Block i of the inner image, uncompressed."""
+        if self.last[0] == i:
+            return self.last[1]
+        unc, disk, stored, n, kr, first, flags = self.blocks[i]
+        fut = self.ahead.pop(i, None)
+        if fut is not None:
+            data = fut.result()
+        elif not stored:
+            data = bytes(n)
+        else:
+            raw = self._outer(self.img_blocks, disk, stored)
+            data = raw if stored == n else kraken_block(raw, flags, first, n)
+        self.last = (i, data)
+        return data
+
+    def _prefetch(self, i, end):
+        """Hands the Kraken blocks from i on (up to `end`, a few dozen at most) to other processes to decode, ahead of the reader."""
+        if self.pool is False:
+            return
+        if self.pool is None:
+            try:
+                import concurrent.futures
+                self.pool = concurrent.futures.ProcessPoolExecutor(max_workers=max(1, min((os.cpu_count() or 2) - 1, 12)))
+                self.workers = self.pool._max_workers
+            except (OSError, ImportError, NotImplementedError, ValueError):
+                self.pool = False                          # no other processes here: blocks are decoded as they are read
+                return
+        for k in list(self.ahead):
+            if k < i:
+                self.ahead.pop(k).cancel()
+        j = i
+        while j < min(end, len(self.blocks)) and len(self.ahead) < 3 * self.workers:
+            if j not in self.ahead and j != self.last[0]:
+                unc, disk, stored, n, kr, first, flags = self.blocks[j]
+                if stored and stored != n:
+                    try:
+                        self.ahead[j] = self.pool.submit(kraken_block, self._outer(self.img_blocks, disk, stored), flags, first, n)
+                    except RuntimeError:                   # the pool broke (a worker died): what is left is decoded here
+                        self.pool = False
+                        return
+            j += 1
+
+    def _inner_stream(self, off, size, ahead=True):
+        if off < 0 or size < 0 or off + size > self.mount:
+            raise UnpackError("a file in this PS5 package points outside its image, so the package is damaged")
+        i = bisect.bisect_right(self.starts, off) - 1
+        while size > 0:
+            if ahead:
+                self._prefetch(i, bisect.bisect_left(self.starts, self.next_end(off + size)))
+            b = self._block(i)
+            piece = b[off - self.blocks[i][0]:off - self.blocks[i][0] + size]
+            if not piece:
+                raise UnpackError("this PS5 package's image is damaged (a block came out short)")
+            yield piece
+            off += len(piece)
+            size -= len(piece)
+            i += 1
+
+    def next_end(self, end):
+        """Where reading ahead may go: past the end of this file, into the files read after it (they are read in the image's order)."""
+        k = bisect.bisect_left(self.order, end)
+        return max(end, self.order[min(k + 64, len(self.order) - 1)]) if self.order else end
+
+    def _inner(self, off, size):
+        return b"".join(self._inner_stream(off, size, False))
+
+    def _inner_tree(self):
+        """The inner image's files under uroot: its superblock, inodes and folders are found after its last file (looked for on 64 KiB
+        boundaries, the first superblock that covers exactly the image)."""
+        last = max((b for b in self.bounds if 0 < b < self.mount), default=0)
+        base = self.blocks[max(bisect.bisect_right(self.starts, last) - 1, 0)][0]
+        sb = None
+        for o in range(-(-base // 0x10000) * 0x10000, self.mount - 0x40 + 1, 0x10000):
+            h = self._inner(o, 0x40)
+            if struct.unpack_from("<QQ", h) == (2, 20130315) and struct.unpack_from("<Q", h, 0x30)[0] > 0 and \
+                    struct.unpack_from("<Q", h, 0x38)[0] * struct.unpack_from("<I", h, 0x20)[0] == self.mount:
+                sb = o
+                break
+        if sb is None:
+            raise UnpackError("this PS5 package's image has no file system that can be found, so it is damaged or of a kind that isn't known")
+        ibs, = struct.unpack_from("<I", h, 0x20)
+        count, = struct.unpack_from("<Q", h, 0x30)
+        mode, = struct.unpack_from("<H", h, 0x1C)
+        if not ibs or ibs % 0x1000 or ibs > 1 << 20 or not 0 < count <= 1000000:
+            raise UnpackError("this PS5 package's image has a file system header that doesn't make sense")
+        if mode & 0x13 != 0x10:                  # the flat layout: an inode holds its data's byte address at 0x60, not block pointers
+            raise UnpackError(f"this PS5 package's image has a file system of a kind that can't be read here (mode {mode:#x})")
+        per = ibs // 0xA8
+        if sb + ibs + -(-count // per) * ibs > self.mount:
+            raise UnpackError("this PS5 package's image has an inode table that is cut short")
+        table, inodes = self._inner(sb + ibs, -(-count // per) * ibs), []
+        for i in range(count):
+            o = (i // per) * ibs + (i % per) * 0xA8
+            inodes.append((struct.unpack_from("<H", table, o)[0], struct.unpack_from("<Q", table, o + 8)[0], struct.unpack_from("<Q", table, o + 0x60)[0]))
+        del table
+
+        def folder(ino):
+            mode, size, loc = inodes[ino]
+            if not mode & 0x4000 or not 0 < size <= 8 << 20:
+                raise UnpackError("this PS5 package's image lists something as a folder that isn't one")
+            if loc + size > self.mount:
+                raise UnpackError("this PS5 package's image has a folder that runs past its end")
+            return _ps5_dirents(self._inner(loc, size), ibs)
+
+        def walk(ino, parts, seen):
+            if ino in seen or len(parts) > 64:
+                raise UnpackError("this PS5 package's image has a folder that loops back on itself")
+            seen.add(ino)
+            for child, typ, nm in folder(ino):
+                if child >= len(inodes):
+                    raise UnpackError("this PS5 package's image points at an inode it doesn't have")
+                try:
+                    name = nm.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise UnpackError("this PS5 package's image holds a file name that isn't valid UTF-8") from None
+                if not parts and ino == 0 and (name != "uroot" or typ != 3):
+                    continue
+                if "/" in name or "\\" in name or "\0" in name:
+                    raise UnpackError(f"this PS5 package holds a name that isn't a plain file name ({name[:40]!r})")
+                p = parts if (not parts and ino == 0) else parts + (name,)
+                if typ == 3:
+                    if p:
+                        self.tree.append((p, False, None, 0))
+                    walk(child, p, seen)
+                elif typ == 2:
+                    _m, size, loc = inodes[child]
+                    if loc + size > self.mount:
+                        raise UnpackError(f"{'/'.join(p)} in this PS5 package runs past the end of its image")
+                    self.tree.append((p, True, ("img", loc), size))
+                    self.total += size
+        walk(0, (), set())
+        if not any(f for _p, f, _s, _n in self.tree):
+            raise UnpackError("this PS5 package's image has no files under uroot")
+
+    def entries(self):
+        """[(path parts as UTF-8 bytes, is_file, src, size)]: sce_sys's files from the CNT container first (a file of the same name in the image
+        takes their place), then the image's folders, then its files in the order they are stored (so reading them goes forward through the package)."""
+        img = {tuple(x.lower() for x in p) for p, _f, _s, _n in self.tree}
+        out, dirs = [], set()
+        for p, off, size in self.sys:
+            for k in range(1, len(p)):
+                if p[:k] not in dirs and tuple(x.lower() for x in p[:k]) not in img:
+                    dirs.add(p[:k])
+                    out.append((p[:k], False, None, 0))
+            if tuple(x.lower() for x in p) not in img:
+                out.append((p, True, ("cnt", off), size))
+        out += [t for t in self.tree if not t[1]]
+        files = sorted((t for t in self.tree if t[1]), key=lambda t: t[2][1])
+        self.order = [t[2][1] for t in files]
+        out += files
+        return [(tuple(x.encode("utf-8") for x in p), f, s, n) for p, f, s, n in out]
+
+    def read(self, src, size, chunk=1 << 20):
+        if src[0] == "cnt":
+            yield self.src.at(src[1], size)
+            return
+        for piece in _rebuffer(self._inner_stream(src[1], size), chunk):
+            yield piece
+
+
+def ps5_pkg_source(path):
+    """(entries, read, close) for the files of a PS5 fake package, as SharpEmu's installer writes them into the game's folder."""
+    pkg = Ps5Pkg(path)
+    return pkg.entries(), pkg.read, pkg.close
+
+
+# ---- Oodle Kraken, as a PS5 package's inner image stores its blocks: a 256 KiB block is one or two 128 KiB chunks without Oodle's block headers
+# (the layout's record gives the codec flags and the first chunk's compressed size). Each chunk is LZ commands, literals, offsets and lengths, each
+# array stored as it is or Huffman coded (two or four interleaved streams). Other entropy types (tANS, RLE, recursive) aren't used by these
+# packages and are refused rather than guessed at. Every read is bounds checked: damaged data raises KrakenError. A port of SharpEmu's
+# Kraken.cs (GPL-3.0-or-later, from pkg-to-anyps5, PS5PCEM and LibProsperoPKG), reworked for Python's speed: the Huffman streams are decoded
+# one at a time and interleaved afterwards, the offset streams are plain bit streams.
+_KR_M32 = 0xFFFFFFFF
+_KR_CHUNK = 0x20000
+
+
+class KrakenError(UnpackError):
+    """A Kraken block that doesn't decode: the package is damaged."""
+
+
+def _kr_bad():
+    return KrakenError("this PS5 package's image is damaged (a compressed block doesn't decode)")
+
+
+_KR_PREFIX = (0x0, 0x0, 0x2, 0x6, 0xE, 0x1E, 0x3E, 0x7E, 0xFE, 0x1FE, 0x2FE, 0x3FE)
+_KR_REV11 = [int(f"{i:011b}"[::-1], 2) for i in range(2048)]
+
+
+class _KrBits:
+    """A 32-bit window, the next bits at its top, filled forwards from p or backwards from p down to bound."""
+    __slots__ = ("b", "p", "bound", "bits", "pos", "back")
+
+    def __init__(self, b, start, end, back=False):
+        self.b, self.bits, self.pos, self.back = b, 0, 24, back
+        if back:
+            self.p, self.bound = end, start
+        else:
+            self.p, self.bound = start, end
+        self.refill()
+
+    def refill(self):
+        b, n = self.b, len(self.b)
+        if self.back:
+            while self.pos > 0:
+                self.p -= 1
+                p = self.p
+                v = b[p] if 0 <= p < n and p >= self.bound else 0
+                if 0 <= self.pos < 32:
+                    self.bits = (self.bits | (v << self.pos)) & _KR_M32
+                self.pos -= 8
+        else:
+            while self.pos > 0:
+                p = self.p
+                v = b[p] if p < self.bound and 0 <= p < n else 0
+                if 0 <= self.pos < 32:
+                    self.bits = (self.bits | (v << self.pos)) & _KR_M32
+                self.pos -= 8
+                self.p += 1
+
+    def bit(self):
+        self.refill()
+        return self.bit_nr()
+
+    def bit_nr(self):
+        r = self.bits >> 31
+        self.bits = (self.bits << 1) & _KR_M32
+        self.pos += 1
+        return r
+
+    def get(self, n):
+        r = self.bits >> (32 - n) if 0 < n <= 32 else 0
+        self.bits = (self.bits << n) & _KR_M32 if 0 <= n < 32 else 0
+        self.pos += n
+        return r
+
+    def get_zero(self, n):
+        s = 31 - n
+        r = (self.bits >> 1) >> s if 0 <= s < 32 else 0
+        self.bits = (self.bits << n) & _KR_M32 if 0 <= n < 32 else 0
+        self.pos += n
+        return r
+
+    def fluff(self, nsyms):
+        if nsyms == 256:
+            return 0
+        x = min(257 - nsyms, nsyms) * 2
+        y = (x - 1).bit_length()
+        v = self.bits >> (32 - y) if 0 < y <= 32 else 0
+        z = (1 << y) - x
+        if (v >> 1) >= z:
+            self.bits = (self.bits << y) & _KR_M32 if y < 32 else 0
+            self.pos += y
+            return v - z
+        self.bits = (self.bits << (y - 1)) & _KR_M32 if 0 <= y - 1 < 32 else 0
+        self.pos += y - 1
+        return v >> 1
+
+    def more24(self, n):
+        if n <= 24:
+            rv = self.get_zero(n)
+        else:
+            hi = (self.get(24) << (n - 24)) & _KR_M32
+            self.refill()
+            rv = (hi + self.get(n - 24)) & _KR_M32
+        self.refill()
+        return rv
+
+    def distance(self, v):
+        if v < 0xF0:
+            n = (v >> 4) + 4
+            x = self.bits | 1
+            w = ((x << n) | (x >> (32 - n))) & _KR_M32
+            self.pos += n
+            m = (2 << n) - 1
+            self.bits = w & ~m & _KR_M32
+            rv = (((w & m) << 4) + (v & 0xF) - 248) & _KR_M32
+        else:
+            n = (v - 0xF0) + 4
+            x = self.bits | 1
+            w = ((x << n) | (x >> (32 - n))) & _KR_M32
+            self.pos += n
+            m = (2 << n) - 1
+            self.bits = w & ~m & _KR_M32
+            rv = (8322816 + ((w & m) << 12)) & _KR_M32
+            self.refill()
+            rv = (rv + (self.bits >> 20)) & _KR_M32
+            self.pos += 12
+            self.bits = (self.bits << 12) & _KR_M32
+        self.refill()
+        return rv
+
+    def length(self):
+        n = 31 - (self.bits.bit_length() - 1) if self.bits else 31
+        if n > 12:
+            return None
+        self.pos += n
+        self.bits = (self.bits << n) & _KR_M32
+        self.refill()
+        n += 7
+        self.pos += n
+        v = ((self.bits >> (32 - n)) - 64) & _KR_M32
+        self.bits = (self.bits << n) & _KR_M32
+        self.refill()
+        return v
+
+
+class _KrMsb:
+    """A bit stream read high bit first; past its end it reads zeros."""
+    __slots__ = ("d", "i", "acc", "nb")
+
+    def __init__(self, data):
+        self.d, self.i, self.acc, self.nb = data, 0, 0, 0
+
+    def read(self, n):
+        while self.nb < n:
+            self.acc = (self.acc << 32) | int.from_bytes(self.d[self.i:self.i + 4].ljust(4, b"\0"), "big")
+            self.i += 4
+            self.nb += 32
+        self.nb -= n
+        x = self.acc >> self.nb
+        self.acc &= (1 << self.nb) - 1
+        return x
+
+    def gamma(self, peek, extra):
+        """Leading zeros (at most peek - 1 of them), then that many plus `extra` bits -> their value, or None."""
+        while self.nb < peek:
+            self.acc = (self.acc << 32) | int.from_bytes(self.d[self.i:self.i + 4].ljust(4, b"\0"), "big")
+            self.i += 4
+            self.nb += 32
+        top = self.acc >> (self.nb - peek)
+        if top == 0:
+            return None
+        z = peek - top.bit_length()
+        self.read(z)
+        return self.read(z + extra)
+
+    def distances(self, vals):
+        """The match distances of the offset bytes `vals` (literal mode 0 scaling), read one after the other."""
+        d, i, acc, nb = self.d, self.i, self.acc, self.nb
+        fb = int.from_bytes
+        out = []
+        add = out.append
+        for v in vals:
+            if v < 0xF0:
+                n = (v >> 4) + 4
+                if nb < n:
+                    acc = (acc << 32) | fb(d[i:i + 4].ljust(4, b"\0"), "big")
+                    i += 4
+                    nb += 32
+                nb -= n
+                x = acc >> nb
+                acc &= (1 << nb) - 1
+                add(((x | (1 << n)) << 4) + (v & 15) - 248)
+            else:
+                n = v - 0xEC
+                if nb < n + 12:
+                    acc = (acc << 32) | fb(d[i:i + 4].ljust(4, b"\0"), "big")
+                    i += 4
+                    nb += 32
+                nb -= n + 12
+                x = acc >> nb
+                acc &= (1 << nb) - 1
+                add((8322816 + (((x >> 12) | (1 << n)) << 12) + (x & 4095)) & 0xFFFFFFFF)
+        self.i, self.acc, self.nb = i, acc, nb
+        return out
+
+
+
+def kraken_block(payload, flags, first_comp, size):
+    """One stored block -> its `size` bytes."""
+    dst = bytearray(size)
+    if size == 0:
+        if payload:
+            raise _kr_bad()
+        return dst
+    if first_comp == 0 or first_comp >= len(payload) or size <= _KR_CHUNK:
+        _kr_sub(payload, dst, 0, size, bool(flags & 2), True, 0 if flags & 1 else 1)
+        return dst
+    c0d = min(size, _KR_CHUNK)
+    c1d = size - c0d
+    c0c = first_comp
+    c1c = len(payload) - c0c
+    if c1d == 0 and c1c != 0:
+        raise _kr_bad()
+    _kr_sub(payload[:c0c], dst, 0, c0d, bool(flags & 2), True, 0 if flags & 1 else 1)
+    if c1d > 0:
+        _kr_sub(payload[c0c:], dst, c0d, c1d, bool(flags & 0x20), bool(flags & 0x40), 0 if flags & 0x10 else 1)
+    return dst
+
+
+def _kr_sub(src, dst, start, n, lz, restart, litmode):
+    if len(src) == n:
+        dst[start:start + n] = src
+        return
+    if lz:
+        _kr_chunk(src, dst, start, n, restart, litmode)
+        return
+    used, data = _kr_bytes(src, 0, len(src), n)
+    if used != len(src) or len(data) != n:
+        raise _kr_bad()
+    dst[start:start + n] = data
+
+
+def _kr_chunk(src, dst, start, n, seed, litmode):
+    sp = 0
+    if seed:
+        if len(src) < 8 or n < 8:
+            raise _kr_bad()
+        dst[start:start + 8] = src[:8]
+        sp = 8
+    lit, cmd, offs, lens = _kr_lz_table(src, sp, n)
+    s = start + (8 if seed else 0)
+    if not _kr_process(lit, cmd, offs, lens, dst, s, start + n, litmode == 0):
+        raise _kr_bad()
+
+
+def _kr_lz_table(src, sp, dsize):
+    end = len(src)
+    excess, xcount = False, 0
+    if sp < end and src[sp] & 0x80:
+        flag = src[sp]
+        if flag & 0xC0 == 0x80:
+            sp += 1
+            excess, xcount = True, flag & 0x3F
+            if xcount > 0x1F:
+                if sp >= end:
+                    raise _kr_bad()
+                xcount += src[sp] * 0x20
+                sp += 1
+            if end < sp + xcount:
+                raise _kr_bad()
+            end -= xcount
+    used, lit = _kr_bytes(src, sp, end, dsize)
+    sp += used
+    used, cmd = _kr_bytes(src, sp, end, dsize)
+    sp += used
+    if end - sp < 3:
+        raise _kr_bad()
+    scaling, extra = 0, b""
+    if src[sp] & 0x80:
+        scaling = src[sp] - 127
+        sp += 1
+        used, poffs = _kr_bytes(src, sp, end, len(cmd))
+        sp += used
+        if scaling != 1:
+            used, extra = _kr_bytes(src, sp, end, len(poffs))
+            if len(extra) != len(poffs):
+                raise _kr_bad()
+            sp += used
+    else:
+        used, poffs = _kr_bytes(src, sp, end, len(cmd))
+        sp += used
+    used, plen = _kr_bytes(src, sp, end, dsize >> 2)
+    sp += used
+    r = _kr_offsets(src, sp, end, excess, xcount, poffs, scaling, extra, plen)
+    if r is None:
+        raise _kr_bad()
+    return lit, cmd, r[0], r[1]
+
+
+def _kr_offsets(src, lo, hi, excess, xcount, poffs, scaling, extra, plen):
+    if lo < 0 or lo > hi:
+        return None
+    region = bytes(src[lo:hi])
+    a, b = _KrMsb(region), _KrMsb(region[::-1])
+    if not excess:
+        v = b.gamma(19, 1)
+        if v is None:
+            return None
+        u32len = v - 1
+    else:
+        u32len = plen.count(255)
+    if u32len > 512:
+        return None
+    n = len(poffs)
+    offs = [0] * n
+    if scaling == 0:
+        offs[0::2] = [-x for x in a.distances(poffs[0::2])]
+        offs[1::2] = [-x for x in b.distances(poffs[1::2])]
+    else:
+        for i in range(n):
+            c = poffs[i]
+            if c >> 3 > 26:
+                return None
+            offs[i] = 8 - (((8 + (c & 7)) << (c >> 3)) | (a if i % 2 == 0 else b).read(c >> 3))
+        if scaling != 1:
+            if len(extra) != n:
+                return None
+            offs = [(e - 256 if e > 127 else e) - o * scaling for e, o in zip(extra, offs)]
+    u32s = []
+    if u32len:
+        if excess:
+            r = bytes(src[hi:hi + xcount])
+            ra, rb = _KrMsb(r), _KrMsb(r[::-1])
+        else:
+            ra, rb = a, b
+        for i in range(u32len):
+            v = (ra if i % 2 == 0 else rb).gamma(13, 7)
+            if v is None:
+                return None
+            u32s.append((v - 64) & _KR_M32)
+    lens = []
+    u = 0
+    for v in plen:
+        if v == 255:
+            if u >= u32len:
+                return None
+            v = (u32s[u] + 255) & _KR_M32
+            u += 1
+        lens.append(v + 3)
+    if u != u32len:
+        return None
+    return offs, lens
+
+
+def _kr_process(lit, cmd, offs, lens, dst, pos, end, delta):
+    """The LZ commands of one chunk. delta: literals are added to the byte at the last offset (literal mode 0)."""
+    li = lti = oi = 0
+    nlit = len(lit)
+    r0 = r1 = r2 = -8
+    try:
+        for f in cmd:
+            n = f & 3
+            if n == 3:
+                n = lens[li]
+                li += 1
+            if n:
+                if lti + n > nlit or pos + n > end:
+                    return False
+                if delta:
+                    frm = pos + r0
+                    if n == 1 and frm >= 0:
+                        dst[pos] = (lit[lti] + dst[frm]) & 255
+                    elif n < 8 and frm >= 0 and n <= -r0:
+                        for c in range(n):
+                            dst[pos + c] = (lit[lti + c] + dst[frm + c]) & 255
+                    else:
+                        _kr_delta(dst, pos, lit, lti, n, r0)
+                else:
+                    dst[pos:pos + n] = lit[lti:lti + n]
+                pos += n
+                lti += n
+            o = f >> 6
+            if o == 3:
+                r2, r1, r0 = r1, r0, offs[oi]
+                oi += 1
+            elif o == 1:
+                r1, r0 = r0, r1
+            elif o == 2:
+                r2, r1, r0 = r1, r0, r2
+            n = (f >> 2) & 15
+            if n == 15:
+                n = 14 + lens[li]
+                li += 1
+            else:
+                n += 2
+            frm = pos + r0
+            if frm < 0 or r0 >= 0 or pos + n > end:
+                return False
+            if frm + n <= pos:
+                dst[pos:pos + n] = dst[frm:frm + n]
+            else:                                   # the match overlaps what it writes: its pattern repeats
+                dst[pos:pos + n] = (dst[frm:pos] * (n // -r0 + 1))[:n]
+            pos += n
+    except IndexError:
+        return False
+    if oi != len(offs) or li != len(lens):
+        return False
+    rest = nlit - lti
+    if pos + rest != end:
+        return False
+    if delta:
+        _kr_delta(dst, pos, lit, lti, rest, r0)
+    else:
+        dst[pos:end] = lit[lti:]
+    return True
+
+
+def _kr_delta(dst, at, lit, li, n, last):
+    """dst[at:at+n] = lit[li:li+n] plus, byte by byte, what is `last` bytes back (zero before the start)."""
+    d = -last
+    while n > 0:
+        k = min(n, d)
+        frm = at + last
+        if frm < 0 or k < 4:
+            for c in range(k):
+                back = frm + c
+                dst[at + c] = (lit[li + c] + (dst[back] if back >= 0 else 0)) & 0xFF
+        else:
+            a = int.from_bytes(lit[li:li + k], "little")
+            b = int.from_bytes(dst[frm:frm + k], "little")
+            low = int.from_bytes(b"\x7f" * k, "little")
+            dst[at:at + k] = (((a & low) + (b & low)) ^ ((a ^ b) & int.from_bytes(b"\x80" * k, "little"))).to_bytes(k, "little")
+        at += k
+        li += k
+        n -= k
+
+
+def _kr_bytes(src, sp, end, cap):
+    """One entropy-coded array at src[sp:end] -> (bytes used, data)."""
+    if end - sp < 2:
+        raise _kr_bad()
+    b0 = src[sp]
+    typ = (b0 >> 4) & 7
+    if typ == 0:
+        if b0 >= 0x80:
+            size = ((b0 << 8) | src[sp + 1]) & 0xFFF
+            h = 2
+        else:
+            if end - sp < 3:
+                raise _kr_bad()
+            size = (b0 << 16) | (src[sp + 1] << 8) | src[sp + 2]
+            if size & ~0x3FFFF:
+                raise _kr_bad()
+            h = 3
+        if size > cap or end - sp - h < size:
+            raise _kr_bad()
+        return h + size, bytes(src[sp + h:sp + h + size])
+    if b0 >= 0x80:
+        if end - sp < 3:
+            raise _kr_bad()
+        bits = (b0 << 16) | (src[sp + 1] << 8) | src[sp + 2]
+        ssize = bits & 0x3FF
+        dsize = ssize + ((bits >> 10) & 0x3FF) + 1
+        h = 3
+    else:
+        if end - sp < 5:
+            raise _kr_bad()
+        bits, = struct.unpack_from(">I", src, sp + 1)
+        ssize = bits & 0x3FFFF
+        dsize = (((bits >> 18) | (b0 << 14)) & 0x3FFFF) + 1
+        if ssize >= dsize:
+            raise _kr_bad()
+        h = 5
+    if end - sp - h < ssize or dsize > cap:
+        raise _kr_bad()
+    if typ not in (2, 4):
+        raise KrakenError(f"this PS5 package uses a kind of Kraken compression that can't be read here (entropy type {typ})")
+    out = _kr_huff(bytes(src[sp + h:sp + h + ssize]), dsize, typ >> 1)
+    if out is None:
+        raise _kr_bad()
+    return h + ssize, out
+
+
+def _kr_huff(src, n, div):
+    prefix = list(_KR_PREFIX)
+    syms = bytearray(1280)
+    br = _KrBits(src, 0, len(src))
+    if br.bit_nr() == 0:
+        nsym = _kr_lengths_old(br, syms, prefix)
+    elif br.bit_nr() == 0:
+        nsym = _kr_lengths_new(br, syms, prefix)
+    else:
+        return None
+    if nsym < 1:
+        return None
+    sp = br.p - (24 - br.pos) // 8
+    if nsym == 1:
+        return bytes([syms[0]]) * n
+    if sp < 0 or sp > len(src):
+        return None
+    lut = _kr_lut(prefix, syms)
+    if lut is None:
+        return None
+    if div == 1:
+        if sp + 3 > len(src):
+            return None
+        mid1 = src[sp] | (src[sp + 1] << 8)
+        sp += 2
+        return _kr_core(src, n, sp, len(src), sp + mid1, lut)
+    if sp + 6 > len(src):
+        return None
+    half = (n + 1) >> 1
+    split = src[sp] | (src[sp + 1] << 8) | (src[sp + 2] << 16)
+    sp += 3
+    if split > len(src) - sp:
+        return None
+    smid = sp + split
+    left = src[sp] | (src[sp + 1] << 8)
+    sp += 2
+    if smid < sp or smid - sp < left + 2 or len(src) - smid < 3:
+        return None
+    right = src[smid] | (src[smid + 1] << 8)
+    if len(src) - (smid + 2) < right + 2:
+        return None
+    a = _kr_core(src, half, sp, smid, sp + left, lut)
+    b = _kr_core(src, n - half, smid + 2, len(src), smid + 2 + right, lut)
+    return None if a is None or b is None else a + b
+
+
+def _kr_lut(prefix, syms):
+    """-> (length, symbol) tables indexed by the next 11 bits of a stream read low bit first."""
+    blen, bsym = bytearray(2048), bytearray(2048)
+    cur = 0
+    for i in range(1, 11):
+        start, count = _KR_PREFIX[i], prefix[i] - _KR_PREFIX[i]
+        if count == 0:
+            continue
+        step = 1 << (11 - i)
+        if cur + (count << (11 - i)) > 2048:
+            return None
+        blen[cur:cur + (count << (11 - i))] = bytes([i]) * (count << (11 - i))
+        bsym[cur:cur + (count << (11 - i))] = b"".join(bytes([s]) * step for s in syms[start:start + count])
+        cur += count << (11 - i)
+    c11 = prefix[11] - _KR_PREFIX[11]
+    if c11:
+        if cur + c11 > 2048:
+            return None
+        blen[cur:cur + c11] = b"\x0b" * c11
+        bsym[cur:cur + c11] = syms[_KR_PREFIX[11]:_KR_PREFIX[11] + c11]
+        cur += c11
+    if cur != 2048:
+        return None
+    return bytes(map(blen.__getitem__, _KR_REV11)), bytes(map(bsym.__getitem__, _KR_REV11))
+
+
+def _kr_stream(data, count, lut):
+    """`count` symbols from a stream read low bit first -> (symbols, bits used)."""
+    L, S = lut
+    out = bytearray(count)
+    fb = int.from_bytes
+    bits = nb = i = pos = 0
+    full = count - 3
+    while pos < full:
+        if nb < 44:
+            bits |= fb(data[i:i + 7], "little") << nb
+            nb += 56
+            i += 7
+        k = bits & 2047
+        out[pos] = S[k]
+        n1 = L[k]
+        bits >>= n1
+        k = bits & 2047
+        out[pos + 1] = S[k]
+        n2 = L[k]
+        bits >>= n2
+        k = bits & 2047
+        out[pos + 2] = S[k]
+        n3 = L[k]
+        bits >>= n3
+        k = bits & 2047
+        out[pos + 3] = S[k]
+        n4 = L[k]
+        bits >>= n4
+        nb -= n1 + n2 + n3 + n4
+        pos += 4
+    while pos < count:
+        if nb < 11:
+            bits |= fb(data[i:i + 7], "little") << nb
+            nb += 56
+            i += 7
+        k = bits & 2047
+        out[pos] = S[k]
+        n1 = L[k]
+        bits >>= n1
+        nb -= n1
+        pos += 1
+    return out, 8 * i - nb
+
+
+def _kr_core(src, n, so, send, smid, lut):
+    if so > smid or smid > send or send > len(src):
+        return None
+    na = (n + 2) // 3
+    ne = (n + 1) // 3
+    nm = n // 3
+    a, ua = _kr_stream(src[so:smid], na, lut)
+    region = src[smid:send]
+    e, ue = _kr_stream(region[::-1], ne, lut)
+    m, um = _kr_stream(region, nm, lut)
+    if -(-ua // 8) != smid - so or -(-ue // 8) + -(-um // 8) != send - smid:
+        return None
+    out = bytearray(n)
+    out[0::3] = a
+    out[1::3] = e
+    out[2::3] = m
+    return bytes(out)
+
+
+def _kr_lengths_old(br, syms, prefix):
+    if br.bit_nr():
+        sym = nsyms = 0
+        avg = 32
+        forced = br.get(2)
+        thres = 1 << (31 - (20 >> forced))
+        skip = br.bit() != 0
+        while True:
+            if not skip:
+                if br.bits & 0xFF000000 == 0:
+                    return -1
+                sym += br.get(2 * (_kr_clz(br.bits) + 1)) - 2 + 1
+                if sym >= 256:
+                    break
+            skip = False
+            br.refill()
+            if br.bits & 0xFF000000 == 0:
+                return -1
+            n = br.get(2 * (_kr_clz(br.bits) + 1)) - 2 + 1
+            if sym + n > 256:
+                return -1
+            br.refill()
+            nsyms += n
+            while n:
+                n -= 1
+                if br.bits < thres:
+                    return -1
+                lz = _kr_clz(br.bits)
+                v = br.get(lz + forced + 1)
+                vv = v + ((lz - 1) << forced)
+                cl = (-(vv & 1) ^ (vv >> 1)) + ((avg + 2) >> 2)
+                if cl < 1 or cl > 11:
+                    return -1
+                avg = cl + ((3 * avg + 2) >> 2)
+                br.refill()
+                cp = prefix[cl]
+                prefix[cl] = cp + 1
+                if cp >= len(syms):
+                    return -1
+                syms[cp] = sym
+                sym += 1
+            if sym == 256:
+                break
+        return nsyms if sym == 256 and nsyms >= 2 else -1
+    count = br.get(8)
+    if count == 0:
+        return -1
+    if count == 1:
+        syms[0] = br.get(8)
+    else:
+        clb = br.get(3)
+        if clb > 4:
+            return -1
+        for _ in range(count):
+            br.refill()
+            s = br.get(8)
+            cl = br.get_zero(clb) + 1
+            if cl > 11:
+                return -1
+            cp = prefix[cl]
+            prefix[cl] = cp + 1
+            if cp >= len(syms):
+                return -1
+            syms[cp] = s
+    return count
+
+
+def _kr_clz(x):
+    return 31 if x == 0 else 32 - x.bit_length()
+
+
+_KR_RICE_VAL = (
+    0x80000000, 0x00000007, 0x10000006, 0x00000006, 0x20000005, 0x00000105, 0x10000005, 0x00000005, 0x30000004, 0x00000204, 0x10000104,
+    0x00000104, 0x20000004, 0x00010004, 0x10000004, 0x00000004, 0x40000003, 0x00000303, 0x10000203, 0x00000203, 0x20000103, 0x00010103,
+    0x10000103, 0x00000103, 0x30000003, 0x00020003, 0x10010003, 0x00010003, 0x20000003, 0x01000003, 0x10000003, 0x00000003, 0x50000002,
+    0x00000402, 0x10000302, 0x00000302, 0x20000202, 0x00010202, 0x10000202, 0x00000202, 0x30000102, 0x00020102, 0x10010102, 0x00010102,
+    0x20000102, 0x01000102, 0x10000102, 0x00000102, 0x40000002, 0x00030002, 0x10020002, 0x00020002, 0x20010002, 0x01010002, 0x10010002,
+    0x00010002, 0x30000002, 0x02000002, 0x11000002, 0x01000002, 0x20000002, 0x00000012, 0x10000002, 0x00000002, 0x60000001, 0x00000501,
+    0x10000401, 0x00000401, 0x20000301, 0x00010301, 0x10000301, 0x00000301, 0x30000201, 0x00020201, 0x10010201, 0x00010201, 0x20000201,
+    0x01000201, 0x10000201, 0x00000201, 0x40000101, 0x00030101, 0x10020101, 0x00020101, 0x20010101, 0x01010101, 0x10010101, 0x00010101,
+    0x30000101, 0x02000101, 0x11000101, 0x01000101, 0x20000101, 0x00000111, 0x10000101, 0x00000101, 0x50000001, 0x00040001, 0x10030001,
+    0x00030001, 0x20020001, 0x01020001, 0x10020001, 0x00020001, 0x30010001, 0x02010001, 0x11010001, 0x01010001, 0x20010001, 0x00010011,
+    0x10010001, 0x00010001, 0x40000001, 0x03000001, 0x12000001, 0x02000001, 0x21000001, 0x01000011, 0x11000001, 0x01000001, 0x30000001,
+    0x00000021, 0x10000011, 0x00000011, 0x20000001, 0x00001001, 0x10000001, 0x00000001, 0x70000000, 0x00000600, 0x10000500, 0x00000500,
+    0x20000400, 0x00010400, 0x10000400, 0x00000400, 0x30000300, 0x00020300, 0x10010300, 0x00010300, 0x20000300, 0x01000300, 0x10000300,
+    0x00000300, 0x40000200, 0x00030200, 0x10020200, 0x00020200, 0x20010200, 0x01010200, 0x10010200, 0x00010200, 0x30000200, 0x02000200,
+    0x11000200, 0x01000200, 0x20000200, 0x00000210, 0x10000200, 0x00000200, 0x50000100, 0x00040100, 0x10030100, 0x00030100, 0x20020100,
+    0x01020100, 0x10020100, 0x00020100, 0x30010100, 0x02010100, 0x11010100, 0x01010100, 0x20010100, 0x00010110, 0x10010100, 0x00010100,
+    0x40000100, 0x03000100, 0x12000100, 0x02000100, 0x21000100, 0x01000110, 0x11000100, 0x01000100, 0x30000100, 0x00000120, 0x10000110,
+    0x00000110, 0x20000100, 0x00001100, 0x10000100, 0x00000100, 0x60000000, 0x00050000, 0x10040000, 0x00040000, 0x20030000, 0x01030000,
+    0x10030000, 0x00030000, 0x30020000, 0x02020000, 0x11020000, 0x01020000, 0x20020000, 0x00020010, 0x10020000, 0x00020000, 0x40010000,
+    0x03010000, 0x12010000, 0x02010000, 0x21010000, 0x01010010, 0x11010000, 0x01010000, 0x30010000, 0x00010020, 0x10010010, 0x00010010,
+    0x20010000, 0x00011000, 0x10010000, 0x00010000, 0x50000000, 0x04000000, 0x13000000, 0x03000000, 0x22000000, 0x02000010, 0x12000000,
+    0x02000000, 0x31000000, 0x01000020, 0x11000010, 0x01000010, 0x21000000, 0x01001000, 0x11000000, 0x01000000, 0x40000000, 0x00000030,
+    0x10000020, 0x00000020, 0x20000010, 0x00001010, 0x10000010, 0x00000010, 0x30000000, 0x00002000, 0x10001000, 0x00001000, 0x20000000,
+    0x00100000, 0x10000000, 0x00000000)
+_KR_RICE_LEN = tuple(bin(i).count("1") for i in range(256))
+
+
+def _kr_le(b, off, n):
+    r = 0
+    for i in range(n):
+        j = off + i
+        r |= (b[j] if 0 <= j < len(b) else 0) << (8 * i)
+    return r
+
+
+def _kr_wle(b, off, v, n):
+    for i in range(n):
+        j = off + i
+        if 0 <= j < len(b):
+            b[j] = (v >> (8 * i)) & 0xFF
+
+
+def _kr_rice_lengths(src, dst, size, st):
+    p, pend, bitpos = st
+    pos = 0
+    if p >= pend:
+        return None
+    count = -bitpos
+    v = (src[p] if 0 <= p < len(src) else 0) & ((255 >> max(bitpos, 0)) if max(bitpos, 0) < 32 else 0)
+    p += 1
+    while True:
+        if v == 0:
+            count += 8
+        else:
+            x = _KR_RICE_VAL[v]
+            _kr_wle(dst, pos, (count + (x & 0x0F0F0F0F)) & _KR_M32, 4)
+            _kr_wle(dst, pos + 4, (x >> 4) & 0x0F0F0F0F, 4)
+            pos += _KR_RICE_LEN[v]
+            if pos >= size:
+                break
+            count = x >> 28
+        if p >= pend:
+            return None
+        v = src[p] if 0 <= p < len(src) else 0
+        p += 1
+    if pos > size:
+        for _ in range(pos - size):
+            v &= v - 1
+    bp = 0
+    if v & 1 == 0:
+        p -= 1
+        bp = 8 - ((v & -v).bit_length() - 1 if v else 0)
+    return [p, pend, bp]
+
+
+def _kr_bswap32(x):
+    return int.from_bytes((x & _KR_M32).to_bytes(4, "little"), "big")
+
+
+def _kr_bswap64(x):
+    return int.from_bytes((x & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little"), "big")
+
+
+def _kr_rice_bits(src, dst, size, bitcount, st):
+    if bitcount == 0:
+        return st
+    p, pend, bitpos = st
+    req = max(bitpos, 0) + bitcount * size
+    if p < 0 or pend - p < 0 or (req + 7) // 8 > pend - p:
+        return None
+    nst = [p + (req >> 3), pend, req & 7]
+    bak = _kr_le(dst, size, 8)
+    pos = 0
+    M64 = 0xFFFFFFFFFFFFFFFF
+    sh = lambda v, n: v >> n if 0 <= n < 32 else 0  # noqa: E731
+    while pos < size:
+        cur = _kr_le(dst, pos, 8)
+        if bitcount == 1:
+            b = sh(_kr_bswap32(_kr_le(src, p, 4)), 24 - bitpos) & 0xFF
+            p += 1
+            b = (b | (b << 28)) & 0xF0000000F
+            b = (b | (b << 14)) & 0x3000300030003
+            b = (b | (b << 7)) & 0x0101010101010101
+            spread = (cur * 2 + _kr_bswap64(b)) & M64
+        elif bitcount == 2:
+            b = sh(_kr_bswap32(_kr_le(src, p, 4)), 16 - bitpos) & 0xFFFF
+            p += 2
+            b = (b | (b << 24)) & 0xFF000000FF
+            b = (b | (b << 12)) & 0xF000F000F000F
+            b = (b | (b << 6)) & 0x0303030303030303
+            spread = (cur * 4 + _kr_bswap64(b)) & M64
+        else:
+            b = sh(_kr_bswap32(_kr_le(src, p, 4)), 8 - bitpos) & 0xFFFFFF
+            p += 3
+            b = (b | (b << 20)) & 0xFFF00000FFF
+            b = (b | (b << 10)) & 0x3F003F003F003F
+            b = (b | (b << 5)) & 0x0707070707070707
+            spread = (cur * 8 + _kr_bswap64(b)) & M64
+        _kr_wle(dst, pos, spread, 8)
+        pos += 8
+    _kr_wle(dst, size, bak, 8)
+    return nst
+
+
+def _kr_lengths_new(br, syms, prefix):
+    forced = br.get(2)
+    nsyms = br.get(8) + 1
+    fluff = br.fluff(nsyms)
+    cl = bytearray(512 + 16)
+    adj = (24 - br.pos + 7) >> 3
+    st = [br.p - adj, br.bound, (br.pos - 24) & 7]
+    st = _kr_rice_lengths(br.b, cl, nsyms + fluff, st)
+    if st is None:
+        return -1
+    st = _kr_rice_bits(br.b, cl, nsyms, forced, st)
+    if st is None:
+        return -1
+    br.pos = 24
+    br.p = st[0]
+    br.bits = 0
+    br.refill()
+    br.bits = (br.bits << st[2]) & _KR_M32 if st[2] < 32 else 0
+    br.pos += st[2]
+    run = 0x1E
+    for i in range(nsyms):
+        v = cl[i]
+        v = -(v & 1) ^ (v >> 1)
+        c = v + (run >> 2) + 1
+        if c < 1 or c > 11:
+            return -1
+        cl[i] = c
+        run = (run + v) & _KR_M32
+    ranges = _kr_ranges(nsyms, fluff, cl, nsyms, br)
+    if ranges is None:
+        return -1
+    cp = 0
+    for sym, nn in ranges:
+        while nn:
+            nn -= 1
+            c = cl[cp]
+            cp += 1
+            slot = prefix[c]
+            prefix[c] = slot + 1
+            if slot >= len(syms):
+                return -1
+            syms[slot] = sym & 0xFF
+            sym += 1
+    return nsyms
+
+
+def _kr_ranges(nsyms, p, symlen, start, br):
+    nr = p >> 1
+    idx = 0
+    off = start
+    if p & 1:
+        br.refill()
+        v = symlen[off]
+        off += 1
+        if v >= 8:
+            return None
+        n = v + 1
+        idx = br.get(n) + (1 << n) - 1
+    if nr >= 128:
+        return None
+    out = []
+    used = 0
+    for _ in range(nr):
+        br.refill()
+        v = symlen[off]
+        if v >= 9:
+            return None
+        num = br.get_zero(v) + (1 << v)
+        v2 = symlen[off + 1]
+        if v2 >= 8:
+            return None
+        space = br.get(v2 + 1) + (1 << (v2 + 1)) - 1
+        out.append((idx, num))
+        used += num
+        idx += num + space
+        off += 2
+    if idx >= 256 or used >= nsyms or idx + nsyms - used > 256:
+        return None
+    out.append((idx, nsyms - used))
+    return out
 
 
 class _P3Parts:
@@ -12582,7 +14086,8 @@ RSA_KEY_INFO = {                    # name: (console, plain name, SHA-256 of the
 }
 CONSOLE_KEYS = {                    # what each console needs before its keyed conversions can run (Korean Wii discs also need the Korean key)
     "wii": ("wii_common",), "ps3": ("ps3_pkg",), "psp": ("psp_pkg",), "vita": ("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
-    "ps4": ("ps4_pkg_derived_key3", "ps4_fake")}                                 # (the debug licence key is only for debug licences)
+    "ps4": ("ps4_pkg_derived_key3", "ps4_fake"),                                 # (the debug licence key is only for debug licences)
+    "ps5": ()}                                                                   # PS5 fake packages need no key at all
 _KEY_GROUPS = (("wii_common", "wii_korean"), ("ps3_pkg", "psp_pkg", "vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
                ("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"), tuple(RSA_KEY_INFO), PSP_ISO_KEYS)     # keys that come together from one emulator
 _IMM_STORE = re.compile(rb"\xC7\x45(.)(.{4})|\xC7\x44\x24(.)(.{4})|\xC7\x85(.{4})(.{4})|\xC7\x84\x24(.{4})(.{4})", re.S)
@@ -15609,6 +17114,9 @@ class App:
             elif split_set(p) is not None:                  # one piece of a split PS3 disc image: the first piece stands for the whole set
                 if (split_first(p), None) not in found:
                     found.append((split_first(p), None))
+            elif p.suffix.lower() == ".pkg" and ps5_split_first(p) is not None:     # one piece of a PS5 package: likewise
+                if (ps5_split_first(p), None) not in found:
+                    found.append((ps5_split_first(p), None))
             elif p.suffix.lower() in SRC_EXTS | {".chd"} or (p.suffix.lower() in (".md", ".gen") and is_md_rom(p)) or (p.suffix.lower() in (".swc", ".fig") and is_snes_rom(p)) or (p.suffix.lower() == ".sgx" and is_pce_rom(p)):
                 found.append((image_primary(p), None))
             elif is_god_header(p):                          # a Games on Demand package: the header file; its .data folder stays beside it
@@ -16008,6 +17516,10 @@ class App:
                 if first not in pieces_seen:                # a split image counts once, however many of its pieces are in the folder
                     pieces_seen.add(first)
                     found.append(first)
+            elif e == ".pkg" and ps5_split_first(f) is not None:
+                if ps5_split_first(f) not in pieces_seen:       # a PS5 package in pieces counts once too
+                    pieces_seen.add(ps5_split_first(f))
+                    found.append(ps5_split_first(f))
             elif e == ".pkg" and stfs_kind(f) is not None:      # an Xbox 360 content file (a game's cache, say), not a PlayStation package: not a game on its own
                 continue
             elif e == ".chd" or e in (".cue", ".gdi", ".toc", ".iso", ".pbp", ".cdi", ".vcd", ".zar", ".mds", ".nrg", ".ccd", ".cso", ".zso", ".ecm",
@@ -16415,6 +17927,8 @@ class App:
             return psn_pkg_stem(job)
         if job.container == "ps5folder":              # a PS5 folder or package: named as a PS4 one (a package's folder as SharpEmu's installer names it)
             return ps4_zar_stem(job.ps5, job.home.name)
+        if job.container == "ps5pkg":
+            return ps4_zar_stem(job.ps5, job.home.stem) if (job.target or "").startswith("zar") else ps5_pkg_folder_stem(job.ps5, job.home.stem)
         stem = job.home.name if job.container in ("xfolder", "ps3folder", "psnfolder", "swfolder") else job.split_stem if job.container == "ps3parts" else job.home.stem
         if job.container == "god":                    # the package's file name is a code: the game's own name (and its disc number, when it has several) is what a person looks for
             g = job.god
@@ -17738,6 +19252,8 @@ class App:
             return vita_pkg_source(job.psn, job.vita, job.licence[0])
         if job.container == "ps5folder":
             return ps3_folder_source(job.path, True)
+        if job.container == "ps5pkg":
+            return ps5_pkg_source(job.path)
         return iso_source(job.path)
 
     def verify_wanted(self):
@@ -18684,9 +20200,9 @@ class App:
         """The files of a disc image (or a ZAR) -> a game folder: Xbox 360, PlayStation 3, or any other plain ISO 9660 disc."""
         if iso is None and job.container in ("zar", "xfolder"):
             return self.xbox_to_folder(job, dest, prog)
-        if iso is None and job.container in ("pszar", "ps4pkg", "vitazip"):     # a PS4, PS3 or PS Vita ZAR, a PS4 package, or a Vita dump's zip: names are UTF-8
+        if iso is None and job.container in ("pszar", "ps4pkg", "vitazip", "ps5pkg"):     # a PS4, PS3, PS5 or PS Vita ZAR, a PS4 or PS5 package, or a Vita dump's zip: names are UTF-8
             ents, read, close = (zar_source(job.path) if job.container == "pszar" else ps4_pkg_source(job.path) if job.container == "ps4pkg"
-                                 else vita_job_source(job.path, job.container))
+                                 else ps5_pkg_source(job.path) if job.container == "ps5pkg" else vita_job_source(job.path, job.container))
             try:
                 self.unpack_entries(job, ents, read, dest, prog, "utf-8", lambda r: ps3_folder_source(r, True))
             finally:
@@ -20470,4 +21986,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()            # PS5 packages decode in worker processes; a frozen build must let them start
     main()

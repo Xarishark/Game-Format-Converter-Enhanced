@@ -1353,6 +1353,24 @@ an empty certificate area and unsigned (zeroed) signatures, on purpose.
 
 
 ==============================================================================
+12. SharpEmu  (code ported to Python: PlayStation 5 fake packages)
+==============================================================================
+The reader for PS5 fake packages (.pkg) follows the package code of the SharpEmu
+emulator (https://github.com/sharpemu/sharpemu, src/SharpEmu.HLE/FileSystem/Pkg):
+the package header, the outer PFS file system, the NAPS block layout and the inner
+image's file system, re-written here in Python. Those files carry
+"SPDX-License-Identifier: GPL-2.0-or-later"; Copyright (C) 2026 SharpEmu Emulator
+Project. The Oodle Kraken decoder is a Python port of SharpEmu's Kraken.cs, which
+carries "SPDX-License-Identifier: GPL-3.0-or-later" and is itself ported from
+pkg-to-anyps5, PS5PCEM and LibProsperoPKG (all GPL-3.0-or-later).
+
+A fake PS5 package needs no key, and Game Format Converter Enhanced contains none.
+SharpEmu's release can also be given to the program as the user's own source of the
+PS4 package keys; the keys are read from it as data (it is never run) and checked
+against their fingerprints. SharpEmu is not affiliated with this project.
+
+
+==============================================================================
 Linux AppImage  (Game-Format-Converter-Enhanced-<version>-x86_64.AppImage)
 ==============================================================================
 
