@@ -4375,8 +4375,15 @@ TARGET_LABELS = {"chd": "→ CHD", "cue": "→ CUE/BIN", "cue_split": "→ CUE/B
 PSP_DROP = [False]          # the setting that leaves the firmware UPDATE folder out of PSP images (it makes the result differ from the original)
 
 
+# A ZAR is read by a different emulator for each console, so its label says which one.
+ZAR_LABELS = {"PS4": "→ ZAR (PS4, for shadPS4 0.17 or later)",
+              "PS3": "→ ZAR (PS3, experimental: RPCS3 test builds only, PR 19437)"}
+
+
 def job_target_label(job, key):
     """target_label for one row: a PSP image made while the 'leave out the firmware update' option is on is not an exact copy, and the label must not say it is."""
+    if key == "zar" and job.platform in ZAR_LABELS:
+        return ZAR_LABELS[job.platform] + f"  ({TARGET_NOTE['zar']})"
     text = target_label(key)
     if (PSP_DROP[0] and job.platform == "PSP" and job.path.suffix.lower() == ".iso" and job.container != "disc"
             and key.partition("_d")[0] in ("chd", "cso", "cso2", "zso")):
@@ -4612,8 +4619,8 @@ class Job:
             return [("pkg", target_label("pkg"))]
         if self.container == "ps3pkg":              # PS3 packages: the game's files, with its updates merged in
             return [("folder", target_label("folder"))]
-        if self.container == "ps4folder":           # a PS4 game folder: nothing yet (PS4_FOLDER_TARGETS is where a ZAR of it would go)
-            return [(k, target_label(k)) for k in PS4_FOLDER_TARGETS]
+        if self.container == "ps4folder":           # a PS4 game folder: a ZAR of it, which shadPS4 0.17 and later runs as it is
+            return [(k, job_target_label(self, k)) for k in PS4_FOLDER_TARGETS]
         if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it (experimental)
             return [(k, target_label(k)) for k in ("nup", "nup_raw")]
         if self.container == "nup":                 # a NUP: the folder it holds; with extra content added to the item, a new NUP that has it too
@@ -4930,6 +4937,9 @@ class Job:
             if not PS4_FOLDER_TARGETS:
                 self.no_target = ("Game Format Converter Enhanced can't convert PS4 games yet, so it was left out of the list. shadPS4 runs the folder "
                                   "as it is, and nothing in it was changed")
+            elif n["kind"].startswith("DLC"):
+                self.warn = ("shadPS4 0.17 runs a game and its patch from ZAR files; reading extra content (DLC) from one isn't confirmed yet, "
+                             "so keep this folder as well")
             return
         if p.is_dir() and psn_folder_info(p) is not None:     # a PSN game as RPCS3 keeps it (PARAM.SFO and USRDIR): can become a package for RPCS3
             ents = ps3_folder_source(p, True)[0]
@@ -7140,9 +7150,10 @@ def psn_folder_info(path):
 # A PS4 game dumped for shadPS4 is a folder named after its game ID (CUSA12345), with its patch beside it in a second folder
 # (CUSA12345-patch, or -UPDATE) and extra content in a third. Each holds eboot.bin (the game's program, not a disc track), sce_module
 # and sce_sys/param.sfo, which is the same SFO format as a PS3's PARAM.SFO: its CATEGORY says what the folder is (gd a game, gp a patch,
-# ac extra content). Nothing here converts them yet: such a folder is recognised as one game, told apart from a disc image, and left as
-# it is. PS4_FOLDER_TARGETS is where a target goes once one works (a ZAR of the folder, say); the folder then becomes a normal item.
-PS4_FOLDER_TARGETS = ()
+# ac extra content). Such a folder is one game, never a disc image. It can become a ZAR, which shadPS4 0.17 and later runs as it is:
+# the folder's contents at the archive's top (eboot.bin and sce_sys there), a patch in a second archive named like the game's with
+# -UPDATE added (shadPS4 finds it by that name, next to the game's). With PS4_FOLDER_TARGETS empty the folder is only recognised.
+PS4_FOLDER_TARGETS = ("zar",)
 PS4_ID = re.compile(r"(CUSA|PLAS|PCAS|PCJS|PLJS|PLJM|PCKS|PCXS)[0-9]{5}")       # PS4 game IDs (CUSA in most regions; the others are Asian and first-party ones)
 PS4_KINDS = {"gd": "base game", "gp": "patch", "ac": "DLC (extra content)"}
 PS4_REGIONS = {"UP": "USA", "EP": "Europe", "JP": "Japan", "HP": "Asia", "KP": "Korea"}       # the first letters of its CONTENT_ID
@@ -7173,6 +7184,18 @@ def ps4_folder_info(path):
     return {"id": gid, "title": str(sfo.get("TITLE", "")).strip(), "content_id": cid, "version": str(sfo.get("APP_VER", "")).strip(),
             "kind": PS4_KINDS.get(str(sfo.get("CATEGORY", "")).strip().lower()) or ("DLC (extra content)" if hint == "dlc" else "patch" if hint else "game"),
             "region": PS4_REGIONS.get(cid[:2].upper(), "")}
+
+
+def ps4_zar_stem(info, fallback):
+    """The name of a PS4 folder's ZAR: CUSA12345 for the game, CUSA12345-UPDATE for its patch (the name shadPS4 looks for next to
+    the game's), CUSA12345-DLC-<label> for extra content (the label is the end of its content ID)."""
+    gid = info.get("id") or fallback
+    if info.get("kind") == "patch":
+        return f"{gid}-UPDATE"
+    if info.get("kind", "").startswith("DLC"):
+        label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", info.get("content_id", "").rpartition("-")[2]).strip(" .")
+        return f"{gid}-DLC-{label or fallback}"
+    return gid
 
 
 def ps_game_folder_of(path):
@@ -9898,7 +9921,7 @@ def build_ps3_iso(entries, out_base, read, title_id="", progress=lambda x: None,
 
 
 def _lower(b):
-    return bytes(c + 32 if 65 <= c <= 90 else c for c in b)
+    return b.lower()            # A-Z only, as ZArchive itself compares names
 
 
 def write_zar(out_path, entries, read, progress=lambda x: None, stopped=lambda: False, level=6):
@@ -9919,6 +9942,7 @@ def write_zar(out_path, entries, read, progress=lambda x: None, stopped=lambda: 
     root = N(b"", False)
     index = {(): root}
     names, name_at = [], {}
+    seen = {}                   # folder -> {name in lower case: the name as given}: a ZAR finds names without regard to case, so two that differ only in case can't both be in it
 
     def nidx(nm):
         if nm not in name_at:
@@ -9942,8 +9966,11 @@ def write_zar(out_path, entries, read, progress=lambda x: None, stopped=lambda: 
         if not nm or len(nm) > 0x7FFF:
             raise UnpackError("a name is empty or too long for a ZAR")
         parent = make_dir(parts[:-1])
-        if any(_lower(k.name) == _lower(nm) for k in parent.kids):
-            raise UnpackError(f"two items in one folder differ only in upper/lower case ({nm.decode('latin1')}), which a ZAR cannot hold")
+        other = seen.setdefault(parts[:-1], {}).setdefault(_lower(nm), nm)
+        if other is not nm:
+            where = "/".join(x.decode("utf-8", "replace") for x in parts[:-1]) or "the top folder"
+            raise UnpackError(f"two items in {where} differ only in upper/lower case ({other.decode('utf-8', 'replace')} and "
+                              f"{nm.decode('utf-8', 'replace')}). A ZAR finds names without regard to case, so it can't hold both; nothing was written")
         if not is_file:
             make_dir(parts)
             continue
@@ -11725,7 +11752,7 @@ class App:
         self.update_status_idle()
 
     GENERIC_TARGETS = (("chd", "→ CHD"), ("cue", "→ CUE/BIN"), ("iso", "→ ISO"), ("pbp", "→ PlayStation PBP"),
-                       ("cdi", "→ DiscJuggler CDI"), ("vcd", "→ POPStarter VCD"), ("cso", "→ CSO"), ("cso2", "→ CSO version 2 (real PSP only)"), ("zar", "→ ZAR (Xbox 360)"), ("folder", "→ Game folder (Xbox 360)"), ("zso", "→ ZSO"), ("ecm", "→ ECM"),
+                       ("cdi", "→ DiscJuggler CDI"), ("vcd", "→ POPStarter VCD"), ("cso", "→ CSO"), ("cso2", "→ CSO version 2 (real PSP only)"), ("zar", "→ ZAR (Xbox 360, PS4)"), ("folder", "→ Game folder (Xbox 360)"), ("zso", "→ ZSO"), ("ecm", "→ ECM"),
                        ("rvz", "→ RVZ (Wii / GameCube)"), ("wbfs", "→ WBFS (Wii)"), ("gcz", "→ GCZ"), ("wux", "→ WUX (Wii U)"), ("wud", "→ WUD (Wii U)"), ("verify", "Verify (CHD files)"),
                        ("recompress", "Recompress (CHD files)"))
 
@@ -13052,6 +13079,8 @@ class App:
     def out_stem(self, job, o):
         """The output file's name: the source's, or built from the game ID and title when Settings, Formats says so."""
         fmt = (o.get("name_format") or "%FILENAME%").strip()
+        if job.container == "ps4folder":              # shadPS4 pairs a game with its patch by these names, so no other naming applies
+            return ps4_zar_stem(job.ps4, job.home.name)
         stem = job.home.name if job.container in ("xfolder", "ps3folder", "psnfolder", "swfolder") else job.split_stem if job.container == "ps3parts" else job.home.stem
         if job.container == "god":                    # the package's file name is a code: the game's own name (and its disc number, when it has several) is what a person looks for
             g = job.god
@@ -14345,11 +14374,13 @@ class App:
             part.unlink(missing_ok=True)
 
     def xbox_source(self, job):
-        """(entries, read, close) for the files of an Xbox 360 job: a ZAR, a game folder or an XISO."""
+        """(entries, read, close) for the files of an Xbox 360 job (a ZAR, a game folder or an XISO), or of a PS4 game folder."""
         if job.container == "zar":
             return zar_source(job.path)
         if job.container == "xfolder":
             return folder_source(job.path)
+        if job.container == "ps4folder":
+            return ps3_folder_source(job.path, True)
         return iso_source(job.path)
 
     def verify_wanted(self):
@@ -14387,7 +14418,8 @@ class App:
         prog(1.0)
 
     def xbox_to_zar(self, job, dest, prog, iso=None):
-        """An Xbox 360 XISO (job's own, or the one just made from a CHD), or a game folder -> a ZAR at dest."""
+        """An Xbox 360 XISO (job's own, or the one just made from a CHD), or a game folder (Xbox 360 or PS4) -> a ZAR at dest.
+        A folder's contents go at the archive's top, as they are."""
         verify = self.verify_wanted()
         stop = lambda: self.stop_flag  # noqa: E731
         if iso is not None or self.xbox_job_is_iso(job):
@@ -14413,7 +14445,7 @@ class App:
         prog(1.0)
 
     def xbox_job_is_iso(self, job):
-        return job.container not in ("zar", "xfolder")
+        return job.container not in ("zar", "xfolder", "ps4folder")
 
     def do_zar_to_iso(self, job, o):
         ext = ".xiso.iso" if job.target == "xiso" else ".iso"
@@ -14451,12 +14483,13 @@ class App:
             self.remove_sources(job, o)
 
     def do_to_zar(self, job, o):
-        """An Xbox 360 ISO or game folder -> a ZAR (what Xenia reads)."""
+        """An Xbox 360 ISO or game folder -> a ZAR (what Xenia reads); a PS4 game folder -> a ZAR (what shadPS4 0.17 reads)."""
         out, _, skip = self.handle_exists(job, self.output_path(job, o, ".zar"), o)
         if skip:
             return
         part = out.with_name(out.name + ".part")
-        self.post("log", f"\n{job.path.name}  [Xbox 360 → ZAR]", "info")
+        what = f"PS4 {job.ps4['kind']} folder" if job.container == "ps4folder" else "Xbox 360"
+        self.post("log", f"\n{job.path.name}  [{what} → ZAR]", "info")
         try:
             self.xbox_to_zar(job, part, self.cso_progress(job, "Making ZAR"))
             os.replace(part, out)
