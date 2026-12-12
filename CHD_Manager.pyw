@@ -2849,7 +2849,8 @@ characters (16 bytes), for example one line:
     korean: <32 hex characters>   (only for Korean discs)
 
 A line with no label is taken as the common key. A file of exactly 16 raw bytes also works (a name containing
-"korea" makes it the Korean key). You can instead paste the key into Settings, Formats.
+"korea" makes it the Korean key). The easier way is Console setup: choose your own Dolphin there and the keys are
+taken from it.
 
 gfce_keys.json in this folder holds the keys the program took from your own emulator (Dolphin, RPCS3, Vita3K, shadPS4),
 each checked against its fingerprint before it is used. It is yours: don't share it.
@@ -2973,7 +2974,7 @@ def wii_partitions(disc):
                     continue
                 ckey = WII_KEYS[h[0x1F1]]
                 if not ckey:
-                    raise KeyNeeded("this Wii disc needs your Wii key: put it in the keys folder or paste it into Settings")
+                    raise KeyNeeded("this Wii disc needs the Wii key, which isn't set up yet (Console setup, Wii: choose your Dolphin)")
                 key = AesCbc(ckey).crypt(h[0x1BF:0x1CF], h[0x1DC:0x1E4] + bytes(8), decrypt=True)
                 first = disc.read(poff + doff, 0x420)
                 plain = AesCbc(key).crypt(first[0x400:0x420], first[0x3D0:0x3E0], decrypt=True)
@@ -4908,7 +4909,7 @@ class Job:
                 self.warn = sw_fw_message("it", info["key_idx"], sw_level(SWITCH_KEYS[0]))
             elif info["ticketed"] and not SWITCH_KEYS[0]:
                 self.warn = ("it needs your own keys to be converted to an XCI, and none are set up yet "
-                             "(Settings, Formats, Nintendo Switch: choose your prod.keys file or paste it in)")
+                             "(Console setup, Switch: choose your prod.keys file)")
             return
         if ext == ".pkg" and not p.is_dir() and pkg_console(p) in ("PS5", "PS5 part"):     # a PS5 package: recognised, and nothing can open it
             cid = re.search(r"[A-Z]{2}[0-9]{4}-([A-Z]{4}[0-9]{5})_[0-9]{2}-[A-Z0-9]{16}", p.name)
@@ -4950,8 +4951,8 @@ class Job:
             self.auto_type = "DVD"
             self.reason = "PS3 update package" if info["patch"] else "PS3 DLC package" if info["dlc"] else "PS3 game package"
             if not RPCS3[0] and not PKG_KEY[0]:
-                self.warn = ("it needs your own RPCS3 or your own package key to be unpacked, and neither is set up yet "
-                             "(Settings, Formats, PlayStation 3: show it where rpcs3.exe is, or give it your key)")
+                self.warn = ("it needs the PS3 package key to be unpacked, and it isn't set up yet "
+                             "(Console setup, PS3 packages: choose your RPCS3)")
             return
         if p.is_dir() and nup_bundle(p) is not None:           # a decrypted Switch game (exefs/romfs, with its updates and extra content): can become a NUP
             pkgs = nup_bundle(p)
@@ -5102,7 +5103,7 @@ class Job:
             self.size, self.src_files = self.zar_raw, [p]
             self.auto_type, self.reason = "DVD", "PS3 game folder from the PlayStation Store"
             if not PKG_KEY[0]:
-                self.warn = ("making a package from it needs your own package key, and none is set up yet (Settings, Formats, PlayStation 3: give it your key)")
+                self.warn = ("making a package from it needs the PS3 package key, and it isn't set up yet (Console setup, PS3 packages: choose your RPCS3)")
             return
         if p.is_dir():
             info = ps3_folder_info(p)
@@ -7649,8 +7650,9 @@ def ps_game_folder_of(path):
 # A PS5 package (7F 'FIH') is only recognised: nothing here can open one.
 PS4_KEYS = {}                  # the user's own PS4 package keys, filled in by the key store: {'dk3': ..., 'fake': ..., 'debugrif': ...}
 PS4_KEY_NAMES = {"dk3": "PkgDerivedKey3Keyset", "fake": "FakeKeyset", "debugrif": "DebugRifKeyset"}
-PS4_KEY_HELP = ("PS4 packages are opened with keys that Game Format Converter Enhanced doesn't contain and never downloads. They are read from "
-                "your own copy of a program that has them: shadPS4 0.7.0 or older, or the ShadPs4Plus PkgExtractor (cli: --keys-from with that program, its folder or its download)")
+PS4_KEY_HELP = ("PS4 packages are opened with keys that Game Format Converter Enhanced doesn't contain and never downloads. Set them up in "
+                "Console setup, PS4 fake packages, with your own shadPS4 0.7.0 or older, or the ShadPs4Plus PkgExtractor (cli: --setup with that "
+                "program, its folder or its download)")
 PS4_PKG_PATCH_FLAGS = 0x40300000         # the content flags shadPS4's installer takes for a patch (FIRST_PATCH, PATCHGO, SUBSEQUENT/DELTA/CUMULATIVE_PATCH)
 PS4_SECTOR = 0x1000                      # the PFS image's XTS sector
 
@@ -14621,6 +14623,12 @@ class App:
                 cb.config(text="Copied")
             cb = ttk.Button(bt, text="Copy", command=copy)
             cb.pack(side="left", padx=(0, 8))
+            if any("Console setup" in r for _n, r in rows):
+
+                def setup():
+                    w.destroy()
+                    self.show_console_setup()
+                ttk.Button(bt, text="Console setup…", command=setup).pack(side="left", padx=(0, 8))
             ok = ttk.Button(bt, text="OK", style="Accent.TButton", command=w.destroy)
             ok.pack(side="left")
             w.bind("<Return>", lambda _e: w.destroy())
@@ -17263,7 +17271,7 @@ class App:
         """A PSN game folder -> a package that RPCS3 installs, sealed with the user's own key."""
         key = pkg_key_for(o)
         if not key:
-            job.status, job.result = "Failed (setup needed)", "making a package needs your own package key (Settings, Formats, PlayStation 3: give it your key)"
+            job.status, job.result = "Failed (setup needed)", "making a package needs the PS3 package key (Console setup, PS3 packages: choose your RPCS3)"
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         out, _, skip = self.handle_exists(job, self.output_path(job, o, ".pkg"), o)
@@ -17328,8 +17336,8 @@ class App:
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         if any(i["ticketed"] for i in infos) and not keys:
-            job.status, job.result = "Failed (setup needed)", ("this game needs your own keys to be converted: Settings, Formats, Nintendo Switch, "
-                                                               "and choose your prod.keys file or paste it in")
+            job.status, job.result = "Failed (setup needed)", ("this game needs your own keys to be converted: Console setup, Switch, "
+                                                               "and choose your prod.keys file")
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         out, _, skip = self.handle_exists(job, self.output_path(job, o, ".xci"), o)
@@ -17380,7 +17388,7 @@ class App:
         try:
             if len(job.nsps) > 1 and any(t["kind"] == "" for i in job.nsps for t in i["titles"]):
                 raise UnpackError("to put several files together, Game Format Converter Enhanced has to tell the game, its updates and its extra content apart, and that needs your own keys "
-                                  "(Settings, Formats, Nintendo Switch)")
+                                  "(Console setup, Switch)")
             for i, t in sw_select(job.nsps)[1]:
                 self.post("log", f"{i['path'].name}: the {t['kind'] or 'title'} version {t['version']} was left out, because a newer one is in the list.", "info")
             files = sw_nsp_files(job.nsps)
@@ -17410,8 +17418,8 @@ class App:
         user's own keys, then packed. Experimental."""
         keys = parse_switch_keys(o.get("switch_keys", ""))
         if not keys:
-            job.status, job.result = "Failed (setup needed)", ("a NUP holds a game's decrypted files, so this needs your own keys: Settings, Formats, "
-                                                               "Nintendo Switch, and choose your prod.keys file or paste it in")
+            job.status, job.result = "Failed (setup needed)", ("a NUP holds a game's decrypted files, so this needs your own keys: Console setup, "
+                                                               "Switch, and choose your prod.keys file")
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         infos = job.nsps
@@ -17478,8 +17486,8 @@ class App:
         (PrimeRecomp, for one, only takes this). Extra content goes to dlc/<id>/<n>/ beside base/. Uses the user's own keys."""
         keys = parse_switch_keys(o.get("switch_keys", ""))
         if not keys:
-            job.status, job.result = "Failed (setup needed)", ("a Switch game's files are encrypted, so unpacking them needs your own keys: Settings, Formats, "
-                                                               "Nintendo Switch, and choose your prod.keys file or paste it in")
+            job.status, job.result = "Failed (setup needed)", ("a Switch game's files are encrypted, so unpacking them needs your own keys: Console setup, "
+                                                               "Switch, and choose your prod.keys file")
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         infos = job.nsps
@@ -17602,8 +17610,8 @@ class App:
                 nup_verify_plan(part, plan, lambda x: prog(0.5 + x * 0.5), stop)
             os.replace(part, out)
         except SwitchKeyError as e:
-            job.status, job.result = "Failed (setup needed)", (f"{e}. Extra content that is still encrypted needs your own keys: Settings, Formats, "
-                                                              "Nintendo Switch (a decrypted package needs none)")
+            job.status, job.result = "Failed (setup needed)", (f"{e}. Extra content that is still encrypted needs your own keys: Console setup, "
+                                                              "Switch (a decrypted package needs none)")
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         except (UnpackError, ValueError) as e:
@@ -17663,7 +17671,7 @@ class App:
         """A Switch XCI or NSP that holds several titles -> a folder with one NSP for the game, one for the update and one for each extra content."""
         if any(t["kind"] == "" for i in job.nsps for t in i["titles"]):
             job.status, job.result = "Failed (setup needed)", ("to tell the game, its update and its extra content apart, this needs your own keys: "
-                                                               "Settings, Formats, Nintendo Switch")
+                                                               "Console setup, Switch")
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         out, skip = self.folder_target(job, o)
