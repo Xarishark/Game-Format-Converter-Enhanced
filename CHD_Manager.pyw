@@ -12047,7 +12047,7 @@ SETUP_ROWS = (                      # one entry per row of the Console setup win
          source="your shadPS4 0.7.0 or older, or the ShadPs4Plus PkgExtractor", pick="release",
          url="https://github.com/shadps4-emu/shadPS4/releases/tag/v.0.7.0", keys=tuple(RSA_KEY_INFO),
          note="shadPS4 releases newer than 0.7.0 no longer contain these keys."),
-    dict(id="switch", name="Switch", what="NSP and XCI with a ticket, NUP and game folders", source="your own prod.keys file", pick="keys_file",
+    dict(id="switch", name="Switch", what="NSP and XCI with a ticket, NUP and game folders", source="your own prod.keys file (or the folder or .zip it is in; you can drop it here)", pick="keys_file",
          url="", keys=()),
 )
 # (keys: every key the row's Remove forgets, optional ones included; what the row needs before it is ready is CONSOLE_KEYS, or console_ready)
@@ -12071,6 +12071,41 @@ def key_sources():
     except (OSError, ValueError, AttributeError):
         return {}
     return {k: (str(e.get("from") or ""), str(e.get("added") or "")) for k, e in ents.items() if isinstance(e, dict)}
+
+
+def find_prod_keys(path, quick=False):
+    """A Switch prod.keys from what the user chose or dropped: the file itself (any .keys or .txt), or one inside a folder (up to three
+    levels down, as in Ryujinx's portable/system) or a .zip. -> (its bytes, its path inside the folder or zip, or '' for the file itself),
+    or None. quick: only say whether there is one (a truthy value), without reading it, and only for a file named prod.keys (or a .keys
+    file given itself), so an emulator dropped anywhere on the window isn't taken for Switch keys. title.keys is never taken for it."""
+    import zipfile
+    p = Path(path)
+    ok = lambda n: n.lower() == "prod.keys" or (not quick and n.lower().endswith(".keys") and n.lower() != "title.keys")  # noqa: E731
+    try:
+        if p.is_file() and p.suffix.lower() == ".zip":
+            with zipfile.ZipFile(p) as z:
+                names = sorted((i for i in z.infolist() if not i.is_dir() and ok(i.filename.rsplit("/", 1)[-1]) and i.file_size < 1 << 20),
+                               key=lambda i: (i.filename.rsplit("/", 1)[-1].lower() != "prod.keys", i.filename.count("/")))
+                if not names:
+                    return None
+                return True if quick else (z.read(names[0]), names[0].filename)
+        if p.is_file():
+            if p.suffix.lower() not in ((".keys",) if quick else (".keys", ".txt")) or p.name.lower() == "title.keys" or p.stat().st_size >= 1 << 20:
+                return None
+            return True if quick else (p.read_bytes(), "")
+        if p.is_dir():
+            best = None
+            for depth, pattern in enumerate(("*", "*/*", "*/*/*", "*/*/*/*")):
+                for f in sorted(p.glob(pattern)):
+                    if f.is_file() and ok(f.name) and f.stat().st_size < 1 << 20:
+                        if f.name.lower() == "prod.keys":
+                            return True if quick else (f.read_bytes(), str(f.relative_to(p)))
+                        best = best or f
+                if best:
+                    return True if quick else (best.read_bytes(), str(best.relative_to(p)))
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return None
+    return None
 
 
 def harvest_report(found, source, programs=(), wanted=None):
@@ -13914,9 +13949,14 @@ class App:
         paths = [str(p) for p in paths if str(p).strip()]
         if wanted is None:                  # dropped: on a console's card it counts as that card's Set up…, elsewhere on the window as for any card
             wanted = self.setup_drop_card()
-        keys = [p for p in paths if Path(p).suffix.lower() == ".keys" and Path(p).is_file()]
+        # Switch keys: a prod.keys itself, or a folder or .zip that holds one (as keys packs and Ryujinx's portable folder do). On the
+        # Switch card anything dropped is looked through for one; elsewhere only what holds a prod.keys goes this way.
+        keys = [p for p in paths if (wanted == "switch" or find_prod_keys(p, quick=True)) and find_prod_keys(p)]
         if keys:
             self.setup_switch_file(keys[0])
+        elif wanted == "switch":
+            self.setup_say("No prod.keys file was found there. Choose your prod.keys, or the folder or .zip it is in.", "warn")
+            return
         rest = [p for p in paths if p not in keys]
         if rest:
             self.setup_harvest(rest, self._setup_status.cget("text") if keys else "", wanted)
@@ -13942,9 +13982,13 @@ class App:
                 return
         name = Path(path).name
         try:
-            if Path(path).stat().st_size > 1 << 20:
-                raise OSError("that file is too big to be a prod.keys file")
-            keys = parse_switch_keys(Path(path).read_bytes())
+            found = find_prod_keys(path)
+            if found is None:
+                raise OSError("there is no prod.keys file in it")
+            data, inner = found
+            if inner:
+                name = f"{inner} in {name}"
+            keys = parse_switch_keys(data)
         except OSError as e:
             self.setup_say(f"Couldn't read {name}: {e}", "err")
             return
