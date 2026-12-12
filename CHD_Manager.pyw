@@ -13753,6 +13753,10 @@ class App:
         except tk.TclError:
             pass
         w, fr = self.themed_dialog("Console setup")
+        try:
+            w.attributes("-alpha", 0.0)         # built unseen, then shown once in place (otherwise it flashes empty at the corner first)
+        except tk.TclError:
+            pass
         self.setup_win = w
         fr.columnconfigure(0, weight=1)
         ttk.Label(fr, text="Console setup", font=("Segoe UI Semibold", 13)).grid(row=0, column=0, sticky="w")
@@ -13798,6 +13802,11 @@ class App:
         if not drop_lab.cget("text"):
             drop_lab.grid_remove()
         self.place_dialog(w)
+        w.update_idletasks()
+        try:
+            w.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
         return w
 
     @staticmethod
