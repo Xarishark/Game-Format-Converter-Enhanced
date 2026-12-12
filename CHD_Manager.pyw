@@ -4498,6 +4498,8 @@ class Job:
         self.pkgs = []                 # a PS3 package (container 'ps3pkg'): its header info, with the game's other packages (updates) added to it
         self.split_stem = ""           # a PS3 image kept in pieces (container 'ps3parts'): its name without '.iso' and the piece number
         self.ps3_info = {}             # its game ID, title, region and whether its protected parts are still encrypted
+        self.ps4 = {}                  # a PS4 game folder (container 'ps4folder'): ps4_folder_info's findings
+        self.no_target = ""            # recognised, but there is nothing it can become yet: why, in words (said when it is added; it isn't listed)
         self.warn = ""                 # something to tell the person when the item is added (it still works as far as it can)
         self.note = ""                 # something to tell the person when it is finished
         self.size = 0
@@ -4610,6 +4612,8 @@ class Job:
             return [("pkg", target_label("pkg"))]
         if self.container == "ps3pkg":              # PS3 packages: the game's files, with its updates merged in
             return [("folder", target_label("folder"))]
+        if self.container == "ps4folder":           # a PS4 game folder: nothing yet (PS4_FOLDER_TARGETS is where a ZAR of it would go)
+            return [(k, target_label(k)) for k in PS4_FOLDER_TARGETS]
         if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it (experimental)
             return [(k, target_label(k)) for k in ("nup", "nup_raw")]
         if self.container == "nup":                 # a NUP: the folder it holds; with extra content added to the item, a new NUP that has it too
@@ -4715,6 +4719,8 @@ class Job:
             return self.nds.get("code", "")
         if self.ps3_info:
             return self.ps3_info.get("id", "")
+        if self.ps4:
+            return self.ps4.get("id", "")
         if self.pkgs:
             return self.pkgs[0]["title_id"]
         if self.container == "disc":
@@ -4912,6 +4918,18 @@ class Job:
             self.size, self.src_files = p.stat().st_size, [p]
             self.auto_type = "DVD"
             self.reason = self.nup_reason = f"NUP file ({', '.join(NUP_KINDS.get(x['kind'], 'package') for x in pk)}; {len(nfiles)} files)"
+            return
+        if p.is_dir() and ps4_folder_info(p) is not None:     # a PS4 game folder as shadPS4 runs it (sce_sys/param.sfo, eboot.bin): one game, never a disc
+            n = self.ps4 = ps4_folder_info(p)
+            self.container, self.platform, self.types = "ps4folder", "PS4", ["MODE1"]
+            self.zar_raw = sum(sz for _pp, _fp, sz in nup_tree(p))
+            self.size, self.src_files = self.zar_raw, [p]
+            self.auto_type = "DVD"
+            self.reason = (f"PS4 game folder, {n['kind']}: " + (n["title"] or "title unknown (no readable sce_sys/param.sfo)")
+                           + f" ({', '.join(x for x in (n['id'], n['version'] and 'version ' + n['version'], n['region']) if x)})")
+            if not PS4_FOLDER_TARGETS:
+                self.no_target = ("Game Format Converter Enhanced can't convert PS4 games yet, so it was left out of the list. shadPS4 runs the folder "
+                                  "as it is, and nothing in it was changed")
             return
         if p.is_dir() and psn_folder_info(p) is not None:     # a PSN game as RPCS3 keeps it (PARAM.SFO and USRDIR): can become a package for RPCS3
             ents = ps3_folder_source(p, True)[0]
@@ -7116,6 +7134,57 @@ def psn_folder_info(path):
     if str(sfo.get("CATEGORY", "")) == "DG" or not re.fullmatch(r"[A-Z]{4}[0-9]{5}", info["id"]):
         return None
     return info
+
+
+# --------------------------------------------------------------------------- PlayStation 4: game folders (as shadPS4 runs them)
+# A PS4 game dumped for shadPS4 is a folder named after its game ID (CUSA12345), with its patch beside it in a second folder
+# (CUSA12345-patch, or -UPDATE) and extra content in a third. Each holds eboot.bin (the game's program, not a disc track), sce_module
+# and sce_sys/param.sfo, which is the same SFO format as a PS3's PARAM.SFO: its CATEGORY says what the folder is (gd a game, gp a patch,
+# ac extra content). Nothing here converts them yet: such a folder is recognised as one game, told apart from a disc image, and left as
+# it is. PS4_FOLDER_TARGETS is where a target goes once one works (a ZAR of the folder, say); the folder then becomes a normal item.
+PS4_FOLDER_TARGETS = ()
+PS4_ID = re.compile(r"(CUSA|PLAS|PCAS|PCJS|PLJS|PLJM|PCKS|PCXS)[0-9]{5}")       # PS4 game IDs (CUSA in most regions; the others are Asian and first-party ones)
+PS4_KINDS = {"gd": "base game", "gp": "patch", "ac": "DLC (extra content)"}
+PS4_REGIONS = {"UP": "USA", "EP": "Europe", "JP": "Japan", "HP": "Asia", "KP": "Korea"}       # the first letters of its CONTENT_ID
+
+
+def ps4_folder_info(path):
+    """A PS4 game folder (sce_sys/param.sfo with a PS4 SFO, or a folder named like CUSA12345 with an eboot.bin in it) ->
+    {'id', 'title', 'kind', 'version', 'content_id', 'region'}, else None. A PS Vita game has the same layout; its SFO says PSP2, so it isn't one."""
+    p = Path(path)
+    sysd = _child(p, "SCE_SYS")
+    s = _child(sysd, "PARAM.SFO") if sysd is not None and sysd.is_dir() else None
+    sfo = {}
+    if s is not None and s.is_file():
+        try:
+            sfo = read_sfo(s.read_bytes()[:1 << 20])
+        except OSError:
+            pass
+    if any(k.startswith("PSP2") for k in sfo):
+        return None
+    named = re.fullmatch(r"([A-Za-z]{4}[0-9]{5})(?:[-_ ](patch|update|upd|dlc))?", p.name, re.I)   # how shadPS4 users name them
+    gid = str(sfo.get("TITLE_ID", "")).strip().upper()
+    if not (sfo and (sfo.get("FORMAT") == "obs" or PS4_ID.fullmatch(gid))):
+        if not (named and PS4_ID.fullmatch(named.group(1).upper()) and _child(p, "EBOOT.BIN") is not None):
+            return None
+        gid = named.group(1).upper()                # no readable param.sfo: the folder's name is all there is to go on
+    hint = (named.group(2) or "").lower() if named else ""
+    cid = str(sfo.get("CONTENT_ID", "")).strip()
+    return {"id": gid, "title": str(sfo.get("TITLE", "")).strip(), "content_id": cid, "version": str(sfo.get("APP_VER", "")).strip(),
+            "kind": PS4_KINDS.get(str(sfo.get("CATEGORY", "")).strip().lower()) or ("DLC (extra content)" if hint == "dlc" else "patch" if hint else "game"),
+            "region": PS4_REGIONS.get(cid[:2].upper(), "")}
+
+
+def ps_game_folder_of(path):
+    """The PS3 or PS4 game folder a file sits in -> ('PS4', folder), or None. Such a file is part of the game, never a disc image of its own."""
+    for d in Path(path).parents:
+        if ps4_folder_info(d) is not None:
+            return "PS4", d
+        if ps3_folder_info(d) is not None or psn_folder_info(d) is not None:
+            return "PS3", d
+        if d.parent == d:
+            break
+    return None
 
 
 class _P3Parts:
@@ -12109,6 +12178,12 @@ class App:
     def _add_paths(self, paths):
         found = []   # (path, root)
         picked = sheet_refs(p for p in map(Path, paths) if not p.is_dir())      # what the .cue/.gdi/.toc files picked here point to
+        seen_dirs = {}
+
+        def in_game(d):                                     # the PS3/PS4 game folder a picked file sits in, looked up once per folder
+            if d not in seen_dirs:
+                seen_dirs[d] = ps_game_folder_of(d / "x")
+            return seen_dirs[d]
         self.add_progress(0, 1, "Looking at what you added…")
         for p in map(Path, paths):
             hdr = god_redirect(p)
@@ -12135,6 +12210,13 @@ class App:
                                 f"Ignored {sum(ignored.values())} file(s) ({', '.join(sorted(ignored))}): keep an .mdf next to its .mds.")
             elif p.suffix.lower() not in (".cue", ".gdi", ".toc") and str(p).lower() in picked:
                 self.log(f"{p.name} belongs to {picked[str(p).lower()]}, so it is not added on its own.", "info")
+            elif p.name.lower() == "eboot.bin" or (p.suffix.lower() in SRC_EXTS and in_game(p.parent) is not None):
+                g = in_game(p.parent)                       # a game's program, or a file of a PS3/PS4 game folder: part of a game, not a disc image
+                why = ("this is a game's program file (from a PS3, PS4 or PS Vita game folder), not a disc image. Add the game's folder instead" if g is None else
+                       f"this file is part of the {g[0]} game folder {g[1].name}, not a disc image of its own, and PS4 games can't be converted yet"
+                       if g[0] == "PS4" and not PS4_FOLDER_TARGETS else
+                       f"this file is part of the {g[0]} game folder {g[1].name}, not a disc image of its own. Add the folder itself instead")
+                self.refuse(p.name, sentence(why), "warn", f"Skipped (part of a game folder, not a disc image): {p}")
             elif p.suffix.lower() in ARCHIVE_EXTS:
                 found.append((p, None))
             elif split_set(p) is not None:                  # one piece of a split PS3 disc image: the first piece stands for the whole set
@@ -12196,6 +12278,9 @@ class App:
                 job.analyze()
             except Exception as e:  # noqa: BLE001
                 self.refuse(f.name, plain_exc(e), "err", f"Could not read {f.name}: {e}")
+                continue
+            if job.no_target:                               # recognised (a PS4 game folder, say), but nothing it can become yet: said once, with what it is
+                self.refuse(f.name, sentence(f"{job.reason}. {job.no_target}"), "warn", f"Not added ({job.platform}, nothing it can become yet): {f.name}: {job.reason}")
                 continue
             if arc:
                 job.archive, job.extract_dir, job.home, job.src_files = arc, tmp, arc.parent / f.name, [arc]
@@ -12498,6 +12583,10 @@ class App:
                 games.append(Path(dp))                          # a PS3 game folder: taken whole
                 dn[:] = []
                 continue
+            if (any(x.upper() == "SCE_SYS" for x in dn) or any(x.lower() == "eboot.bin" for x in fns)) and ps4_folder_info(Path(dp)) is not None:
+                games.append(Path(dp))                          # a PS4 game folder (as shadPS4 runs it): taken whole, so its eboot.bin is never taken for a disc
+                dn[:] = []
+                continue
             if psn_folder_info(Path(dp)) is not None:
                 games.append(Path(dp))                          # a PlayStation Store game folder (as RPCS3 keeps it): taken whole
                 dn[:] = []
@@ -12534,6 +12623,8 @@ class App:
                 found.append(f)
             elif e == "" and is_god_header(f):                  # a Games on Demand package (its .data folder is beside it)
                 found.append(f)
+            elif e == ".bin" and f.name.lower() == "eboot.bin":    # a game's program (PS3, PS4, PS Vita), never a disc track
+                continue
             elif e == ".bin" and str(f).lower() not in referenced:
                 found.append(f)
             elif e == ".img" and not f.with_suffix(".ccd").exists() and not f.with_suffix(".mds").exists():

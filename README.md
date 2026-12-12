@@ -89,6 +89,7 @@ Each file in the list has an **Action** drop-down; it only offers what can work 
 | **Original Xbox: `.xiso.iso`, game folder** | A full dump trimmed to just the game, or its loose files | yes | yes |
 | **PS3: ISO, game folder, split pieces** | Folder to ISO and back; `.iso.0`/`.66600` pieces are joined | yes | yes |
 | **PS3: `.pkg`** | Unpacked to a game folder; a game folder packed into a package | yes | yes |
+| **PS4: game folder** | Recognised only (base game, patch or DLC, with its title and ID from `sce_sys/param.sfo`); not converted yet, and its `eboot.bin` is no longer mistaken for a disc image | yes | no |
 | **Switch: NSP, XCI** | Package to cartridge image and back; one NSP per title; bundles with the newest update and DLC; unpacked to a game folder (`exefs` and `romfs`, the newest update merged in, DLC beside it) for emulators and recomps | yes | yes |
 | **Switch / Switch 2: NUP** | Game folder (base, updates, DLC) to NUP and back; an NSP or XCI to NUP (the base game, the newest update merged into it, and DLC; needs your `keys`; files that are the same in the game and its update are stored once). DLC from an NSP or XCI added to an existing NUP. Compressed (zstd) or uncompressed. Experimental | yes | yes |
 | **3DS: `.zcci`, `.zcxi`, `.z3dsx`** | Azahar's compressed 3DS files | yes | yes |
