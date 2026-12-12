@@ -4662,6 +4662,11 @@ class Job:
         self.size, self.src_files = self.path.stat().st_size, [self.path]
         self.zar_raw = sum(s for o, s in files.values())
         self.types, self.auto_type = ["MODE1"], "DVD"
+        v = vita_info(ents, z.read)
+        if v is not None:                           # a PS Vita dump (it has eboot.bin and sce_sys/param.sfo too, so it is told apart first)
+            self.vita, self.container, self.platform = v, "pszar", "PS Vita"
+            self.reason = vita_reason(v, "ZAR")
+            return
         if (b"EBOOT.BIN",) in files and (b"SCE_SYS", b"PARAM.SFO") in files:
             d = sfo(b"SCE_SYS", b"PARAM.SFO")
             cid = str(d.get("CONTENT_ID", "")).strip()
@@ -4688,7 +4693,7 @@ class Job:
         """[(key, label)] of everything this item can safely become. Nothing is offered that is known not to work."""
         if self.container in VITA_TARGETS:          # a PS Vita dump: a ZAR of it; a zip also the folder it holds
             return [(k, job_target_label(self, k)) for k in VITA_TARGETS[self.container]]
-        if self.container == "pszar":               # a PS4 or PS3 ZAR: its files, back out as the game folder they came from
+        if self.container == "pszar":               # a PS4, PS3 or PS Vita ZAR: its files, back out as the game folder they came from
             return [] if self.no_target else [("folder", "→ Game folder (loose files)")]
         if self.container == "zar":                 # Xbox 360: the files become a disc image, or a CHD of one
             return [(k, target_label(k)) for k in ("chd", "iso", "folder")]
