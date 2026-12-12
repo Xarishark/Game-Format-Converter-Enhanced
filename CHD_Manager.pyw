@@ -2851,6 +2851,9 @@ characters (16 bytes), for example one line:
 A line with no label is taken as the common key. A file of exactly 16 raw bytes also works (a name containing
 "korea" makes it the Korean key). You can instead paste the key into Settings, Formats.
 
+gfce_keys.json in this folder holds the keys the program took from your own emulator (Dolphin, RPCS3, Vita3K, shadPS4),
+each checked against its fingerprint before it is used. It is yours: don't share it.
+
 The key is only needed to write RVZ, WIA or WBFS from a Wii disc. Reading every format, and everything for GameCube and
 Wii U discs, works without it. If Dolphin is on this PC, its DolphinTool.exe can do the RVZ and WIA conversions instead.
 """
@@ -2873,7 +2876,7 @@ def parse_wii_keys(data, name=""):
 
 
 def load_wii_keys(pasted_common="", pasted_korean=""):
-    """Read the keys folder, then whatever was pasted into Settings; sets WII_KEYS."""
+    """Read the keys folder, then whatever was pasted into Settings, then the key store; sets WII_KEYS."""
     keys = [None, None]
     try:
         for f in sorted(KEYS_DIR.iterdir()):
@@ -2885,6 +2888,8 @@ def load_wii_keys(pasted_common="", pasted_korean=""):
     for i, text in enumerate((pasted_common, pasted_korean)):
         if not keys[i] and text:
             keys[i] = parse_wii_keys(text.encode("ascii", "ignore"))[0]
+    for i, name in enumerate(("wii_common", "wii_korean")):        # last, the key store (keys taken from the user's own Dolphin)
+        keys[i] = keys[i] or stored_key(name)
     WII_KEYS[:] = keys
 
 
@@ -16323,7 +16328,7 @@ class App:
         """PS3 packages (a game, then its updates) -> the game's folder. The packages are installed by the user's own RPCS3 into a throwaway
         copy of its program files, and the finished game folder is moved out of that copy. The real RPCS3 and its library are not touched."""
         exe = find_rpcs3(o.get("rpcs3", ""))
-        key = parse_hex_key(o.get("pkg_key", ""))
+        key = pkg_key_for(o)
         if not exe and not key:
             job.status, job.result = "Failed (setup needed)", (("this needs your own RPCS3 or your own package key: Settings, Formats, PlayStation 3, "
                                                                 "and show it where rpcs3.exe is, or give it your key") if os.name == "nt" else
@@ -16479,7 +16484,7 @@ class App:
 
     def do_folder_to_pkg(self, job, o):
         """A PSN game folder -> a package that RPCS3 installs, sealed with the user's own key."""
-        key = parse_hex_key(o.get("pkg_key", ""))
+        key = pkg_key_for(o)
         if not key:
             job.status, job.result = "Failed (setup needed)", "making a package needs your own package key (Settings, Formats, PlayStation 3: give it your key)"
             self.post("log", f"{job.path.name}: {job.result}", "err")
@@ -17261,7 +17266,7 @@ class App:
     # ---- Wii keys and Dolphin
     def refresh_wii(self):
         RPCS3[0] = find_rpcs3(self.v["rpcs3"].get().strip())
-        PKG_KEY[0] = parse_hex_key(self.v["pkg_key"].get())
+        PKG_KEY[0] = parse_hex_key(self.v["pkg_key"].get()) or stored_key("ps3_pkg")     # pasted in Settings, else taken from the user's RPCS3
         SWITCH_KEYS[0] = parse_switch_keys(self.v["switch_keys"].get())
         if hasattr(self, "sw_status"):
             k = SWITCH_KEYS[0]
@@ -18677,6 +18682,7 @@ examples:
   Game Format Converter Enhanced cli game.chd --to pbp --level 9 -o D:\\psp
   Game Format Converter Enhanced cli D:\\roms --to chd --exists overwrite --log convert.txt
   Game Format Converter Enhanced cli game.chd game2.iso --list
+  Game Format Converter Enhanced cli --keys-from D:\\Downloads\\dolphin-2509-x64.7z
 
 targets (--list shows which ones a given file can become):
 """ + "\n".join(f"  {k:<11}{v}" for k, v in TARGET_LABELS.items()) + """
@@ -18733,6 +18739,8 @@ def cli_main(argv):
     ap.add_argument("--pkg-key", metavar="HEX", help="your own PS3 package key (32 hex characters), used to unpack .pkg packages when there is no RPCS3")
     ap.add_argument("--switch-keys", metavar="FILE", help="your own prod.keys, used to turn Switch NSP files that have tickets into XCI, and to unpack Switch games (NUP, game folder)")
     ap.add_argument("--dolphintool", metavar="EXE", help="your DolphinTool.exe, used for Wii RVZ/WIA when there is no key")
+    ap.add_argument("--keys-from", metavar="PATH", action="append", help="take the keys from your own emulator release (its folder, program file, "
+                    ".zip, .7z, AppImage or .dmg) and keep them in the keys folder; nothing is run (can be given more than once)")
     ap.add_argument("--rvz-method", choices=("zstd", "lzma", "lzma2", "bzip2", "none"), help="RVZ/WIA compression (default zstd)")
     ap.add_argument("--rvz-level", type=int, choices=range(1, 10), metavar="1-9", help="RVZ/WIA compression level (default 5)")
     ap.add_argument("--rvz-block", type=int, metavar="KIB", help="RVZ block size in KiB, 32 to 2048 (default 128)")
@@ -18749,6 +18757,18 @@ def cli_main(argv):
     ap.add_argument("-v", "--verbose", action="store_true", help="show the full log, including chdman's output")
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VER}")
     a = ap.parse_args(argv)
+    for src in a.keys_from or []:                          # keys from the user's own emulator: found, checked, kept; the emulator is never run
+        try:
+            t0 = time.time()
+            found = harvest_and_save(src)
+        except (UnpackError, OSError, subprocess.SubprocessError) as e:
+            print(f"Keys from {src}: {e}")
+            return 1
+        names = {**{k: v[1] for k, v in KEY_INFO.items()}, **{k: v[1] for k, v in RSA_KEY_INFO.items()}}
+        print(f"Keys from {src}: " + (", ".join(names[k] for k in sorted(found)) + f" (checked and kept, {time.time() - t0:.1f} s)" if found
+                                      else "no known keys were found in it"))
+    if a.keys_from and not a.inputs:
+        return 0
     if not a.inputs:
         ap.print_usage()
         print("nothing to do: give at least one file, folder or archive (or --help)")
@@ -18868,7 +18888,8 @@ def cli_main(argv):
         for j in app.jobs:
             ok = [k for k, _ in j.available_targets()]
             if a.to and a.to not in ok:
-                hint = ("; RVZ, WIA and WBFS from a Wii disc need your Wii key (--wii-key, or the keys folder) or DolphinTool.exe (--dolphintool)"
+                hint = ("; RVZ, WIA and WBFS from a Wii disc need your Wii key (--keys-from your Dolphin, --wii-key, or the keys folder) or "
+                        "DolphinTool.exe (--dolphintool)"
                         if j.platform == "Wii" and a.to in ("rvz", "wia", "wbfs") else "")
                 say(f"FAIL {j.path.name}: can't become '{a.to}' (it can become: {', '.join(ok) or 'nothing'}){hint}")
                 bad += 1

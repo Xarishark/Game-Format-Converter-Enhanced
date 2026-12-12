@@ -186,7 +186,7 @@ chdm game.chd game2.iso --list
 chdm --help
 ```
 
-`--list` shows what each file can become. In `cmd`, run it as `.\chdm` (or put the folder on your PATH). On Linux use `./chd-manager.sh cli ...`, or `./Game-Format-Converter-Enhanced-<version>-x86_64.AppImage cli ...`. Options for the new formats (`--rpcs3`, `--pkg-key`, `--switch-keys`, `--ps3-split`, `--ps3-update`, `--no-m3u`, `--no-space-check`) are listed by `--help`.
+`--list` shows what each file can become. In `cmd`, run it as `.\chdm` (or put the folder on your PATH). On Linux use `./chd-manager.sh cli ...`, or `./Game-Format-Converter-Enhanced-<version>-x86_64.AppImage cli ...`. `--keys-from <your emulator's folder, program, .zip, .7z, AppImage or .dmg>` takes the keys a conversion needs from your own Dolphin, RPCS3, Vita3K or shadPS4 (each checked against its fingerprint and kept in the `keys` folder; the emulator is never run). Options for the new formats (`--rpcs3`, `--pkg-key`, `--switch-keys`, `--ps3-split`, `--ps3-update`, `--no-m3u`, `--no-space-check`) are listed by `--help`.
 
 ## How CD vs DVD is chosen for CHD
 
