@@ -11204,6 +11204,589 @@ class SevenZip:
         return p
 
 
+# ---- the user's emulator, opened only to read keys out of it. The user shows the program an emulator release they already have: its folder,
+# its program file, the .zip or .7z it came in, a Linux AppImage or a macOS .dmg. Only the program files are taken out (to a temporary folder
+# that is always removed again), and they are read as data: nothing in them is ever run. (An AppImage is unpacked by its own --appimage-extract,
+# which only unpacks; a .dmg is attached read-only by macOS's hdiutil and detached again.)
+EMU_PROGRAMS = {                    # the program files of the emulators keys can come from (lower case); others are only read when none of these is there
+    "dolphintool.exe", "dolphin.exe", "dolphin-tool", "dolphin-emu-tool", "dolphintool", "dolphin-emu", "dolphin-emu-nogui", "dolphin",
+    "rpcs3.exe", "rpcs3", "vita3k.exe", "vita3k", "shadps4.exe", "shadps4", "pkg_extractor.exe", "pkg_extractor"}
+EMU_SMALL_FIRST = ("dolphintool", "dolphin-tool", "dolphin-emu-tool", "pkg_extractor")     # small tools that hold the same keys as their big programs
+EMU_NESTED = (".appimage", ".dmg", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar", ".zip", ".7z")   # a release packed inside a release (macOS shadPS4: a .tar.gz in a .zip)
+EMU_OTHER_MAX = 40                  # when none of those is there: at most this many other program files are read (a renamed or newer emulator)
+
+
+def program_kind(head):
+    """'pe', 'elf' or 'macho' for the first bytes of a program file (Windows, Linux, macOS), or ''."""
+    if head[:2] == b"MZ":
+        return "pe"
+    if head[:4] == b"\x7fELF":
+        return "elf"
+    if head[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe") or head[:4] == b"\xca\xfe\xba\xbe" and 0 < struct.unpack(">I", head[4:8])[0] < 20:
+        return "macho"
+    return ""
+
+
+def is_appimage(head):
+    return head[:4] == b"\x7fELF" and head[8:11] in (b"AI\x01", b"AI\x02")
+
+
+def _maybe_program(name):
+    """Whether a file name can be a program file (Windows .exe/.dll, Linux .so or no extension, macOS .dylib or no extension)."""
+    b = name.lower()
+    return b.endswith((".exe", ".dll", ".dylib")) or ".so" in b or "." not in b
+
+
+def _emu_pick(names):
+    """Of the paths in an archive or folder: the emulator program files to read (by name; any program files when none of them is there),
+    and the AppImages and disk images inside it."""
+    base = lambda n: re.split(r"[\\/]", n)[-1].lower()
+    known = [n for n in names if base(n) in EMU_PROGRAMS]
+    nested = [n for n in names if base(n).endswith(EMU_NESTED)]
+    other = [] if known or nested else [n for n in names if _maybe_program(base(n))][:EMU_OTHER_MAX]
+    return known or other, nested
+
+
+class EmulatorFiles:
+    """with EmulatorFiles(path) as files: the emulator's program files (Paths, smallest tools first), taken out of whatever the user pointed at.
+    Anything taken out goes to a temporary folder that is removed when the with block ends, also after an error."""
+
+    def __init__(self, path, stopped=None):
+        self.path, self.stopped, self.tmp, self.mounts = Path(path), stopped, [], []
+
+    def __enter__(self):
+        try:
+            files = self._open(self.path, 0)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        seen, out = set(), []
+        for p in files:
+            k = str(p.resolve()) if p.exists() else str(p)
+            if k not in seen:
+                seen.add(k)
+                out.append(p)
+        out.sort(key=lambda p: (not p.name.lower().startswith(EMU_SMALL_FIRST), p.stat().st_size))
+        return out
+
+    def __exit__(self, *exc):
+        for m in self.mounts:
+            subprocess.run(["hdiutil", "detach", str(m), "-force", "-quiet"], capture_output=True, timeout=120)
+        self.mounts = []
+        for t in self.tmp:
+            shutil.rmtree(t, ignore_errors=True)
+        self.tmp = []
+        return False
+
+    def _temp(self):
+        t = Path(tempfile.mkdtemp(prefix="gfce-keys-"))
+        self.tmp.append(t)
+        return t
+
+    def _open(self, p, depth):
+        if depth > 2:
+            return []
+        if p.is_dir():
+            return self._folder(p, depth)
+        if not p.is_file():
+            raise UnpackError(f"{p} isn't there")
+        with open(p, "rb") as f:
+            head = f.read(64)
+        low = p.name.lower()
+        if head[:6] == SZ_SIGNATURE:
+            z = SevenZip(p)
+            names = [x["name"] for x in z.files if not x["dir"]]
+            return self._from_archive(names, lambda pick, dest: z.extract(pick, dest, stopped=self.stopped).values(), depth)
+        if head[:4] == b"PK\x03\x04":
+            import zipfile
+            try:
+                zf = zipfile.ZipFile(p)
+            except (zipfile.BadZipFile, OSError) as e:
+                raise UnpackError(f"{p.name} can't be read as a .zip ({e})") from e
+            with zf:
+                names = [i.filename for i in zf.infolist() if not i.is_dir()]
+
+                def take(pick, dest):
+                    out = []
+                    for n in pick:
+                        t = SevenZip._target(dest, n)
+                        with zf.open(n) as src, open(t, "wb") as g:
+                            shutil.copyfileobj(src, g, 1 << 22)
+                        out.append(t)
+                    return out
+                return self._from_archive(names, take, depth)
+        if low.endswith((".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2")):
+            import tarfile
+            try:
+                tf = tarfile.open(p)
+            except (tarfile.TarError, OSError) as e:
+                raise UnpackError(f"{p.name} can't be read as a .tar archive ({e})") from e
+            with tf:
+                mems = {m.name: m for m in tf.getmembers() if m.isfile()}
+
+                def take_tar(pick, dest):
+                    out = []
+                    for n in pick:
+                        t = SevenZip._target(dest, n)
+                        with tf.extractfile(mems[n]) as src, open(t, "wb") as g:
+                            shutil.copyfileobj(src, g, 1 << 22)
+                        out.append(t)
+                    return out
+                return self._from_archive(list(mems), take_tar, depth)
+        if is_appimage(head) or low.endswith(".appimage"):
+            return self._appimage(p, depth)
+        if low.endswith(".dmg"):
+            return self._dmg(p, depth)
+        if program_kind(head):
+            return [p]
+        raise UnpackError(f"{p.name} isn't an emulator's program, a folder, or a .zip, .7z, .tar, AppImage or .dmg it came in")
+
+    def _folder(self, root, depth):
+        found, other, nested = [], [], []
+        for dirpath, dirs, names in os.walk(root):
+            if len(Path(dirpath).relative_to(root).parts) >= 5:
+                dirs[:] = []
+            for n in names:
+                q = Path(dirpath) / n
+                if n.lower() in EMU_PROGRAMS:
+                    found.append(q)
+                elif n.lower().endswith(EMU_NESTED):
+                    nested.append(q)
+                elif _maybe_program(n) and len(other) < EMU_OTHER_MAX * 4:
+                    other.append(q)
+        for q in nested if not found else []:
+            found += self._open(q, depth + 1)
+        if not found:                                            # no emulator by name: whatever program files are there
+            for q in other:
+                try:
+                    with open(q, "rb") as f:
+                        if program_kind(f.read(8)) and not q.is_symlink():
+                            found.append(q)
+                except OSError:
+                    pass
+                if len(found) >= EMU_OTHER_MAX:
+                    break
+        return found
+
+    def _from_archive(self, names, take, depth):
+        known, nested = _emu_pick(names)
+        if not known and not nested:
+            raise UnpackError("no program files were found in it. Choose the emulator's folder, its program file, or the .zip, .7z, AppImage "
+                              "or .dmg it came in")
+        dest = self._temp()
+        got = [Path(x) for x in take(known or nested, dest)]
+        if known:
+            out = []
+            for q in got:
+                with open(q, "rb") as f:
+                    if program_kind(f.read(8)):
+                        out.append(q)
+            return out
+        out = []
+        for q in got:
+            out += self._open(q, depth + 1)
+        return out
+
+    def _appimage(self, p, depth):
+        if not sys.platform.startswith("linux"):
+            raise UnpackError("an AppImage can only be opened on Linux. On this computer, choose the emulator's folder or program file instead")
+        tmp = self._temp()
+        exe = tmp / "emulator.AppImage"
+        shutil.copyfile(p, exe)                                  # a copy, so the user's own file never needs its permissions changed
+        exe.chmod(0o700)
+        r = subprocess.run([str(exe), "--appimage-extract"], cwd=tmp, capture_output=True, timeout=600,
+                           env=dict(os.environ, APPIMAGE_EXTRACT_AND_RUN="0"))
+        exe.unlink(missing_ok=True)
+        root = tmp / "squashfs-root"
+        if r.returncode or not root.is_dir():
+            raise UnpackError(f"{p.name} couldn't be unpacked (its --appimage-extract didn't work)")
+        return self._folder(root, depth)
+
+    def _dmg(self, p, depth):
+        if sys.platform != "darwin":
+            raise UnpackError("a .dmg can only be opened on macOS. On this computer, choose the emulator's folder or program file instead")
+        mnt = self._temp()
+        r = subprocess.run(["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", str(mnt), str(p)],
+                           capture_output=True, timeout=300)
+        if r.returncode:
+            raise UnpackError(f"{p.name} couldn't be opened (hdiutil attach didn't work)")
+        self.mounts.append(mnt)
+        return self._folder(mnt, depth)
+
+
+# ---- where the data and the code are inside a program file (Windows PE, Linux ELF, macOS Mach-O, also a "universal" Mach-O with several
+# programs in it), so the key search only looks there.
+def program_sections(d):
+    """[(start, end, is_code)] file ranges of the program's code and its read-only or initialised data."""
+    out = []
+    kind = program_kind(bytes(d[:8]))
+    try:
+        if kind == "pe":
+            pe = struct.unpack_from("<I", d, 0x3C)[0]
+            n, opt = struct.unpack_from("<H", d, pe + 6)[0], struct.unpack_from("<H", d, pe + 20)[0]
+            base = pe + 24 + opt
+            for i in range(n):
+                name = bytes(d[base + 40 * i:base + 40 * i + 8]).rstrip(b"\0")
+                _vsz, _va, rsz, rptr = struct.unpack_from("<IIII", d, base + 40 * i + 8)
+                ch = struct.unpack_from("<I", d, base + 40 * i + 36)[0]
+                if not rsz or name in (b".rsrc", b".reloc", b".pdata", b".xdata") or ch & 0x02000000:
+                    continue
+                if ch & 0x20000020:
+                    out.append((rptr, rptr + rsz, True))
+                elif ch & 0x40:
+                    out.append((rptr, rptr + rsz, False))
+        elif kind == "elf":
+            b64, le = d[4] == 2, d[5] == 1
+            e = "<" if le else ">"
+            if b64:
+                shoff, = struct.unpack_from(e + "Q", d, 0x28)
+                shentsize, shnum = struct.unpack_from(e + "HH", d, 0x3A)
+            else:
+                shoff, = struct.unpack_from(e + "I", d, 0x20)
+                shentsize, shnum = struct.unpack_from(e + "HH", d, 0x2E)
+            for i in range(shnum if shoff else 0):
+                o = shoff + i * shentsize
+                if b64:
+                    _nm, typ, flags, _addr, off, size = struct.unpack_from(e + "IIQQQQ", d, o)
+                else:
+                    _nm, typ, flags, _addr, off, size = struct.unpack_from(e + "IIIIII", d, o)
+                if typ == 1 and flags & 2:                        # PROGBITS that are loaded
+                    out.append((off, off + size, bool(flags & 4)))
+            if not out:                                           # no section table: the loaded segments
+                if b64:
+                    phoff, = struct.unpack_from(e + "Q", d, 0x20)
+                    phentsize, phnum = struct.unpack_from(e + "HH", d, 0x36)
+                else:
+                    phoff, = struct.unpack_from(e + "I", d, 0x1C)
+                    phentsize, phnum = struct.unpack_from(e + "HH", d, 0x2A)
+                for i in range(phnum):
+                    o = phoff + i * phentsize
+                    if b64:
+                        typ, flags, off, _va, _pa, fsz = struct.unpack_from(e + "IIQQQQ", d, o)
+                    else:
+                        typ, off, _va, _pa, fsz, _msz, flags = struct.unpack_from(e + "IIIIIII", d, o)
+                    if typ == 1:
+                        out.append((off, off + fsz, bool(flags & 1)))
+        elif kind == "macho":
+            def one(base):
+                magic = bytes(d[base:base + 4])
+                b64 = magic == b"\xcf\xfa\xed\xfe"
+                ncmds, = struct.unpack_from("<I", d, base + 16)
+                o = base + (32 if b64 else 28)
+                for _ in range(ncmds):
+                    cmd, size = struct.unpack_from("<II", d, o)
+                    if cmd in (0x19, 0x1):                       # LC_SEGMENT_64, LC_SEGMENT
+                        nsects, = struct.unpack_from("<I", d, o + (64 if b64 else 48))
+                        s = o + (72 if b64 else 56)
+                        for _k in range(nsects):
+                            if b64:
+                                _a, sz = struct.unpack_from("<QQ", d, s + 32)
+                                off, = struct.unpack_from("<I", d, s + 48)
+                                flags, = struct.unpack_from("<I", d, s + 64)
+                                s += 80
+                            else:
+                                _a, sz, off = struct.unpack_from("<III", d, s + 32)
+                                flags, = struct.unpack_from("<I", d, s + 56)
+                                s += 68
+                            if off and sz and flags & 0xFF not in (1, 0x0C, 0x12):     # not zero-filled
+                                out.append((base + off, base + off + sz, bool(flags & 0x80000400)))
+                    o += size
+            if bytes(d[:4]) == b"\xca\xfe\xba\xbe":
+                n, = struct.unpack_from(">I", d, 4)
+                for i in range(n):
+                    _ct, _st, off, _sz, _al = struct.unpack_from(">IIIII", d, 8 + 20 * i)
+                    one(off)
+            else:
+                one(0)
+    except (struct.error, IndexError, ValueError):
+        pass
+    n = len(d)
+    return [(max(0, a), min(b, n), c) for a, b, c in out if a < n and b > a]
+
+
+# ---- finding known keys in a program file. Each key is known here only by the SHA-256 of its bytes (the fingerprints below); the keys
+# themselves are not in this program. Candidates are taken from the program's data (every 16-byte piece at an aligned place: compilers put
+# such arrays on 8 or 16-byte boundaries) and, for Windows builds that write a key into memory with "mov dword ptr [..], imm32" instructions
+# (Dolphin's Wii key, built by MSVC), from those instructions put back together. A candidate is a key only when its fingerprint matches.
+# The PS4 package keys are RSA keys: their two primes sit next to each other in the program, so every aligned pair of 128-byte numbers whose
+# product has the fingerprint of a known modulus is one of them.
+KEY_INFO = {                        # name: (console, plain name, SHA-256 of the 16 key bytes)
+    "wii_common": ("wii", "Wii common key", "de38aeab4fe0c36d828a47e6fd315100e7ce234d3b00aa25e6ad6f5ff2824af8"),
+    "wii_korean": ("wii", "Wii Korean key (Korean discs)", "b9f42ca27a1e178f0f14ebf1a05d486fa8db8d08875336c4e6e8dfae29f2901c"),
+    "ps3_pkg": ("ps3", "PS3 package key", "9f59799419060804ae46982ba023f56c897206b951daeb507b8dcb384e597b5f"),
+    "psp_pkg": ("psp", "PSP package key", "3071f966c90bf91e16a81e14b4dc7ac24267dcd95d9311fc0be97acd910d1e5f"),
+    "vita_pkg_1": ("vita", "PS Vita package key 1", "9335a70be7b2ebac48b98b5d1b357078b6a64f6454f4717b0b48c0fd4b22b2d2"),
+    "vita_pkg_2": ("vita", "PS Vita package key 2", "8c49e0fd7ddf8ef7dfe35754e4768e5578fab70fb9a241f861b2aab6d94386aa"),
+    "vita_pkg_3": ("vita", "PS Vita package key 3", "3f5879684a9217356f58019d3184a575fd03ae2f8cb3b1d074e5367d738022fe"),
+}
+RSA_KEY_INFO = {                    # name: (console, plain name, SHA-256 of the modulus (256 bytes, big-endian), SHA-256 of the private exponent)
+    "ps4_pkg_derived_key3": ("ps4", "PS4 package key (PkgDerivedKey3)", "c80fecd0f96b5f06135505d9056794117697c3b2848c89fdf370e087ea3e6237", "a9ac2702937c953ce42a85fae1d3914443a4859fed76140126d8d52ab2778caf"),
+    "ps4_fake": ("ps4", "PS4 fake package key (FakeKeyset)", "4daf2f91d58667fc6fe5374431b0a7f3e2a25969aa1f67863b417c24191155fa", "54ad36ff3254d50f1f5b21e7b6c28018065733ee89814cfef3b3aa89282c667d"),
+    "ps4_debug_rif": ("ps4", "PS4 debug licence key (DebugRifKeyset)", "cdaba78ba49d034f2c887ef4de5e991f855acb8fb40335381e9b450a2d7ac98d", "15779c1eb75428c974b419e212efabaab24ff555a6cc4c5a1a59b7f609b50701"),
+}
+CONSOLE_KEYS = {                    # what each console needs before its keyed conversions can run (Korean Wii discs also need the Korean key)
+    "wii": ("wii_common",), "ps3": ("ps3_pkg",), "psp": ("psp_pkg",), "vita": ("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
+    "ps4": ("ps4_pkg_derived_key3", "ps4_fake")}                                 # (the debug licence key is only for debug licences)
+_KEY_GROUPS = (("wii_common", "wii_korean"), ("ps3_pkg", "psp_pkg", "vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
+               ("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"), tuple(RSA_KEY_INFO))     # keys that come together from one emulator
+_IMM_STORE = re.compile(rb"\xC7\x45(.)(.{4})|\xC7\x44\x24(.)(.{4})|\xC7\x85(.{4})(.{4})|\xC7\x84\x24(.{4})(.{4})", re.S)
+
+
+def _rsa_d(p, q, name=None, e=65537):
+    """The private exponent of the RSA key with primes p and q. There are two that work equally well (modulo (p-1)(q-1), or modulo their least
+    common multiple); the one given is the one the keyset itself holds, known by its fingerprint."""
+    import math
+    phi = (p - 1) * (q - 1)
+    ds = [pow(e, -1, phi), pow(e, -1, phi // math.gcd(p - 1, q - 1))]
+    if name in RSA_KEY_INFO:
+        for d in ds:
+            if hashlib.sha256(d.to_bytes(256, "big")).hexdigest() == RSA_KEY_INFO[name][3]:
+                return d
+    return ds[0]
+
+
+def key_ok(name, value):
+    """True when value is the real key of that name (its fingerprint matches). For a PS4 key the value is its two primes, 128 bytes each."""
+    if name in KEY_INFO:
+        return len(value) == 16 and hashlib.sha256(value).hexdigest() == KEY_INFO[name][2]
+    if name in RSA_KEY_INFO and len(value) == 256:
+        p, q = int.from_bytes(value[:128], "big"), int.from_bytes(value[128:], "big")
+        return hashlib.sha256((p * q).to_bytes(256, "big")).hexdigest() == RSA_KEY_INFO[name][2]
+    return False
+
+
+def _imm_keys(d, lo, hi):
+    """16-byte values that x86-64 code writes into memory 4 bytes at a time (mov dword ptr [rbp/rsp+x], imm32), put back together."""
+    out, run, last = set(), [], -1000
+
+    def flush():
+        if len(run) < 4:
+            return
+        mem = {}
+        for base, disp, imm in run:
+            for i in range(4):
+                mem[(base, disp + i)] = imm[i]
+        for (base, a) in list(mem):
+            if all((base, a + i) in mem for i in range(16)):
+                out.add(bytes(mem[(base, a + i)] for i in range(16)))
+    for m in _IMM_STORE.finditer(d, lo, hi):
+        if m.group(1) is not None:
+            s = ("rbp", struct.unpack("b", m.group(1))[0], m.group(2))
+        elif m.group(3) is not None:
+            s = ("rsp", m.group(3)[0], m.group(4))
+        elif m.group(5) is not None:
+            s = ("rbp", struct.unpack("<i", m.group(5))[0], m.group(6))
+        else:
+            s = ("rsp", struct.unpack("<i", m.group(7))[0], m.group(8))
+        if m.start() - last > 48:
+            flush()
+            run = []
+        run.append(s)
+        last = m.start()
+    flush()
+    return out
+
+
+def find_keys_in_program(d, want=None, stopped=None):
+    """{name: bytes} of the known keys (only those named in want, when given) found in the bytes of one program file."""
+    want = set(want or (*KEY_INFO, *RSA_KEY_INFO))
+    by_hash = {bytes.fromhex(v[2]): k for k, v in KEY_INFO.items() if k in want}
+    by_mod = {bytes.fromhex(v[2]): k for k, v in RSA_KEY_INFO.items() if k in want}
+    secs = program_sections(d)
+    if not secs:
+        return {}
+    step = 8
+    found, mv, sha = {}, memoryview(d), hashlib.sha256
+    for lo, hi, code in secs:
+        if code:
+            continue
+        if by_hash:
+            for o in range(lo + (-lo) % step, hi - 15, step):
+                k = by_hash.get(sha(mv[o:o + 16]).digest())
+                if k:
+                    found[k] = bytes(mv[o:o + 16])
+        if by_mod:
+            for o in range(lo + (-lo) % 16, hi - 255, 16):
+                if d[o] & 0x80 and d[o + 128] & 0x80 and d[o + 127] & 1 and d[o + 255] & 1:
+                    p, q = int.from_bytes(mv[o:o + 128], "big"), int.from_bytes(mv[o + 128:o + 256], "big")
+                    k = by_mod.get(sha((p * q).to_bytes(256, "big")).digest())
+                    if k:
+                        found[k] = bytes(mv[o:o + 256])
+        if stopped and stopped():
+            raise UnpackError("stopped")
+    left = {h: k for h, k in by_hash.items() if k not in found}
+    if left:
+        for lo, hi, code in secs:
+            if code:
+                for cand in _imm_keys(d, lo, hi):
+                    k = left.get(sha(cand).digest())
+                    if k:
+                        found[k] = cand
+    return found
+
+
+def harvest_keys(path, progress=None, stopped=None, log=None):
+    """Every known key in the emulator release at path (a folder, a program file, a .zip or .7z, an AppImage on Linux, a .dmg on macOS)
+    -> {key name: bytes}. Only keys whose fingerprints match are returned. Nothing is run and nothing is saved here."""
+    found = {}
+    with EmulatorFiles(path, stopped) as files:
+        if not files:
+            raise UnpackError("no program files were found there. Choose the emulator's folder, its program file, or the .zip, .7z, AppImage or "
+                              ".dmg it came in")
+        for i, f in enumerate(files):
+            if progress:
+                progress(i / len(files))
+            if f.stat().st_size > 1 << 30:
+                continue
+            want = [k for k in (*KEY_INFO, *RSA_KEY_INFO) if k not in found]
+            got = find_keys_in_program(f.read_bytes(), want, stopped)
+            if log:
+                log(f"{f.name}: " + (", ".join(sorted(got)) if got else "no keys"))
+            found.update(got)
+            if found and all(all(k in found for k in g) for g in _KEY_GROUPS if any(k in found for k in g)):
+                break                                            # everything this emulator has was found: the rest are other copies of it
+    if progress:
+        progress(1.0)
+    return found
+
+
+# ---- the key store: one file, keys/gfce_keys.json, beside the program's settings. It holds keys taken from the user's emulator (and can hold
+# keys the user gives in other ways); every key in it is checked against its fingerprint each time it is read, so a damaged or edited file can't
+# hand a wrong key to a conversion. The older places still work as before: Wii keys in the keys folder's text files or pasted into Settings,
+# the PS3 package key pasted into Settings, and prod.keys for the Switch.
+KEY_STORE = KEYS_DIR / "gfce_keys.json"
+_KEY_CACHE = [None, None]                    # (the store file's modification time and size, {name: bytes}) as last read
+
+
+def key_store():
+    """{name: bytes} of the keys in the store, only those that pass their fingerprint check."""
+    try:
+        st = KEY_STORE.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    if _KEY_CACHE[0] == stamp:
+        return dict(_KEY_CACHE[1])
+    keys = {}
+    try:
+        data = json.loads(KEY_STORE.read_text("utf-8"))
+        for name, ent in (data.get("keys") or {}).items():
+            try:
+                v = bytes.fromhex(ent["hex"] if isinstance(ent, dict) else ent)
+            except (ValueError, KeyError, TypeError):
+                continue
+            if key_ok(name, v):
+                keys[name] = v
+    except (OSError, ValueError, AttributeError):
+        keys = {}
+    _KEY_CACHE[:] = [stamp, keys]
+    return dict(keys)
+
+
+def stored_key(name):
+    """One key from the store (bytes), or None."""
+    return key_store().get(name)
+
+
+def save_keys(found, source=""):
+    """Add keys to the store (only those that pass their fingerprint check; others are left out) -> the names saved. The file is written
+    whole to a new file first and then put in place, so it is never left half-written."""
+    good = {k: v for k, v in found.items() if key_ok(k, v)}
+    if not good:
+        return []
+    try:
+        data = json.loads(KEY_STORE.read_text("utf-8"))
+        if not isinstance(data.get("keys"), dict):
+            raise ValueError
+    except (OSError, ValueError, AttributeError):
+        data = {"keys": {}}
+    data["about"] = ("Your own keys, taken from your own emulator or given by you. Game Format Converter Enhanced checks each one against "
+                     "its fingerprint before using it. Don't share this file.")
+    when = time.strftime("%Y-%m-%d")
+    for k, v in good.items():
+        data["keys"][k] = {"hex": v.hex(), "from": source, "added": when}
+    ensure_keys_dir()
+    tmp = KEY_STORE.with_name(KEY_STORE.name + ".part")
+    tmp.write_text(json.dumps(data, indent=1), "utf-8")
+    if os.name != "nt":
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, KEY_STORE)
+    _KEY_CACHE[:] = [None, None]
+    apply_stored_keys()
+    return sorted(good)
+
+
+def forget_keys(names):
+    """Take keys out of the store."""
+    try:
+        data = json.loads(KEY_STORE.read_text("utf-8"))
+    except (OSError, ValueError):
+        return
+    for k in names:
+        (data.get("keys") or {}).pop(k, None)
+    tmp = KEY_STORE.with_name(KEY_STORE.name + ".part")
+    tmp.write_text(json.dumps(data, indent=1), "utf-8")
+    os.replace(tmp, KEY_STORE)
+    _KEY_CACHE[:] = [None, None]
+    apply_stored_keys()
+
+
+def harvest_and_save(path, progress=None, stopped=None, log=None):
+    """harvest_keys, then save what was found to the store -> {name: bytes} found."""
+    found = harvest_keys(path, progress, stopped, log)
+    save_keys(found, Path(path).name)
+    return found
+
+
+def apply_stored_keys():
+    """Give the stored keys to the parts of the program that use them, without replacing a key the user set in the older ways."""
+    store = key_store()
+    for i, k in enumerate(("wii_common", "wii_korean")):
+        if not WII_KEYS[i] and k in store:
+            WII_KEYS[i] = store[k]
+    if not PKG_KEY[0] and "ps3_pkg" in store:
+        PKG_KEY[0] = store["ps3_pkg"]
+
+
+def pkg_key_for(o):
+    """The PS3 package key for a conversion: the one pasted into Settings, else the one in the key store, else None."""
+    return parse_hex_key(o.get("pkg_key", "")) or stored_key("ps3_pkg")
+
+
+def ps4_keyset(name):
+    """A PS4 RSA key from the store -> {'n', 'e', 'd', 'p', 'q'} (integers), or None."""
+    v = stored_key(name)
+    if not v:
+        return None
+    p, q = int.from_bytes(v[:128], "big"), int.from_bytes(v[128:], "big")
+    return {"n": p * q, "e": 65537, "d": _rsa_d(p, q, name), "p": p, "q": q}
+
+
+def console_ready(name):
+    """Whether the keys a console's conversions need are there: 'wii', 'ps3', 'psp', 'vita', 'ps4' or 'switch'."""
+    name = name.lower()
+    if name == "switch":
+        k = SWITCH_KEYS[0] or {}
+        return "header_key" in k
+    store = key_store()
+    if name == "wii" and WII_KEYS[0]:
+        return True
+    if name == "ps3" and PKG_KEY[0]:
+        return True
+    return all(k in store for k in CONSOLE_KEYS.get(name, ("?",)))
+
+
+def keys_missing(name):
+    """The plain names of the keys a console still lacks (empty when console_ready(name))."""
+    if console_ready(name):
+        return []
+    if name.lower() == "switch":
+        return ["Switch keys (prod.keys)"]
+    store = key_store()
+    info = {**{k: v[1] for k, v in KEY_INFO.items()}, **{k: v[1] for k, v in RSA_KEY_INFO.items()}}
+    return [info[k] for k in CONSOLE_KEYS.get(name.lower(), ()) if k not in store]
+
+
 # --------------------------------------------------------------------------- Linux / macOS: what has to be installed, and why
 LINUX_PKGS = {"chdman": {"apt": "mame-tools", "dnf": "mame-tools", "pacman": "mame-tools", "brew": "rom-tools"},
               "tkdnd": {"apt": "tkdnd", "dnf": "tkdnd"},
