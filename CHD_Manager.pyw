@@ -2104,29 +2104,94 @@ def _bcrypt():
     return _BC
 
 
+_SSL = None
+
+
+def _libcrypto():
+    """The system's OpenSSL (libcrypto) through ctypes, loaded once, with the few functions AES needs described to ctypes; None when there is none.
+    Linux and macOS have it; on Windows the other two ways (the 'cryptography' package, bcrypt) come first, so it is hardly ever needed there."""
+    global _SSL
+    if _SSL is None:
+        import ctypes.util
+        name = ctypes.util.find_library("crypto") or ctypes.util.find_library("libcrypto-3-x64") or ctypes.util.find_library("libcrypto-3")
+        if not name:
+            _SSL = False
+            return None
+        try:
+            lib = ctypes.CDLL(name)
+            V, I, P = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
+            lib.EVP_CIPHER_CTX_new.restype = V
+            lib.EVP_CIPHER_CTX_new.argtypes = []
+            lib.EVP_CIPHER_CTX_free.argtypes = [V]
+            lib.EVP_aes_128_cbc.restype = V
+            lib.EVP_aes_128_cbc.argtypes = []
+            lib.EVP_CipherInit_ex.argtypes = [V, V, V, P, P, I]
+            lib.EVP_CIPHER_CTX_set_padding.argtypes = [V, I]
+            lib.EVP_CipherUpdate.argtypes = [V, P, ctypes.POINTER(I), P, I]
+            _SSL = lib
+        except (OSError, AttributeError):
+            _SSL = False
+    return _SSL or None
+
+
 class AesCbc:
-    """AES-128 in CBC mode through Windows' own crypto library (no extra package needed)."""
+    """AES-128 in CBC mode (no padding; the data is a whole number of 16-byte blocks), made with what this computer already has, in the same order as
+    aes_ecb: the 'cryptography' package if it is installed, then Windows' own crypto library (bcrypt), then the system's OpenSSL (Linux and macOS
+    always have one). Nothing is bundled. Every way gives the same bytes; each crypt() call starts afresh from the iv it is given, so one AesCbc can
+    be used from several threads at once."""
 
     def __init__(self, key):
-        dll = _bcrypt()
-        self.dll = dll
-        alg = ctypes.c_void_p()
-        if dll.BCryptOpenAlgorithmProvider(ctypes.byref(alg), "AES", None, 0):
-            raise UnpackError("Windows' AES library isn't available")
-        mode = ctypes.create_unicode_buffer("ChainingModeCBC")
-        dll.BCryptSetProperty(alg, "ChainingMode", ctypes.cast(mode, ctypes.c_void_p), ctypes.sizeof(mode), 0)
-        self.key = ctypes.c_void_p()
-        dll.BCryptGenerateSymmetricKey(alg, ctypes.byref(self.key), None, 0, bytes(key), 16, 0)
+        self.raw = bytes(key)
+        self.kind = None
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            self._c = (Cipher, algorithms.AES(self.raw), modes.CBC)
+            self.kind = "cryptography"
+            return
+        except Exception:  # noqa: BLE001  (not installed, or too old)
+            pass
+        if os.name == "nt":
+            dll = _bcrypt()
+            self.dll = dll
+            alg = ctypes.c_void_p()
+            if dll.BCryptOpenAlgorithmProvider(ctypes.byref(alg), "AES", None, 0):
+                raise UnpackError("Windows' AES library isn't available")
+            mode = ctypes.create_unicode_buffer("ChainingModeCBC")
+            dll.BCryptSetProperty(alg, "ChainingMode", ctypes.cast(mode, ctypes.c_void_p), ctypes.sizeof(mode), 0)
+            self.key = ctypes.c_void_p()
+            dll.BCryptGenerateSymmetricKey(alg, ctypes.byref(self.key), None, 0, self.raw, 16, 0)
+            self.kind = "bcrypt"
+            return
+        if not _libcrypto():
+            raise UnpackError("this computer has no AES library the program can use (on Linux install OpenSSL, or Python's 'cryptography' package)")
+        self.kind = "openssl"
 
     def crypt(self, data, iv=bytes(16), decrypt=False):
         n = len(data)
-        out = ctypes.create_string_buffer(n)
-        res = ctypes.c_ulong()
-        ivb = ctypes.create_string_buffer(bytes(iv), 16)
-        fn = self.dll.BCryptDecrypt if decrypt else self.dll.BCryptEncrypt
-        if fn(self.key, bytes(data), n, None, ivb, 16, out, n, ctypes.byref(res), 0):
-            raise UnpackError("AES failed")
-        return out.raw
+        if self.kind == "cryptography":
+            Cipher, alg, cbc = self._c
+            c = Cipher(alg, cbc(bytes(iv)))
+            return (c.decryptor() if decrypt else c.encryptor()).update(bytes(data))
+        if self.kind == "bcrypt":
+            out = ctypes.create_string_buffer(n)
+            res = ctypes.c_ulong()
+            ivb = ctypes.create_string_buffer(bytes(iv), 16)
+            fn = self.dll.BCryptDecrypt if decrypt else self.dll.BCryptEncrypt
+            if fn(self.key, bytes(data), n, None, ivb, 16, out, n, ctypes.byref(res), 0):
+                raise UnpackError("AES failed")
+            return out.raw
+        lib = _libcrypto()
+        ctx = lib.EVP_CIPHER_CTX_new()
+        try:
+            out, got = ctypes.create_string_buffer(n + 16), ctypes.c_int(0)
+            if not lib.EVP_CipherInit_ex(ctx, lib.EVP_aes_128_cbc(), None, self.raw, bytes(iv), 0 if decrypt else 1):
+                raise UnpackError("AES failed (the system's OpenSSL)")
+            lib.EVP_CIPHER_CTX_set_padding(ctx, 0)              # the data is whole blocks: no padding is added or taken off
+            if not lib.EVP_CipherUpdate(ctx, out, ctypes.byref(got), bytes(data), n):
+                raise UnpackError("AES failed (the system's OpenSSL)")
+            return out.raw[:got.value]
+        finally:
+            lib.EVP_CIPHER_CTX_free(ctx)
 
 
 # ---- the lagged-Fibonacci generator that fills the unused parts of GameCube and Wii discs
