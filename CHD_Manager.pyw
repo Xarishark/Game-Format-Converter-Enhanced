@@ -4613,8 +4613,8 @@ class Job:
         if self.platform == "Xbox" and self.path.suffix.lower() == ".iso" and self.container != "disc":
             # an original Xbox disc image: a CHD of it, its files, or (for a full dump) a trimmed ISO that holds just the game
             return [(k, target_label(k)) for k in ("chd",) + (("xiso",) if self.xiso_base else ()) + ("folder",)]
-        if self.container == "ps3folder":           # a PS3 game folder: a disc image of it (RPCS3 loads those), or a CHD of one
-            return [(k, target_label(k)) for k in ("iso", "chd")]
+        if self.container == "ps3folder":           # a PS3 game folder: a disc image of it (RPCS3 loads those), a CHD of one, or (experimental) a ZAR
+            return [(k, job_target_label(self, k)) for k in ("iso", "chd") + (("zar",) if self.ps3_info.get("sfb") else ())]
         if self.container == "psnfolder":           # a PSN game folder: a package of it that RPCS3 can install
             return [("pkg", target_label("pkg"))]
         if self.container == "ps3pkg":              # PS3 packages: the game's files, with its updates merged in
@@ -4956,7 +4956,7 @@ class Job:
             if info is not None:                    # a PS3 game folder (PS3_GAME with a PARAM.SFO)
                 ents = ps3_folder_source(p)[0]
                 self.container, self.platform, self.types = "ps3folder", "PS3", ["MODE1"]
-                self.ps3, self.ps3_info = True, dict(info, encrypted=False)
+                self.ps3, self.ps3_info = True, dict(info, encrypted=False, sfb=_child(p, "PS3_DISC.SFB") is not None)   # RPCS3 knows a disc ZAR by its PS3_DISC.SFB
                 self.zar_raw = sum(sz for _p, f, _o, sz in ents if f)
                 self.size, self.src_files = self.zar_raw, [p]
                 self.auto_type, self.reason = "DVD", "PS3 game folder"
@@ -11752,7 +11752,7 @@ class App:
         self.update_status_idle()
 
     GENERIC_TARGETS = (("chd", "→ CHD"), ("cue", "→ CUE/BIN"), ("iso", "→ ISO"), ("pbp", "→ PlayStation PBP"),
-                       ("cdi", "→ DiscJuggler CDI"), ("vcd", "→ POPStarter VCD"), ("cso", "→ CSO"), ("cso2", "→ CSO version 2 (real PSP only)"), ("zar", "→ ZAR (Xbox 360, PS4)"), ("folder", "→ Game folder (Xbox 360)"), ("zso", "→ ZSO"), ("ecm", "→ ECM"),
+                       ("cdi", "→ DiscJuggler CDI"), ("vcd", "→ POPStarter VCD"), ("cso", "→ CSO"), ("cso2", "→ CSO version 2 (real PSP only)"), ("zar", "→ ZAR (Xbox 360, PS4; PS3 experimental)"), ("folder", "→ Game folder (Xbox 360)"), ("zso", "→ ZSO"), ("ecm", "→ ECM"),
                        ("rvz", "→ RVZ (Wii / GameCube)"), ("wbfs", "→ WBFS (Wii)"), ("gcz", "→ GCZ"), ("wux", "→ WUX (Wii U)"), ("wud", "→ WUD (Wii U)"), ("verify", "Verify (CHD files)"),
                        ("recompress", "Recompress (CHD files)"))
 
@@ -14381,6 +14381,8 @@ class App:
             return folder_source(job.path)
         if job.container == "ps4folder":
             return ps3_folder_source(job.path, True)
+        if job.container == "ps3folder":
+            return ps3_folder_source(job.path, bool(getattr(self, "cur_opts", {}).get("ps3_update")))
         return iso_source(job.path)
 
     def verify_wanted(self):
@@ -14418,8 +14420,9 @@ class App:
         prog(1.0)
 
     def xbox_to_zar(self, job, dest, prog, iso=None):
-        """An Xbox 360 XISO (job's own, or the one just made from a CHD), or a game folder (Xbox 360 or PS4) -> a ZAR at dest.
-        A folder's contents go at the archive's top, as they are."""
+        """An Xbox 360 XISO (job's own, or the one just made from a CHD), or a game folder (Xbox 360, PS4, or a PS3 disc's) -> a ZAR at dest.
+        A folder's contents go at the archive's top, as they are: for a PS3 disc PS3_DISC.SFB and PS3_GAME, which RPCS3's ZAR support
+        (still only in test builds, PR 19437) looks for there."""
         verify = self.verify_wanted()
         stop = lambda: self.stop_flag  # noqa: E731
         if iso is not None or self.xbox_job_is_iso(job):
@@ -14445,7 +14448,7 @@ class App:
         prog(1.0)
 
     def xbox_job_is_iso(self, job):
-        return job.container not in ("zar", "xfolder", "ps4folder")
+        return job.container not in ("zar", "xfolder", "ps4folder", "ps3folder")
 
     def do_zar_to_iso(self, job, o):
         ext = ".xiso.iso" if job.target == "xiso" else ".iso"
@@ -14488,8 +14491,14 @@ class App:
         if skip:
             return
         part = out.with_name(out.name + ".part")
-        what = f"PS4 {job.ps4['kind']} folder" if job.container == "ps4folder" else "Xbox 360"
+        what = f"PS4 {job.ps4['kind']} folder" if job.container == "ps4folder" else "PS3 game folder" if job.container == "ps3folder" else "Xbox 360"
         self.post("log", f"\n{job.path.name}  [{what} → ZAR]", "info")
+        if job.container == "ps3folder":
+            self.post("log", f"{job.path.name}: a PS3 ZAR is experimental. Only RPCS3 test builds read one (pull request 19437, not merged yet); "
+                             "released RPCS3 doesn't.", "warn")
+            if not o.get("ps3_update") and _child(job.path, "PS3_UPDATE") is not None:
+                self.post("log", f"{job.path.name}: the files in PS3_UPDATE (a system update that no emulator uses) are left out; the folder is kept, empty. "
+                                 "Settings, Formats can keep them.", "info")
         try:
             self.xbox_to_zar(job, part, self.cso_progress(job, "Making ZAR"))
             os.replace(part, out)
