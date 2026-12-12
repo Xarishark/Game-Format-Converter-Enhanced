@@ -12080,6 +12080,85 @@ def keys_missing(name):
     return [info[k] for k in CONSOLE_KEYS.get(name.lower(), ()) if k not in store]
 
 
+# ---- Console setup: one row per console that needs the user's own keys, where those keys come from, and the emulator's own download
+# page (only opened in the browser when the user clicks it: nothing is ever downloaded by this program).
+SETUP_ROWS = (                      # one entry per row of the Console setup window, in order; a new console that needs keys is one more entry
+    dict(id="wii", name="Wii", what="Wii discs to RVZ, WIA and WBFS", source="your Dolphin", pick="release",
+         url="https://dolphin-emu.org/download/", keys=("wii_common", "wii_korean")),
+    dict(id="ps3", name="PS3 packages", what=".pkg packages to a game folder, and game folders to .pkg", source="your RPCS3", pick="release",
+         url="https://rpcs3.net/download", keys=("ps3_pkg",)),
+    dict(id="psp", name="PSP packages", what="PSP .pkg packages", source="your RPCS3", pick="release", url="https://rpcs3.net/download",
+         keys=("psp_pkg",)),
+    dict(id="vita", name="PS Vita packages", what="PS Vita .pkg packages", source="your RPCS3 or Vita3K", pick="release",
+         url="https://vita3k.org/", keys=("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
+         note="Encrypted PSN packages will also need each game's own licence; that part isn't built yet.", note_always=True),
+    dict(id="ps4", name="PS4 fake packages", what="PS4 fake packages (fPKG) to a game folder or ZAR",
+         source="your shadPS4 0.7.0 or older, or the ShadPs4Plus PkgExtractor", pick="release",
+         url="https://github.com/shadps4-emu/shadPS4/releases/tag/v.0.7.0", keys=tuple(RSA_KEY_INFO),
+         note="shadPS4 releases newer than 0.7.0 no longer contain these keys."),
+    dict(id="switch", name="Switch", what="NSP and XCI with a ticket, NUP and game folders", source="your own prod.keys file", pick="keys_file",
+         url="", keys=()),
+)
+# (keys: every key the row's Remove forgets, optional ones included; what the row needs before it is ready is CONSOLE_KEYS, or console_ready)
+SETUP_NONE = ("GameCube, Wii U, 3DS, Xbox, Xbox 360, PS1, PS2, PSP discs, PS3 discs and folders, PS4 and PS Vita folders, "
+              "and every other format.")
+
+
+def setup_row(cid):
+    return next((r for r in SETUP_ROWS if r["id"] == cid), None)
+
+
+def setup_name(cid):
+    r = setup_row(cid)
+    return r["name"] if r else cid
+
+
+def key_sources():
+    """{key name: (where it came from, the date it was added)} as the key store records them."""
+    try:
+        ents = json.loads(KEY_STORE.read_text("utf-8")).get("keys") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {k: (str(e.get("from") or ""), str(e.get("added") or "")) for k, e in ents.items() if isinstance(e, dict)}
+
+
+def harvest_report(found, source, programs=(), wanted=None):
+    """What one emulator release gave, in plain words -> (message, 'ok' or 'warn'). found: {key name: bytes}; programs: the program files
+    that were looked at (their names help say why nothing was found); wanted: the row it was picked from, if any."""
+    name = Path(str(source)).name or str(source)
+    if not found:
+        hay = (name + " " + " ".join(programs)).lower()
+        if "shadps4" in hay:
+            why = ("This shadPS4 is newer than 0.7.0 and no longer contains the PS4 package keys. Use shadPS4 0.7.0 or older, "
+                   "or the ShadPs4Plus PkgExtractor.")
+        elif "dolphin" in hay:
+            why = "No Wii keys were found in this Dolphin. Choose a complete Dolphin release: its folder, Dolphin.exe, or the .zip or .7z it came in."
+        elif "rpcs3" in hay or "vita3k" in hay:
+            why = "No package keys were found in it. Choose a complete release: its folder, its program, or the .zip, .7z or AppImage it came in."
+        else:
+            why = ("No known keys were found in it. Choose a release of Dolphin, RPCS3, Vita3K, or shadPS4 0.7.0 or older: its folder, "
+                   "its program file, or the .zip, .7z, AppImage or .dmg it came in.")
+        return f"{name}: {why}", "warn"
+    info = {**{k: v[1] for k, v in KEY_INFO.items()}, **{k: v[1] for k, v in RSA_KEY_INFO.items()}}
+    got = [info[k] for k in (*KEY_INFO, *RSA_KEY_INFO) if k in found]
+    ready = [r["id"] for r in SETUP_ROWS if any(k in found for k in r["keys"]) and console_ready(r["id"])]
+    msg = f"Found in {name}: " + ", ".join(got) + "."
+    tone = "ok"
+    if wanted and wanted not in ready:
+        msg += f" It has no keys for {setup_name(wanted)}" + (f" (that needs {setup_row(wanted)['source']})." if setup_row(wanted) else ".")
+        tone = "warn"
+    if ready:
+        first = [wanted] if wanted in ready else []
+        rest = [c for c in ready if c not in first]
+        msg += " Ready now: " + ", ".join(setup_name(c) for c in first + rest) + "."
+        if first and rest:
+            names = [setup_name(c) for c in rest]
+            msg += " (This one release covers " + (", ".join(names[:-1]) + " and " if len(names) > 1 else "") + names[-1] + " too.)"
+    if "wii_common" in found and "wii_korean" not in found and not stored_key("wii_korean"):
+        msg += " (No Korean Wii key in it: only Korean Wii discs need that one.)"
+    return msg, tone
+
+
 # --------------------------------------------------------------------------- Linux / macOS: what has to be installed, and why
 LINUX_PKGS = {"chdman": {"apt": "mame-tools", "dnf": "mame-tools", "pacman": "mame-tools", "brew": "rom-tools"},
               "tkdnd": {"apt": "tkdnd", "dnf": "tkdnd"},
@@ -12725,7 +12804,7 @@ DEFAULTS = {
     "exists": "Skip", "verify_after": True, "delete_src": False, "delete_forever": False, "auto_cue": True, "make_m3u": True, "space_check": True, "ps3_split": False, "ps3_update": False, "psp_drop_update": False,
     "extract_subfolder": False,
     "out_mode": "same", "out_dir": "", "keep_structure": False, "last_dir": "", "geometry": "",
-    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "dolphintool": "", "rpcs3": "", "pkg_key": "", "switch_keys": "", "wii_common_key": "", "wii_korean_key": "", "wii_warn_off": False, "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
+    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "dolphintool": "", "rpcs3": "", "pkg_key": "", "switch_keys": "", "wii_common_key": "", "wii_korean_key": "", "wii_warn_off": False, "setup_help_off": False, "switch_keys_from": "", "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
 }
 
 
@@ -12852,7 +12931,7 @@ class App:
             self.root.after(2500, lambda: self.check_app_update_async(manual=False))
         if not silent:
             self.root.after(900, self.refresh_old_menu)
-            self.root.after(1200, self.wii_warning)
+            self.root.after(1200, self.setup_at_start)
             if os.name != "nt" and not CHDMAN and not self.v["linux_help_off"].get():
                 self.root.after(1800, lambda: self.show_linux_setup(auto=True))
 
@@ -12894,8 +12973,12 @@ class App:
         btn("Clear all", self.clear_all)
         self.more_btn = ttk.Button(bar, text="More  ▾", command=self.show_more_menu)
         self.more_btn.pack(side="right")
+        self.setup_btn = ttk.Button(bar, text="Console setup", command=self.show_console_setup)
+        self.setup_btn.pack(side="right", padx=(0, 8))
+        _Tip(self.setup_btn, lambda: "The keys a few conversions need (Wii, PS3, PSP, PS Vita and PS4 packages, Switch), from your own emulator")
         self.more_menu = tk.Menu(root, tearoff=0)
         self.more_menu.add_command(label="Settings…", command=lambda: self.open_settings("Convert"))
+        self.more_menu.add_command(label="Console setup…", command=self.show_console_setup)
         self.more_menu.add_separator()
         self.more_menu.add_command(label="Info about the selected disc…", command=self.info_selected)
         self.more_menu.add_command(label="Verify the selected CHD files", command=self.verify_selected)
@@ -13325,6 +13408,13 @@ class App:
         st.configure("Link.TLabel", foreground=t["g2"] if self.v["theme"].get() == "dark" else t["accent"],
                      font=("Segoe UI", 10, "underline"))
         st.configure("Empty.TLabel", foreground=t["muted"], background=t["panel"])
+        st.configure("Card.TFrame", background=t["panel"], bordercolor=t["border"], lightcolor=t["border"], darkcolor=t["border"],
+                     relief="solid", borderwidth=1)
+        st.configure("CardInner.TFrame", background=t["panel"], borderwidth=0, relief="flat")
+        st.configure("CardTitle.TLabel", background=t["panel"], foreground=t["fg"], font=("Segoe UI Semibold", 11))
+        st.configure("CardMuted.TLabel", background=t["panel"], foreground=t["muted"])
+        st.configure("CardLink.TLabel", background=t["panel"], foreground=t["g2"] if self.v["theme"].get() == "dark" else t["accent"],
+                     font=("Segoe UI", 9, "underline"))
         st.configure("TButton", background=t["btn"], foreground=t["fg"], borderwidth=0, padding=(10, 5), width=0,
                      focusthickness=0, relief="flat")
         st.map("TButton", background=[("disabled", t["bg"]), ("pressed", t["accent"]), ("active", t["btn_hover"])],
@@ -13335,6 +13425,12 @@ class App:
                foreground=[("disabled", t["muted"])])
         st.configure("Subtle.TButton", background=t["bg"], foreground=t["muted"], padding=(8, 3), font=("Segoe UI", 9))
         st.map("Subtle.TButton", background=[("active", t["btn"])], foreground=[("active", t["fg"]), ("disabled", t["muted"])])
+        st.configure("Card.TButton", background=t["accent"], foreground="#ffffff", padding=(14, 5), font=("Segoe UI Semibold", 10))
+        st.map("Card.TButton", background=[("disabled", t["btn"]), ("pressed", t["accent2"]), ("active", t["accent2"])],
+               foreground=[("disabled", t["muted"])])
+        st.configure("CardSubtle.TButton", background=t["btn"], foreground=t["fg"], padding=(12, 5))
+        st.map("CardSubtle.TButton", background=[("disabled", t["panel"]), ("pressed", t["accent"]), ("active", t["btn_hover"])],
+               foreground=[("disabled", t["muted"])])
         st.configure("SubtleWarn.TButton", background=t["bg"], foreground=t["warn"], padding=(8, 3), font=("Segoe UI Semibold", 9))
         st.map("SubtleWarn.TButton", background=[("active", t["btn"])], foreground=[("disabled", t["muted"])])
         st.configure("Treeview", background=t["panel"], fieldbackground=t["panel"], foreground=t["fg"], rowheight=31,
@@ -13475,6 +13571,12 @@ class App:
         self.apply_ttk_theme()
         self.style_widgets()
         self.restripe()
+        try:
+            if getattr(self, "setup_win", None) is not None and self.setup_win.winfo_exists():
+                self.setup_win.configure(bg=self.t["bg"])
+                self.render_setup_rows()                     # its badges are drawn in the theme's colours
+        except tk.TclError:
+            pass
 
     def tags_for(self, iid, job):
         tag = ("done" if job.status.startswith("Done") else
@@ -13547,47 +13649,56 @@ class App:
         if os.name != "nt":
             return self.enable_file_drop_tkdnd()
         try:
-            self.root.update_idletasks()
-            user32, shell32 = ctypes.windll.user32, ctypes.windll.shell32
-            hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
-            WM_DROPFILES, GWLP_WNDPROC = 0x0233, -4
-            WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-            user32.GetWindowLongPtrW.restype = ctypes.c_void_p
-            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-            user32.SetWindowLongPtrW.restype = ctypes.c_void_p
-            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
-            user32.CallWindowProcW.restype = ctypes.c_ssize_t
-            user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-            shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
-            shell32.DragQueryFileW.restype = wintypes.UINT
-            shell32.DragFinish.argtypes = [wintypes.HANDLE]
-            old_proc = user32.GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
-
-            def proc(h, msg, wparam, lparam):
-                if msg == WM_DROPFILES:
-                    paths = []
-                    try:
-                        count = shell32.DragQueryFileW(wparam, 0xFFFFFFFF, None, 0)
-                        for i in range(count):
-                            n = shell32.DragQueryFileW(wparam, i, None, 0)
-                            buf = ctypes.create_unicode_buffer(n + 1)
-                            shell32.DragQueryFileW(wparam, i, buf, n + 1)
-                            paths.append(buf.value)
-                    finally:
-                        shell32.DragFinish(wparam)
-                    if paths:
-                        self.root.after(10, lambda: self.on_files_dropped(paths))
-                    return 0
-                return user32.CallWindowProcW(old_proc, h, msg, wparam, lparam)
-
-            self._drop_proc = WNDPROC(proc)            # keep a reference or Python frees the callback
-            user32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ctypes.cast(self._drop_proc, ctypes.c_void_p).value)
-            shell32.DragAcceptFiles(hwnd, True)
-            for msg in (WM_DROPFILES, 0x0049, 0x004A):   # also accept drops when the sender runs at another privilege level
-                user32.ChangeWindowMessageFilterEx(hwnd, msg, 1, None)
-            self.drop_hwnd = hwnd
+            self.add_drop_target(self.root, self.on_files_dropped)
         except Exception as e:  # noqa: BLE001
             self.log(f"Drag and drop is unavailable: {e}", "warn")
+
+    def add_drop_target(self, win, callback):
+        """Files and folders dropped on the window win (the main window or one of its dialogs) are handed to callback(paths). Windows: through
+        the shell API; Linux and macOS: through tkdnd when it is there. False when dropping can't work here."""
+        if os.name != "nt":
+            return self.tkdnd_target(win, callback)
+        win.update_idletasks()
+        user32, shell32 = ctypes.windll.user32, ctypes.windll.shell32
+        hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+        WM_DROPFILES, GWLP_WNDPROC = 0x0233, -4
+        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.GetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        user32.CallWindowProcW.restype = ctypes.c_ssize_t
+        user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+        shell32.DragQueryFileW.restype = wintypes.UINT
+        shell32.DragFinish.argtypes = [wintypes.HANDLE]
+        old_proc = user32.GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
+
+        def proc(h, msg, wparam, lparam):
+            if msg == WM_DROPFILES:
+                paths = []
+                try:
+                    count = shell32.DragQueryFileW(wparam, 0xFFFFFFFF, None, 0)
+                    for i in range(count):
+                        n = shell32.DragQueryFileW(wparam, i, None, 0)
+                        buf = ctypes.create_unicode_buffer(n + 1)
+                        shell32.DragQueryFileW(wparam, i, buf, n + 1)
+                        paths.append(buf.value)
+                finally:
+                    shell32.DragFinish(wparam)
+                if paths:
+                    self.root.after(10, lambda: callback(paths))
+                return 0
+            return user32.CallWindowProcW(old_proc, h, msg, wparam, lparam)
+
+        cb = WNDPROC(proc)
+        self.__dict__.setdefault("_drop_procs", []).append(cb)     # kept for good: Windows may still call it while a closed dialog is torn down
+        self.__dict__.setdefault("_drop_hwnds", []).append(hwnd)
+        user32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ctypes.cast(cb, ctypes.c_void_p).value)
+        shell32.DragAcceptFiles(hwnd, True)
+        for msg in (WM_DROPFILES, 0x0049, 0x004A):   # also accept drops when the sender runs at another privilege level
+            user32.ChangeWindowMessageFilterEx(hwnd, msg, 1, None)
+        return True
 
     dnd_ok = False
 
@@ -13657,6 +13768,363 @@ class App:
         w.protocol("WM_DELETE_WINDOW", close)
         self.place_dialog(w)
 
+    # ------------------------------------------------------------------ Console setup: the keys some conversions need, from the user's own emulator
+    def setup_at_start(self):
+        """At start, while no console is set up yet: the Console setup window, unless the user asked not to see it at start."""
+        if self.v["setup_help_off"].get() or any(console_ready(r["id"]) for r in SETUP_ROWS):
+            return
+        self.show_console_setup()
+
+    def show_console_setup(self):
+        """One window, one card per console that needs keys (SETUP_ROWS): a badge saying whether it is ready, where its keys came from, and its
+        own Set up… (or Change… and Remove) button. Setting up takes the keys out of an emulator release the user already has, once; the
+        emulator is never run and nothing is downloaded. One release can fill several rows (RPCS3: PS3, PSP and PS Vita)."""
+        old = getattr(self, "setup_win", None)
+        try:
+            if old is not None and old.winfo_exists():
+                old.deiconify()
+                old.lift()
+                return old
+        except tk.TclError:
+            pass
+        w, fr = self.themed_dialog("Console setup")
+        self.setup_win = w
+        fr.columnconfigure(0, weight=1)
+        ttk.Label(fr, text="Console setup", font=("Segoe UI Semibold", 13)).grid(row=0, column=0, sticky="w")
+        ttk.Label(fr, justify="left", wraplength=640, text=(
+            "A few conversions need keys that Game Format Converter Enhanced doesn't contain and never downloads. They are taken once from an "
+            "emulator you already have: press a console's Set up… and choose the emulator's folder, its program file, or the .zip, .7z, "
+            "AppImage or .dmg it came in. The emulator is never run, and one release can set up several consoles.")).grid(
+            row=1, column=0, sticky="w", pady=(4, 0))
+        drop_lab = ttk.Label(fr, style="Muted.TLabel", text="")
+        drop_lab.grid(row=2, column=0, sticky="w", pady=(4, 0))
+        busy = ttk.Frame(fr)
+        busy.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        busy.columnconfigure(0, weight=1)
+        self._setup_status = ttk.Label(busy, text="", justify="left", wraplength=640)
+        self._setup_status.grid(row=0, column=0, columnspan=2, sticky="w")
+        self._setup_status.grid_remove()
+        self._setup_bar = ttk.Progressbar(busy, maximum=100, style="Accent.Horizontal.TProgressbar")
+        self._setup_cancel = ttk.Button(busy, text="Cancel", command=self.setup_cancel)
+        self._setup_rows = ttk.Frame(fr)
+        self._setup_rows.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        self._setup_rows.columnconfigure(0, weight=1)
+        bot = ttk.Frame(fr)
+        bot.grid(row=6, column=0, sticky="ew", pady=(14, 0))
+        dont = tk.BooleanVar(value=self.v["setup_help_off"].get())
+        ttk.Checkbutton(bot, text="Don't show at start", variable=dont).pack(side="left")
+
+        def close():
+            self.setup_cancel()
+            if dont.get() != self.v["setup_help_off"].get():
+                self.v["setup_help_off"].set(dont.get())
+                self.save_settings()
+            w.destroy()
+        ttk.Button(bot, text="Close", command=close).pack(side="right")
+        w.protocol("WM_DELETE_WINDOW", close)
+        w.bind("<Escape>", lambda _e: close())
+        self.render_setup_rows()
+        if not self.silent:
+            try:
+                if self.add_drop_target(w, self.setup_dropped):
+                    drop_lab.config(text="You can also drop an emulator release, or your prod.keys, onto this window.")
+            except Exception as e:  # noqa: BLE001  (without dropping, each row's own button still works)
+                file_log(f"Console setup: drag and drop unavailable: {e}", "warn")
+        if not drop_lab.cget("text"):
+            drop_lab.grid_remove()
+        self.place_dialog(w)
+        return w
+
+    @staticmethod
+    def _blend(fg, bg, a):
+        """The colour fg laid over bg at opacity a (both '#rrggbb')."""
+        f, b = [int(fg[i:i + 2], 16) for i in (1, 3, 5)], [int(bg[i:i + 2], 16) for i in (1, 3, 5)]
+        return "#" + "".join(f"{round(b[i] + (f[i] - b[i]) * a):02x}" for i in range(3))
+
+    def setup_badge(self, parent, state):
+        """A small rounded badge drawn on a Canvas: 'ready' (green, with a check mark), 'needs' (amber, a dot) or 'none' (muted, a dash)."""
+        t = self.t
+        col, text = {"ready": (t["ok"], "Ready"), "needs": (t["warn"], "Needs setup"), "partly": (t["warn"], "Partly set up"),
+                     "none": (t["muted"], "Not needed")}[state]
+        import tkinter.font as tkfont
+        fnt = tkfont.Font(root=self.root, family="Segoe UI Semibold", size=9)
+        h = fnt.metrics("linespace") + 8
+        tw = fnt.measure(text)
+        icon = h - 10
+        wd = 10 + icon + 6 + tw + 12
+        cv = tk.Canvas(parent, width=wd, height=h, bg=t["panel"], highlightthickness=0, bd=0)
+        fill, r = self._blend(col, t["panel"], 0.16), h / 2
+        cv.create_oval(0, 0, h, h, fill=fill, outline="")
+        cv.create_oval(wd - h, 0, wd, h, fill=fill, outline="")
+        cv.create_rectangle(r, 0, wd - r, h, fill=fill, outline="")
+        x0, y0 = 10, (h - icon) / 2
+        lw = max(2, round(icon / 6))
+        if state == "ready":
+            cv.create_line(x0, y0 + icon * 0.55, x0 + icon * 0.38, y0 + icon * 0.9, x0 + icon, y0 + icon * 0.15,
+                           fill=col, width=lw, capstyle="round", joinstyle="round")
+        elif state == "none":
+            cv.create_line(x0 + icon * 0.15, y0 + icon / 2, x0 + icon * 0.85, y0 + icon / 2, fill=col, width=lw, capstyle="round")
+        else:
+            d = icon * 0.55
+            cv.create_oval(x0 + (icon - d) / 2, y0 + (icon - d) / 2, x0 + (icon + d) / 2, y0 + (icon + d) / 2, fill=col, outline="")
+        cv.create_text(x0 + icon + 6, h / 2, text=text, anchor="w", fill=col, font=fnt)
+        return cv
+
+    def setup_card(self, row, title, state, lines, buttons=(), link=None):
+        """One card of the Console setup window: name and badge on top, muted lines under them, the row's buttons on the right."""
+        card = ttk.Frame(self._setup_rows, style="Card.TFrame", padding=(14, 10))
+        card.grid(row=row, column=0, sticky="ew", pady=(0, 8))
+        card.columnconfigure(0, weight=1)
+        top = ttk.Frame(card, style="CardInner.TFrame", padding=0)
+        top.grid(row=0, column=0, sticky="w")
+        ttk.Label(top, text=title, style="CardTitle.TLabel").pack(side="left")
+        self.setup_badge(top, state).pack(side="left", padx=(10, 0))
+        if lines:
+            ttk.Label(card, text="\n".join(lines), style="CardMuted.TLabel", justify="left", wraplength=440).grid(row=1, column=0, sticky="w",
+                                                                                                             pady=(4, 0))
+        af = ttk.Frame(card, style="CardInner.TFrame", padding=0)
+        af.grid(row=0, column=1, rowspan=2, sticky="e", padx=(16, 0))
+        made = []
+        for i, (text, cmd, primary) in enumerate(buttons):
+            b = ttk.Button(af, text=text, style="Card.TButton" if primary else "CardSubtle.TButton")
+            b.config(command=lambda c=cmd, bb=b: c(bb))
+            b.grid(row=0, column=i, padx=(6 if i else 0, 0))
+            made.append(b)
+        if link:
+            lab = ttk.Label(af, text="Open download page", style="CardLink.TLabel", cursor="hand2")
+            lab.grid(row=1, column=0, columnspan=max(1, len(buttons)), sticky="e", pady=(6, 0))
+            lab.bind("<Button-1>", lambda _e, u=link: webbrowser.open(u))
+            _Tip(lab, lambda u=link: f"Opens {u} in your browser. This program never downloads anything itself.")
+        return made
+
+    def render_setup_rows(self):
+        """(Re)draw the cards of the Console setup window from what is set up now: one per entry of SETUP_ROWS, then the formats that need nothing."""
+        box = getattr(self, "_setup_rows", None)
+        try:
+            if box is None or not box.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for c in box.winfo_children():
+            c.destroy()
+        src, busy, btns = key_sources(), bool(getattr(self, "_setup_job", None)), []
+        for i, row in enumerate(SETUP_ROWS):
+            cid, ready = row["id"], console_ready(row["id"])
+            lines, state = [], "ready" if ready else "needs"
+            if row["pick"] == "keys_file":
+                k = SWITCH_KEYS[0] or {}
+                if ready:
+                    lines.append(f"Keys from {self.v['switch_keys_from'].get() or 'your prod.keys'}, for games up to firmware {sw_fw(sw_level(k))}.")
+                elif k:
+                    state = "partly"
+                    lines.append("These keys have no header_key line, so they can't be used. Choose a complete prod.keys file.")
+                else:
+                    lines.append(f"For {row['what']}. Choose {row['source']}.")
+            elif ready:
+                first = next((src[k] for k in CONSOLE_KEYS.get(cid, ()) if k in src), None)
+                lines.append(f"Keys from {first[0] or 'your emulator'}" + (f", added {first[1]}" if first[1] else "") + "." if first
+                             else f"Key from the keys folder ({KEYS_DIR}).")
+                if cid == "wii":
+                    lines.append("Korean key found too." if WII_KEYS[1] else "No Korean key (only Korean Wii discs need it).")
+            else:
+                lines.append(f"For {row['what']}. Choose {row['source']}.")
+                if any(k in src for k in CONSOLE_KEYS.get(cid, ())):
+                    state = "partly"
+                    lines.append("Still missing: " + ", ".join(keys_missing(cid)) + ".")
+            if row.get("note") and (row.get("note_always") or not ready):
+                lines.append(row["note"])
+            pick = (lambda b, c=cid: self.setup_switch_file()) if row["pick"] == "keys_file" else (lambda b, c=cid: self.setup_pick_menu(c, b))
+            if ready:
+                buttons = [("Change…", pick, False), ("Remove", lambda b, c=cid: self.setup_remove(c), False)]
+            else:
+                buttons = [("Set up…", pick, True)]
+            btns += self.setup_card(i, row["name"], state, lines, buttons, None if ready else row["url"] or None)
+        self.setup_card(len(SETUP_ROWS), "Everything else", "none", ["No setup is needed for " + SETUP_NONE])
+        for b in btns:
+            b.state(["disabled"] if busy else ["!disabled"])
+        if os.name != "nt" and self.dnd_ok and not self.silent:
+            try:
+                self.tkdnd_target(box, self.setup_dropped)          # the cards were made anew: they take drops too
+            except tk.TclError:
+                pass
+
+    def setup_say(self, text, tone="info"):
+        """A line above the cards of the Console setup window (and in the log)."""
+        self.log(text, tone)
+        try:
+            self._setup_status.config(text=text, foreground=self.t.get(tone if tone in ("ok", "warn", "err") else "fg"))
+            self._setup_status.grid() if text else self._setup_status.grid_remove()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def setup_pick_menu(self, cid, btn):
+        """A row's Set up… or Change…: its emulator release, as a file (program, archive, AppImage, .dmg) or a folder."""
+        m = tk.Menu(self.setup_win, tearoff=0)
+        m.add_command(label="Choose file…  (program, .zip, .7z, AppImage, .dmg)", command=lambda: self.setup_choose("file", cid))
+        m.add_command(label="Choose folder…", command=lambda: self.setup_choose("folder", cid))
+        m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+
+    def setup_choose(self, kind, cid=None):
+        w, row = getattr(self, "setup_win", None), setup_row(cid)
+        who = row["source"].replace("your ", "", 1) if row else "your emulator"
+        if kind == "folder":
+            p = filedialog.askdirectory(parent=w, title=f"Choose the folder of {who}")
+        else:
+            types = [("Emulator programs and downloads", "*.exe *.zip *.7z *.AppImage *.dmg *.tar.gz *.tar.xz"), ("All files", "*")]
+            p = filedialog.askopenfilename(parent=w, title=f"Choose {who}: its program, or the .zip, .7z, AppImage or .dmg it came in",
+                                           filetypes=types if os.name == "nt" else types[::-1])
+        if p:
+            self.setup_dropped([p], cid)
+
+    def setup_dropped(self, paths, wanted=None):
+        """Files or folders dropped onto the Console setup window, or chosen from a row: a prod.keys sets up the Switch, anything else is
+        searched for keys (wanted: the row it was chosen from, so the report can say whether that row got its keys)."""
+        paths = [str(p) for p in paths if str(p).strip()]
+        keys = [p for p in paths if Path(p).suffix.lower() == ".keys" and Path(p).is_file()]
+        if keys:
+            self.setup_switch_file(keys[0])
+        rest = [p for p in paths if p not in keys]
+        if rest:
+            self.setup_harvest(rest, self._setup_status.cget("text") if keys else "", wanted)
+
+    def setup_switch_file(self, path=None):
+        if path is None:
+            path = filedialog.askopenfilename(parent=getattr(self, "setup_win", None), title="Choose your prod.keys file",
+                                              filetypes=[("Key files", "*.keys *.txt"), ("All files", "*")])
+            if not path:
+                return
+        name = Path(path).name
+        try:
+            if Path(path).stat().st_size > 1 << 20:
+                raise OSError("that file is too big to be a prod.keys file")
+            keys = parse_switch_keys(Path(path).read_bytes())
+        except OSError as e:
+            self.setup_say(f"Couldn't read {name}: {e}", "err")
+            return
+        if not keys:
+            self.setup_say(f"{name} doesn't look like a prod.keys file: no Switch keys were found in it.", "warn")
+            return
+        self.v["switch_keys_from"].set(name)
+        self.v["switch_keys"].set(switch_keys_text(keys))
+        self.save_settings()
+        self.refresh_wii()
+        if "header_key" not in keys:
+            self.setup_say(f"{name} has no header_key line, so the Switch keys in it can't be used. Choose a complete prod.keys file.", "warn")
+        else:
+            self.setup_say(f"Switch keys taken from {name} (only the few this program uses are kept), for games up to firmware "
+                           f"{sw_fw(sw_level(keys))}. Ready now: Switch.", "ok")
+        self.render_setup_rows()
+
+    def setup_remove(self, cid):
+        name = setup_name(cid)
+        msg = f"Forget the keys for {name}? You can set it up again at any time."
+        if not self.silent and not messagebox.askyesno(APP_NAME, msg, parent=getattr(self, "setup_win", None)):
+            return
+        if setup_row(cid)["pick"] == "keys_file":
+            self.v["switch_keys_from"].set("")
+            self.v["switch_keys"].set("")
+            self.save_settings()
+        else:
+            forget_keys(setup_row(cid)["keys"])
+        self.refresh_wii()
+        if console_ready(cid):
+            self.setup_say(f"The keys for {name} kept by this program were forgotten, but a key file in {KEYS_DIR} is still used. "
+                           "Delete that file to forget it too.", "warn")
+        else:
+            self.setup_say(f"The keys for {name} were forgotten.", "info")
+        self.render_setup_rows()
+
+    def setup_harvest(self, paths, before="", wanted=None):
+        """Search emulator releases for keys in a worker thread, with progress and Cancel; what is found is kept when it has finished."""
+        if getattr(self, "_setup_job", None):
+            self.setup_say("Still looking at the last one: wait for it, or press Cancel.", "warn")
+            return
+        job = self._setup_job = {"stop": threading.Event(), "p": 0.0, "i": 0, "n": len(paths), "done": False, "results": [], "paths": list(paths),
+                                 "before": before, "wanted": wanted}   # before: what was just said (a prod.keys dropped with it), kept in the report
+
+        def work():
+            for i, p in enumerate(paths):
+                job["i"], job["p"], progs = i, 0.0, []
+                try:
+                    found = harvest_keys(p, progress=lambda x: job.__setitem__("p", x), stopped=job["stop"].is_set,
+                                         log=lambda s: progs.append(s.split(":", 1)[0]))
+                    if job["stop"].is_set():
+                        break
+                    job["results"].append((p, found, progs, None))
+                except Exception as e:  # noqa: BLE001  (each release says what went wrong with it; the others go on)
+                    if job["stop"].is_set():
+                        break
+                    if not isinstance(e, (UnpackError, OSError, subprocess.SubprocessError)):
+                        file_log(traceback.format_exc(), "err")
+                    job["results"].append((p, None, progs, e))
+            job["done"] = True
+
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            self._setup_bar.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+            self._setup_cancel.grid(row=1, column=1, padx=(8, 0), pady=(6, 0))
+            self._setup_bar.config(mode="indeterminate")
+            self._setup_bar.start(12)
+            self._setup_cancel.state(["!disabled"])
+        except (tk.TclError, AttributeError):
+            pass
+        self.setup_say(f"Looking for keys in {Path(paths[0]).name}…", "info")
+        self.render_setup_rows()
+        self.root.after(100, self.setup_poll)
+
+    def setup_cancel(self):
+        job = getattr(self, "_setup_job", None)
+        if job and not job["done"]:
+            job["stop"].set()
+            try:
+                self._setup_status.config(text="Cancelling…", foreground=self.t["fg"])
+                self._setup_cancel.state(["disabled"])
+            except (tk.TclError, AttributeError):
+                pass
+
+    def setup_poll(self):
+        job = getattr(self, "_setup_job", None)
+        if job is None:
+            return
+        if not job["done"]:
+            try:
+                if job["p"] > 0 or job["i"]:
+                    if str(self._setup_bar.cget("mode")) != "determinate":
+                        self._setup_bar.stop()
+                        self._setup_bar.config(mode="determinate")
+                    self._setup_bar["value"] = 100 * (job["i"] + job["p"]) / job["n"]
+                if not job["stop"].is_set():
+                    self._setup_status.config(text=f"Looking for keys in {Path(job['paths'][job['i']]).name}…"
+                                              + (f"  ({job['i'] + 1} of {job['n']})" if job["n"] > 1 else ""))
+            except (tk.TclError, AttributeError):
+                pass
+            self.root.after(100, self.setup_poll)
+            return
+        self._setup_job = None
+        try:
+            self._setup_bar.stop()
+            self._setup_bar.grid_remove()
+            self._setup_cancel.grid_remove()
+        except (tk.TclError, AttributeError):
+            pass
+        if job["stop"].is_set():
+            self.setup_say("Cancelled. Nothing was kept.", "info")
+            self.render_setup_rows()
+            return
+        said, tone = [job["before"]] if job["before"] else [], "ok"
+        for p, found, progs, err in job["results"]:
+            if err is not None:
+                text, t = f"{Path(p).name}: {sentence(err)}", "err"
+            else:
+                if found:
+                    save_keys(found, Path(p).name)
+                text, t = harvest_report(found, p, progs, job["wanted"])
+            said.append(text)
+            tone = "err" if "err" in (tone, t) else "warn" if "warn" in (tone, t) else tone
+        self.refresh_wii()
+        self.setup_say("\n".join(said), tone)
+        self.render_setup_rows()
+
     def enable_file_drop_tkdnd(self):
         """Linux and macOS: drag and drop through the 'tkdnd' Tcl package when the system has it (Debian/Ubuntu: sudo apt install
         tkdnd). Without it everything else works; only dragging is missing, and the log says how to get it."""
@@ -13671,20 +14139,28 @@ class App:
             return
         self.dnd_ok = True
         try:
-            cb = self.root.register(lambda data: self.root.after(10, lambda: self.on_files_dropped(list(tcl.splitlist(data)))))
-
-            def walk(w):
-                yield w
-                for c in w.winfo_children():
-                    if not isinstance(c, tk.Toplevel):
-                        yield from walk(c)
-
-            for w in walk(self.root):
-                path = str(w)
-                tcl.eval(f"tkdnd::drop_target register {path} DND_Files")
-                tcl.eval("bind %s <<Drop:DND_Files>> {%s %%D; return %%A}" % (path, cb))
+            self.tkdnd_target(self.root, self.on_files_dropped)
         except tk.TclError as e:
             self.log(f"Drag and drop is unavailable: {e}", "warn")
+
+    def tkdnd_target(self, win, callback):
+        """Linux and macOS: every widget of the window win (not its own dialogs) takes drops through tkdnd. False without tkdnd."""
+        if not self.dnd_ok:
+            return False
+        tcl = self.root.tk
+        cb = self.root.register(lambda data: self.root.after(10, lambda: callback(list(tcl.splitlist(data)))))
+
+        def walk(w):
+            yield w
+            for c in w.winfo_children():
+                if not isinstance(c, tk.Toplevel):
+                    yield from walk(c)
+
+        for w in walk(win):
+            path = str(w)
+            tcl.eval(f"tkdnd::drop_target register {path} DND_Files")
+            tcl.eval("bind %s <<Drop:DND_Files>> {%s %%D; return %%A}" % (path, cb))
+        return True
 
     def on_files_dropped(self, paths):
         self.log(f"Dropped {len(paths)} item(s).", "info")
