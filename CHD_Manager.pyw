@@ -4446,7 +4446,7 @@ PSP_DROP = [False]          # the setting that leaves the firmware UPDATE folder
 
 
 # A ZAR is read by a different emulator for each console, so its label says which one.
-ZAR_LABELS = {"PS4": "→ ZAR (PS4 game folder)",
+ZAR_LABELS = {"PS4": "→ ZAR (PS4 game folder)", "PS Vita": "→ ZAR (PS Vita dump, its folder's files at the top)",
               "PS3": "→ ZAR (PS3, experimental: RPCS3 test builds only, PR 19437)"}
 
 
@@ -4576,6 +4576,7 @@ class Job:
         self.split_stem = ""           # a PS3 image kept in pieces (container 'ps3parts'): its name without '.iso' and the piece number
         self.ps3_info = {}             # its game ID, title, region and whether its protected parts are still encrypted
         self.ps4 = {}                  # a PS4 game folder (container 'ps4folder'): ps4_folder_info's findings
+        self.vita = {}                 # a PS Vita dump (container 'vitazip' or 'vitafolder', or a 'pszar' made from one): vita_info's findings
         self.no_target = ""            # recognised, but there is nothing it can become yet: why, in words (said when it is added; it isn't listed)
         self.warn = ""                 # something to tell the person when the item is added (it still works as far as it can)
         self.note = ""                 # something to tell the person when it is finished
@@ -4612,7 +4613,7 @@ class Job:
                 return sum(chd_logical_size(c) or c.stat().st_size * 3 for c in self.m3u_chds)
             if self.container == "cso":
                 return read_cso_header(p)[0]
-            if self.container in ("psnfolder", "swfolder", "nup", "pszar", "ps4pkg"):
+            if self.container in ("psnfolder", "swfolder", "nup", "pszar", "ps4pkg", "vitazip", "vitafolder"):
                 return self.zar_raw
             if self.container in ("z3ds", "cia3ds"):
                 return self.z3_raw
@@ -4685,6 +4686,8 @@ class Job:
 
     def available_targets(self):
         """[(key, label)] of everything this item can safely become. Nothing is offered that is known not to work."""
+        if self.container in VITA_TARGETS:          # a PS Vita dump: a ZAR of it
+            return [(k, job_target_label(self, k)) for k in VITA_TARGETS[self.container]]
         if self.container == "pszar":               # a PS4 or PS3 ZAR: its files, back out as the game folder they came from
             return [] if self.no_target else [("folder", "→ Game folder (loose files)")]
         if self.container == "zar":                 # Xbox 360: the files become a disc image, or a CHD of one
@@ -4840,6 +4843,8 @@ class Job:
             return self.ps3_info.get("id", "")
         if self.ps4:
             return self.ps4.get("id", "")
+        if self.vita:
+            return self.vita.get("id", "")
         if self.pkgs:
             return self.pkgs[0]["title_id"]
         if self.container == "disc":
@@ -4884,6 +4889,8 @@ class Job:
             if info["encrypted"]:
                 self.warn = ("this PS3 disc image is still encrypted, so its files can't be unpacked until it has been decrypted with your own "
                              "disc key. It can still be joined into one ISO, or become a CHD, which store it exactly as it is")
+            return
+        if (p.is_dir() or ext == ".zip") and vita_analyze(self):     # a PS Vita dump, zipped or as a folder: one game, patch or set of DLC
             return
         if ext in (".nsp", ".xci") and not p.is_dir():
             info = nsp_info(p, SWITCH_KEYS[0])
@@ -7205,6 +7212,276 @@ def entries_match(a, b, progress=lambda x: None, stopped=lambda: False):
                 progress(done / total)
                 if stopped():
                     raise UnpackError("stopped")
+    return True
+
+
+# --------------------------------------------------------------------------- PlayStation Vita: decrypted game dumps (folders and zips)
+# A Vita game dump is a folder named after its title ID (PCSE00240) holding eboot.bin (the game's program, a SELF), sce_module and
+# sce_sys/param.sfo (the PSF format of a PS3's PARAM.SFO, with PSP2_* keys; CATEGORY gd a game, gp its patch, ac extra content).
+# Dumps are shared as one zip per folder (PCSE00240.zip, PCSE00240_patch.zip, PCSE00240_addc.zip), or kept loose as Vita3K and the
+# console do (app/TITLEID, patch/TITLEID, addcont/TITLEID/<one folder per DLC>). A dump made with Vitamin or MaiDump (mai_moe) is
+# decrypted: its eboot.bin is a SELF whose segments are plain. A NoNpDrm dump keeps Sony's encryption (an encrypted eboot.bin, a
+# sce_pfs folder) and only runs with its license (sce_sys/package/work.bin, or a zRIF in Vita3K); it is said so, and stored as it is.
+# A dump can become a ZAR, and a zip the folder it holds. No Vita emulator or decompilation tool reads a ZAR yet (Vita3K installs
+# .zip/.vpk/.pkg or takes a folder), so a ZAR follows the PS4 convention: the dump folder's contents at the archive's top, named
+# TITLEID.zar, TITLEID-UPDATE.zar, TITLEID-DLC-<label>.zar or, for several DLC, TITLEID-DLC.zar. It comes back out as that folder.
+VITA_TARGETS = {"vitazip": ("zar",), "vitafolder": ("zar",)}
+VITA_KINDS = {"gd": "game", "gp": "patch", "ac": "DLC"}
+VITA_REGIONS = {"UP": "USA", "EP": "Europe", "JP": "Japan", "HP": "Asia", "KP": "Korea"}       # the first letters of its CONTENT_ID
+VITA_DIR = re.compile(r"[A-Z]{4}[0-9]{5}(?:[-_ ].*)?", re.I)      # how a dump's folder is named: PCSE00240, PCSE00240_patch, PCSE00240_addc
+
+
+def vita_sfo(sfo):
+    """True when a param.sfo is a PS Vita one: a game or patch has PSP2_* keys; extra content has none, only CATEGORY ac and a title ID."""
+    if any(str(k).startswith("PSP2") for k in sfo):
+        return True
+    gid = str(sfo.get("TITLE_ID", "")).strip().upper()
+    return (str(sfo.get("CATEGORY", "")).strip() == "ac" and sfo.get("FORMAT") != "obs" and re.fullmatch(r"[A-Z]{4}[0-9]{5}", gid) is not None
+            and not re.fullmatch(r"(CUSA|PLAS|PCAS|PCJS|PLJS|PLJM|PCKS|PCXS)[0-9]{5}", gid))      # not a PS4 game's
+
+
+def vita_self_plain(head):
+    """The start of a Vita SELF (eboot.bin) -> True when its segments are stored plain (a decrypted dump), False when they are
+    encrypted, None when it can't be told. The header is vita-toolchain's SCE_header; each segment_info says 1 = encrypted, 2 = plain."""
+    try:
+        if head[:4] == b"\x7fELF":
+            return True
+        if head[:4] != b"SCE\0":
+            return None
+        elf_off, sec_off = struct.unpack_from("<Q", head, 64)[0], struct.unpack_from("<Q", head, 88)[0]
+        if head[elf_off:elf_off + 4] != b"\x7fELF":
+            return None
+        n = struct.unpack_from("<H", head, elf_off + 44)[0]
+        enc = [struct.unpack_from("<Q", head, sec_off + 32 * i + 24)[0] for i in range(n)]
+        return all(e == 2 for e in enc) if enc and all(e in (1, 2) for e in enc) else None
+    except struct.error:
+        return None
+
+
+def vita_info(ents, read):
+    """The files of a dump [(path parts as bytes, is_file, src, size)], relative to its folder -> {'id', 'title', 'kind' (game, patch,
+    DLC), 'version', 'content_id', 'region', 'dlcs' [(folder, content ID, title)], 'decrypted', 'why' (what looks encrypted), 'maidump',
+    'license'}, or None when it isn't a PS Vita dump. A folder of several DLC (addcont/TITLEID) is one dump of kind DLC."""
+    files = {tuple(_upper(x) for x in pp): (src, size) for pp, f, src, size in ents if f}
+    dirs = set()
+    for pp, f, _s, _n in ents:
+        up = tuple(_upper(x) for x in pp)
+        dirs.update(up[:i] for i in range(1, len(up) + (0 if f else 1)))
+
+    def sfo_at(*where):
+        src, size = files.get(where + (b"SCE_SYS", b"PARAM.SFO"), (None, 0))
+        if src is None or size > 1 << 20:
+            return {}
+        try:
+            d = read_sfo(b"".join(read(src, size)))
+        except (UnpackError, OSError, ValueError):
+            return {}
+        return d if vita_sfo(d) else {}
+
+    def text(v):
+        return " ".join(str(v).split())                 # DLC titles hold a line break ('GRAVITY RUSH™\nSpy Pack')
+
+    top = sfo_at()
+    dlcs = []
+    if top:
+        if str(top.get("CATEGORY", "")).strip() == "ac":
+            dlcs = [(b"", str(top.get("CONTENT_ID", "")).strip(), text(top.get("TITLE", "")))]
+    else:
+        for d in sorted(x for x in dirs if len(x) == 1):
+            s = sfo_at(*d)
+            if s and str(s.get("CATEGORY", "")).strip() == "ac":
+                dlcs.append((d[0], str(s.get("CONTENT_ID", "")).strip(), text(s.get("TITLE", ""))))
+                top = top or s
+        if not dlcs:
+            return None
+    cid = str(top.get("CONTENT_ID", "")).strip()
+    kind = "DLC" if dlcs else VITA_KINDS.get(str(top.get("CATEGORY", "")).strip(), "game")
+    why = []
+    if any(b"SCE_PFS" in d for d in dirs):
+        why.append("a sce_pfs folder")
+    eb = files.get((b"EBOOT.BIN",))
+    if eb is not None:
+        try:
+            head = b"".join(read(eb[0], min(eb[1], 1 << 16)))
+        except (UnpackError, OSError, ValueError):
+            head = b""
+        if vita_self_plain(head) is False:
+            why.append("an encrypted eboot.bin")
+    title = text(top.get("TITLE", ""))
+    if len(dlcs) > 1:                                   # several DLC: the words their titles share ('Muramasa' of 'Muramasa Pack1', 'Muramasa Pack2')
+        same = []
+        for w in zip(*[t.split() for _d, _c, t in dlcs]):
+            if len(set(w)) != 1:
+                break
+            same.append(w[0])
+        title = " ".join(same) or title
+    return {"id": str(top.get("TITLE_ID", "")).strip().upper(), "title": title, "kind": kind,
+            "version": str(top.get("APP_VER", "") or top.get("VERSION", "")).strip(), "content_id": cid, "region": VITA_REGIONS.get(cid[:2].upper(), ""),
+            "dlcs": dlcs, "decrypted": not why, "why": " and ".join(why), "maidump": (b"MAI_MOE",) in dirs,
+            "license": (b"SCE_SYS", b"PACKAGE", b"WORK.BIN") in files}
+
+
+def vita_zip_source(path):
+    """(entries, read, close) for the dump inside a zip, relative to its folder (the folder the zip holds, and any folders around it
+    that hold nothing else, such as app/, are left out), or None when the zip holds no param.sfo or can't be read without a password."""
+    import zipfile
+    try:
+        z = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError):
+        return None
+    infos = z.infolist()
+    if not any(i.filename.lower().endswith("sce_sys/param.sfo") for i in infos) or any(i.flag_bits & 1 for i in infos):
+        z.close()
+        return None
+    raw = []
+    for i in infos:
+        parts = tuple(x for x in i.filename.replace("\\", "/").split("/") if x not in ("", "."))
+        if not parts:
+            continue
+        if ".." in parts or ":" in parts[0]:
+            z.close()
+            return None
+        raw.append((parts, not i.is_dir(), i))
+    prefix = ()
+    while True:                                         # a folder that holds everything and isn't the dump itself (PCSE00240/, app/): look inside it
+        here = [(p[len(prefix):], f) for p, f, _i in raw if len(p) > len(prefix)]
+        if any(len(r) >= 2 and r[0].upper() == "SCE_SYS" and r[1].upper() == "PARAM.SFO" for r, _f in here):
+            break
+        tops = {r[0] for r, _f in here}
+        if len(tops) != 1 or any(len(r) == 1 and f for r, f in here):
+            break
+        prefix += (next(iter(tops)),)
+    ents, seen = [], set()
+    try:
+        for p, f, i in raw:
+            rel = p[len(prefix):]
+            if not rel:
+                continue
+            for k in range(1, len(rel) + (0 if f else 1)):  # every folder, even one the zip only implies
+                d = rel[:k]
+                if d not in seen:
+                    seen.add(d)
+                    ents.append((tuple(x.encode("utf-8") for x in d), False, None, 0))
+            if f:
+                ents.append((tuple(x.encode("utf-8") for x in rel), True, i, i.file_size))
+    except UnicodeEncodeError:
+        z.close()
+        return None
+
+    def read(info, size, chunk=1 << 20):
+        try:
+            with z.open(info) as g:
+                while size > 0:
+                    b = g.read(min(chunk, size))
+                    if not b:
+                        raise UnpackError(f"{info.filename} in the zip is shorter than the zip says")
+                    size -= len(b)
+                    yield b
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as e:
+            raise UnpackError(f"{info.filename} in the zip can't be read ({e})") from None
+    return ents, read, z.close
+
+
+def vita_zip_info(path):
+    """A zip holding one PS Vita dump -> vita_info's findings, else None."""
+    src = vita_zip_source(path)
+    if src is None:
+        return None
+    ents, read, close = src
+    try:
+        return vita_info(ents, read)
+    finally:
+        close()
+
+
+def vita_folder_info(path):
+    """A PS Vita dump kept as a folder (sce_sys/param.sfo at its top, or an addcont/TITLEID folder of DLC folders) -> vita_info's
+    findings, else None. The whole folder is only walked once a Vita param.sfo has been found."""
+    p = Path(path)
+
+    def has_sfo(d):
+        s = _child(d, "SCE_SYS")
+        f = _child(s, "PARAM.SFO") if s is not None and s.is_dir() else None
+        if f is None or not f.is_file():
+            return False
+        try:
+            return vita_sfo(read_sfo(f.read_bytes()[:1 << 20]))
+        except OSError:
+            return False
+    try:
+        if not has_sfo(p) and not any(e.is_dir() and has_sfo(e.path) for e in os.scandir(p)):
+            return None
+        ents, read, close = ps3_folder_source(p, True)
+    except (UnpackError, OSError):
+        return None
+    try:
+        return vita_info(ents, read)
+    finally:
+        close()
+
+
+def vita_stem(info, fallback):
+    """The name of a dump's ZAR (or of the folder unpacked from its zip): TITLEID for the game, TITLEID-UPDATE for its patch,
+    TITLEID-DLC-<label> for one DLC (the end of its content ID), TITLEID-DLC for several."""
+    gid = info.get("id") or fallback
+    if info.get("kind") == "patch":
+        return f"{gid}-UPDATE"
+    if info.get("kind") == "DLC":
+        if len(info.get("dlcs", ())) != 1:
+            return f"{gid}-DLC"
+        label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", info["dlcs"][0][1].rpartition("-")[2]).strip(" .")
+        return f"{gid}-DLC-{label or fallback}"
+    return gid
+
+
+def vita_reason(info, what):
+    """One line about a dump, for the list: 'PS Vita game (zip): Muramasa Rebirth (PCSE00240, version 01.00, USA), decrypted'."""
+    n = len(info["dlcs"])
+    tags = [x for x in (info["id"], info["version"] and "version " + info["version"], info["region"]) if x]
+    return (f"PS Vita {f'{n} DLC' if n > 1 else info['kind']} ({what}): " + (info["title"] or "title unknown") + (f" ({', '.join(tags)})" if tags else "")
+            + (", decrypted" + (" (MaiDump)" if info["maidump"] else "") if info["decrypted"] else ", looks encrypted"))
+
+
+def vita_warning(info):
+    """What to tell the person about an encrypted-looking dump, or ''."""
+    if info["decrypted"]:
+        return ""
+    return (f"this PS Vita dump looks encrypted (it has {info['why']}), as a NoNpDrm dump is. Decompilation tools and a plain Vita3K folder need "
+            "decrypted files, and an encrypted dump only runs with its license (sce_sys/package/work.bin, or a zRIF in Vita3K). "
+            "It can still become a ZAR or a folder, exactly as it is: nothing here decrypts it")
+
+
+def vita_job_source(path, container):
+    """(entries, read, close) for a dump's files, relative to its folder: from the zip, or from the folder on disk."""
+    if container == "vitazip":
+        src = vita_zip_source(path)
+        if src is None:
+            raise UnpackError("the zip no longer holds a PS Vita dump")
+        return src
+    return ps3_folder_source(path, True)
+
+
+def vita_analyze(job):
+    """Job._analyze for a PS Vita dump (a zip or a folder): fills the job in and returns True, or returns False when it isn't one."""
+    p = job.path
+    if p.is_dir():
+        info, container, what = vita_folder_info(p), "vitafolder", "folder"
+    elif p.suffix.lower() == ".zip":
+        info, container, what = vita_zip_info(p), "vitazip", "zip"
+        if info is None:
+            raise ValueError("this zip doesn't hold a PS Vita game dump (a folder with sce_sys/param.sfo), and it isn't unpacked here")
+    else:
+        return False
+    if info is None:
+        return False
+    ents, _read, close = vita_job_source(p, container)
+    close()
+    job.vita = info
+    job.zar_raw = sum(sz for _p, f, _s, sz in ents if f)
+    job.container, job.platform, job.types = container, "PS Vita", ["MODE1"]
+    job.size, job.src_files = (p.stat().st_size if container == "vitazip" else job.zar_raw), [p]
+    job.auto_type, job.reason = "DVD", vita_reason(info, what)
+    job.warn = vita_warning(info)
     return True
 
 
@@ -13998,7 +14275,7 @@ class App:
         jobs_from = []   # (file, root, archive, folder it was unpacked into)
         known = {str(j.archive).lower() for j in self.jobs if j.archive}
         for f, root in found:
-            if f.suffix.lower() in ARCHIVE_EXTS:
+            if f.suffix.lower() in ARCHIVE_EXTS and not (f.suffix.lower() == ".zip" and vita_zip_info(f) is not None):     # a PS Vita dump's zip is read as it is
                 if str(f).lower() in known:
                     self.refuse(f.name, self.DUP_ARCHIVE, "info")
                     continue
@@ -14326,6 +14603,10 @@ class App:
                 continue
             if any(x.upper() == "PS3_GAME" for x in dn) and ps3_folder_info(Path(dp)) is not None:
                 games.append(Path(dp))                          # a PS3 game folder: taken whole
+                dn[:] = []
+                continue
+            if (any(x.upper() == "SCE_SYS" for x in dn) or VITA_DIR.fullmatch(os.path.basename(dp))) and vita_folder_info(Path(dp)) is not None:
+                games.append(Path(dp))                          # a PS Vita dump (or a folder of its DLC): taken whole
                 dn[:] = []
                 continue
             if (any(x.upper() == "SCE_SYS" for x in dn) or any(x.lower() == "eboot.bin" for x in fns)) and ps4_folder_info(Path(dp)) is not None:
@@ -14801,6 +15082,8 @@ class App:
             return ps4_zar_stem(job.ps4, job.home.name)
         if job.container == "ps4pkg":                 # likewise for a package: a ZAR named as above, a folder as shadPS4's installer names it
             return ps4_zar_stem(job.ps4, job.home.stem) if (job.target or "").startswith("zar") else ps4_pkg_folder_stem(job.ps4, job.home.stem)
+        if job.container in VITA_TARGETS:             # a Vita dump: named by its title ID and kind, as a PS4 folder is
+            return vita_stem(job.vita, job.home.stem)
         stem = job.home.name if job.container in ("xfolder", "ps3folder", "psnfolder", "swfolder") else job.split_stem if job.container == "ps3parts" else job.home.stem
         if job.container == "god":                    # the package's file name is a code: the game's own name (and its disc number, when it has several) is what a person looks for
             g = job.god
@@ -16105,6 +16388,8 @@ class App:
             return ps4_pkg_source(job.path)
         if job.container == "ps3folder":
             return ps3_folder_source(job.path, bool(getattr(self, "cur_opts", {}).get("ps3_update")))
+        if job.container in VITA_TARGETS:
+            return vita_job_source(job.path, job.container)
         return iso_source(job.path)
 
     def verify_wanted(self):
@@ -16170,7 +16455,7 @@ class App:
         prog(1.0)
 
     def xbox_job_is_iso(self, job):
-        return job.container not in ("zar", "xfolder", "ps4folder", "ps4pkg", "ps3folder")
+        return job.container not in ("zar", "xfolder", "ps4folder", "ps4pkg", "ps3folder", "vitazip", "vitafolder")
 
     def do_zar_to_iso(self, job, o):
         ext = ".xiso.iso" if job.target == "xiso" else ".iso"
@@ -16213,7 +16498,9 @@ class App:
         if skip:
             return
         part = out.with_name(out.name + ".part")
-        what = f"PS4 {job.ps4['kind']} folder" if job.container == "ps4folder" else f"PS4 {job.ps4['kind']} package" if job.container == "ps4pkg" else "PS3 game folder" if job.container == "ps3folder" else "Xbox 360"
+        what = (f"PS4 {job.ps4['kind']} folder" if job.container == "ps4folder" else f"PS4 {job.ps4['kind']} package" if job.container == "ps4pkg"
+                else "PS3 game folder" if job.container == "ps3folder"
+                else f"PS Vita {job.vita['kind']} {'zip' if job.container == 'vitazip' else 'folder'}" if job.container in VITA_TARGETS else "Xbox 360")
         self.post("log", f"\n{job.path.name}  [{what} → ZAR]", "info")
         if job.container == "ps3folder":
             self.post("log", f"{job.path.name}: a PS3 ZAR is experimental. Only RPCS3 test builds read one (pull request 19437, not merged yet); "
@@ -16221,6 +16508,9 @@ class App:
             if not o.get("ps3_update") and _child(job.path, "PS3_UPDATE") is not None:
                 self.post("log", f"{job.path.name}: the files in PS3_UPDATE (a system update that no emulator uses) are left out; the folder is kept, empty. "
                                  "Settings, Formats can keep them.", "info")
+        if job.container in VITA_TARGETS:
+            self.post("log", f"{job.path.name}: no PS Vita emulator or decompilation tool reads a ZAR yet. It keeps the dump's files as they are, "
+                             "and Game Format Converter Enhanced turns it back into the folder.", "info")
         try:
             self.xbox_to_zar(job, part, self.cso_progress(job, "Making ZAR"))
             os.replace(part, out)
