@@ -8749,12 +8749,14 @@ def build_pkg(ents, read, dest, key, content_id, prog, stopped, content_type=5, 
 # Vita3K need to run it. pkg2zip writes no work.bin for a patch, and a patch needs no licence here either. Licences are found by
 # themselves: beside the package (work.bin, <CONTENT_ID>.rif, any .rif, or a zRIF in a text file), else in the one licence list the
 # user chose in Console setup (a NoPayStation-style .tsv, text files of zRIFs, or a folder of work.bin/.rif files); only its path is kept.
-# A PSP game becomes the EBOOT.PBP layout pkg2zip -p writes (pspemu/PSP/GAME/ID); a PS1 classic its EBOOT.PBP and DOCUMENT.DAT, as
-# pkg2zip writes them.
+# A PSP game becomes the ISO inside its EBOOT.PBP, as pkg2zip makes it (that layer's encryption needs the PSP's own KIRK and AMCTL keys,
+# which come from the user's PPSSPP), or the EBOOT.PBP layout pkg2zip -p writes (pspemu/PSP/GAME/ID); a PS1 classic its EBOOT.PBP and
+# DOCUMENT.DAT, as pkg2zip writes them.
 PSN_PKG_KINDS = {6: "psx", 7: "psp", 0xE: "psp", 0xF: "psp", 0x10: "psp", 0x15: "vita", 0x16: "vita"}
 PSN_PKG_OTHER = {9: "a PSP theme", 0x18: "a PlayStation Mobile game", 0x1D: "a PlayStation Mobile game", 0x1F: "a PS Vita theme"}
 PSP_PKG_TYPES = {7: "PSP", 0xE: "PSP-Go", 0xF: "PSP-Mini", 0x10: "PSP-NeoGeo"}
 PSN_PKG_TARGETS = ("vitapkg", "psppkg")
+PSP_ISO_KEYS = ("psp_kirk_38", "psp_kirk_39", "psp_kirk_63", "psp_amctl_3", "psp_amctl_4", "psp_amctl_5")
 VITA_LICENCES = [""]                    # the licence list chosen in Console setup (a file or a folder), from the settings
 ZRIF_DICT_Z = (b"eNpjYBgFo2AU0AsYAIElGt8MRJiDCAsw3xhEmIAIU4N4AwNdRxcXZ3+/EJCAkW6Ac7C7ARwYgviuQAaIdoPSzlDaBUo7QmknIM3ACIZM78+u7kx3VWYEAGJ9HV0=")
 # (zRIF's zlib dictionary, from pkg2zip's zrif2rif.py: zeros and content ID pieces such as '-PCSE000', no key)
@@ -9165,10 +9167,16 @@ def psp_pkg_info(info):
             head = pk.read(eb, 0, 0x28)
             po = struct.unpack_from("<I", head, 0x24)[0]
             if head[:4] == b"\0PBP" and po % 16 == 0 and po + 256 <= eb["size"]:
-                ps = pk.read(eb, po, 0x10)
+                ps = pk.read(eb, po, 256)
                 if ps[:8] == b"NPUMDIMG":
                     out["iso"] = True
                     out["iso_size"] = eb["size"]
+                    keys = {k: stored_key(k) for k in PSP_ISO_KEYS}
+                    bsec = struct.unpack_from("<I", ps, 0x0C)[0]
+                    if all(keys.values()) and 0 < bsec <= 16:      # the image's own size, from its header
+                        h = PspCrypt(keys, ps).decrypt(0, ps[0x40:0xA0])
+                        start, end = struct.unpack_from("<I", h, 0x14)[0], struct.unpack_from("<I", h, 0x24)[0]
+                        out["iso_size"] = ((((end - start - 1) & 0xFFFFFFFF) + bsec - 1) // bsec) * bsec * 2048
         return out
     finally:
         pk.close()
@@ -9195,6 +9203,199 @@ def psp_folder_source(info, psp, prefix=()):
     except BaseException:
         pk.close()
         raise
+
+
+# ---- the PSP game image inside a PSN EBOOT.PBP (its DATA.PSAR, 'NPUMDIMG'): blocks of the ISO, each encrypted with a key made from the
+# PSP's KIRK and AMCTL keys and, in places, packed with the PSP's LZRC; pkg2zip_psp.c, written again here. The keys come from the user's PPSSPP.
+def aes_cmac(key, data):
+    """AES-128-CMAC (RFC 4493) of data."""
+    enc = aes_ecb(key)
+
+    def dbl(b):
+        n = int.from_bytes(b, "big") << 1
+        return ((n ^ 0x87 if n >> 128 else n) & ((1 << 128) - 1)).to_bytes(16, "big")
+    k1 = dbl(enc(bytes(16)))
+    if data and len(data) % 16 == 0:
+        last = _xor(data[-16:], k1)
+    else:
+        part = data[len(data) // 16 * 16:]
+        last = _xor(part + b"\x80" + bytes(15 - len(part)), dbl(k1))
+    blocks = data[:len(data) - (16 if data and len(data) % 16 == 0 else len(data) % 16)] + last
+    mac = bytes(16)
+    for i in range(0, len(blocks), 16):
+        mac = enc(_xor(mac, blocks[i:i + 16]))
+    return mac
+
+
+class PspCrypt:
+    """The PSP's own decryption of a NPUMDIMG image (pkg2zip_psp.c: init_psp_decrypt and aes128_psp_decrypt), with the user's keys."""
+
+    def __init__(self, keys, psar):
+        k38, k39, k63, h3, h4, h5 = (keys[n] for n in PSP_ISO_KEYS)
+        mac = aes_cmac(k38, psar[:0xC0])
+        self.dec = aes_ecb(k63, decrypt=True)
+        tmp = aes_ecb(k38, decrypt=True)(self.dec(psar[0xC0:0xD0]))
+        iv = _xor(_xor(_xor(mac, tmp), _xor(psar[0xA0:0xB0], h3)), h5)
+        self.iv = _xor(aes_ecb(k39, decrypt=True)(iv), h4)
+
+    def decrypt(self, index, data):
+        """data (a whole number of 16-byte blocks) decrypted, starting at block index."""
+        n = len(data) // 16
+        if not n:
+            return bytes(data)
+        head = self.iv[:12]
+        ctr = b"".join(head + ((index + 1 + j) & 0xFFFFFFFF).to_bytes(4, "little") for j in range(n))
+        prev = (bytes(16) if index == 0 else head + (index & 0xFFFFFFFF).to_bytes(4, "little")) + ctr[:-16]
+        return _xor(_xor(data, self.dec(ctr)), prev)
+
+
+def lzrc_decompress(data, out_len):
+    """The PSP's LZRC (a range coder; libkirk's lzrc_decompress by tpu, as pkg2zip_psp.c has it) -> at most out_len bytes."""
+    inp = bytes(data) + bytes(64)
+    if len(data) < 5:
+        raise UnpackError("a packed block of the game image is too short; the package may be damaged")
+    lc, code, rng, ip = inp[0], int.from_bytes(inp[1:5], "big"), 0xFFFFFFFF, 5
+    if lc & 0x80:
+        return inp[5:5 + code]
+    # one table, laid out as libkirk's struct (literal 8x256, dist_bits 8x39, dist 18x8, match 8x8, len 8x31): its indexes run past a row
+    LIT, DBITS, DIST, MATCH, LEN = 0, 2048, 2048 + 312, 2048 + 312 + 144, 2048 + 312 + 144 + 64
+    p = [0x80] * (LEN + 248)
+    out = bytearray()
+
+    def bit(i):
+        nonlocal rng, code, ip
+        if rng < 0x01000000:
+            rng = (rng << 8) & 0xFFFFFFFF
+            code = ((code << 8) | inp[ip]) & 0xFFFFFFFF
+            ip += 1
+        bound = (rng >> 8) * p[i]
+        p[i] -= p[i] >> 3
+        if code < bound:
+            rng = bound
+            p[i] += 31
+            return 1
+        code -= bound
+        rng -= bound
+        return 0
+
+    def tree(base, limit):
+        n = 1
+        while n < limit:
+            n = (n << 1) + bit(base + n)
+        return n
+
+    def number(base, n):
+        nonlocal rng, code, ip
+        num = 1
+        if n > 3:
+            num = (num << 1) + bit(base + 3)
+            if n > 4:
+                num = (num << 1) + bit(base + 3)
+                if n > 5:
+                    if rng < 0x01000000:
+                        rng = (rng << 8) & 0xFFFFFFFF
+                        code = ((code << 8) | inp[ip]) & 0xFFFFFFFF
+                        ip += 1
+                    for _ in range(n - 5):
+                        rng >>= 1
+                        num <<= 1
+                        if code < rng:
+                            num += 1
+                        else:
+                            code -= rng
+        if n > 0:
+            num = (num << 1) + bit(base)
+            if n > 1:
+                num = (num << 1) + bit(base + 1)
+                if n > 2:
+                    num = (num << 1) + bit(base + 2)
+        return num
+
+    state, last = 0, 0
+    while True:
+        if ip > len(data) + 16:
+            raise UnpackError("a packed block of the game image ran out early; the package may be damaged")
+        step = 0
+        if not bit(MATCH + state * 8 + step):                  # a literal byte
+            if state > 0:
+                state -= 1
+            b = tree(LIT + ((last >> lc) & 7) * 256, 0x100) - 0x100
+            if len(out) == out_len:
+                raise UnpackError("a packed block of the game image came out too long; the package may be damaged")
+            out.append(b)
+            last = b
+            continue
+        len_bits = 0
+        for _ in range(7):
+            step += 1
+            if not bit(MATCH + state * 8 + step):
+                break
+            len_bits += 1
+        if len_bits == 0:
+            mlen = 1
+        else:
+            ls = ((len_bits - 1) << 2) + ((len(out) << (len_bits - 1)) & 3)
+            mlen = number(LEN + state * 31 + ls, len_bits)
+            if mlen == 0xFF:
+                return bytes(out)
+        ds, limit = (7, 44) if mlen > 2 else (0, 8)
+        dbits = tree(DBITS + len_bits * 39 + ds, limit) - limit
+        dist = number(DIST + dbits * 8, dbits) if dbits > 0 else 1
+        if dist > len(out) or len(out) + mlen + 1 > out_len:
+            raise UnpackError("a packed block of the game image doesn't unpack; the package may be damaged")
+        for _ in range(mlen + 1):
+            out.append(out[-dist])
+        last = out[-1]
+        state = 6 + ((len(out) + 1) & 1)
+
+
+def psp_iso_write(info, keys, g, prog=lambda x: None, stopped=lambda: False):
+    """The game image inside a PSP package's EBOOT.PBP -> written to the open file g, as pkg2zip writes it (every block of the image,
+    its last one whole). keys: {name: bytes} holding PSP_ISO_KEYS. Returns its size."""
+    pk = PsnPkg(info)
+    try:
+        eb = pk.find("USRDIR/CONTENT/EBOOT.PBP")
+        if eb is None or eb["size"] < 0x28:
+            raise UnpackError("this package holds no EBOOT.PBP, so there is no PSP game image in it")
+        head = pk.read(eb, 0, 0x28)
+        po = struct.unpack_from("<I", head, 0x24)[0]
+        if head[:4] != b"\0PBP" or po % 16 or po + 256 > eb["size"]:
+            raise UnpackError("this package's EBOOT.PBP isn't one pkg2zip can take a game image from")
+        psar = bytearray(pk.read(eb, po, 256))
+        if psar[:8] != b"NPUMDIMG":
+            raise UnpackError("this package's EBOOT.PBP holds no game image (NPUMDIMG); choose the EBOOT.PBP folder instead")
+        bsec = struct.unpack_from("<I", psar, 0x0C)[0]
+        if not 0 < bsec <= 16:
+            raise UnpackError(f"this game image uses blocks of {bsec} sectors; pkg2zip only knows blocks of 1 to 16")
+        crypt = PspCrypt(keys, bytes(psar))
+        psar[0x40:0xA0] = crypt.decrypt(0, bytes(psar[0x40:0xA0]))
+        start, end, table = (struct.unpack_from("<I", psar, o)[0] for o in (0x54, 0x64, 0x6C))
+        total = (end - start - 1) & 0xFFFFFFFF
+        bsize = bsec * 2048
+        count = (total + bsec - 1) // bsec
+        if not count or table + count * 32 > eb["size"]:
+            raise UnpackError("this game image's block table doesn't fit in its EBOOT.PBP; the package may be damaged")
+        tab = pk.read(eb, po + table, count * 32)
+        for i in range(count):
+            t = struct.unpack_from("<8I", tab, 32 * i)
+            boff, bsz, bfl = t[4] ^ t[2] ^ t[3], t[5] ^ t[1] ^ t[2], t[6] ^ t[0] ^ t[3]
+            if bsz > bsize or po + boff + bsz > eb["size"]:
+                raise UnpackError("a block of the game image lies outside its EBOOT.PBP; the package may be damaged")
+            data = pk.read(eb, po + boff, bsz)
+            if not bfl & 4:
+                pad = (-bsz) % 16
+                data = crypt.decrypt(boff // 16, data + bytes(pad))[:bsz]
+            if bsz != bsize:
+                data = lzrc_decompress(data, bsize)
+                if len(data) != bsize:
+                    raise UnpackError("a packed block of the game image came out the wrong size; the package may be damaged")
+            g.write(data)
+            prog((i + 1) / count)
+            if stopped():
+                raise UnpackError("stopped")
+        return count * bsize
+    finally:
+        pk.close()
 
 
 def psn_pkg_analyze(job):
@@ -9231,13 +9432,19 @@ def psn_pkg_analyze(job):
     job.reason = f"{what} package: " + (x["title"] or "title unknown") + f" ({info['id']})"
     if x["iso"] and x["known"]:
         job.zar_raw = x["iso_size"]
+    if x["iso"] and not all(k in key_store() for k in PSP_ISO_KEYS):
+        job.warn = job.warn or ("making an ISO of the game also needs the PSP's own keys (Console setup, PSP packages: choose your PPSSPP); "
+                                "its EBOOT.PBP folder can be unpacked without them")
 
 
 def psn_pkg_targets(job):
     """[(key, label)] for a PSP or PS Vita package."""
     if job.container == "vitapkg":
         return [("folder", "→ Folder, NoNpDrm layout as pkg2zip writes it (files stay encrypted)"), ("zar", job_target_label(job, "zar"))]
-    return [("folder", "→ EBOOT.PBP in pspemu/PSP/GAME (as pkg2zip writes it)")]
+    iso_ok = all(k in key_store() for k in PSP_ISO_KEYS)
+    keys = (["iso"] if job.psp.get("iso") and iso_ok else []) + ["folder"] + (["iso"] if job.psp.get("iso") and not iso_ok else [])
+    labels = {"iso": "→ ISO (the game image, as pkg2zip makes it)", "folder": "→ EBOOT.PBP in pspemu/PSP/GAME (as pkg2zip writes it)"}
+    return [(k, labels[k]) for k in keys]
 
 
 def psn_pkg_stem(job):
@@ -9246,6 +9453,8 @@ def psn_pkg_stem(job):
         return vita_stem(job.vita, job.home.stem)
     x, gid = job.psp, job.psn["id"]
     title = x.get("title") or gid
+    if job.target == "iso":
+        return f"{title} [{gid}]"
     return f"{title} [{gid}] [{x.get('type', 'PSP')}]"
 
 
@@ -11966,7 +12175,8 @@ class SevenZip:
 # which only unpacks; a .dmg is attached read-only by macOS's hdiutil and detached again.)
 EMU_PROGRAMS = {                    # the program files of the emulators keys can come from (lower case); others are only read when none of these is there
     "dolphintool.exe", "dolphin.exe", "dolphin-tool", "dolphin-emu-tool", "dolphintool", "dolphin-emu", "dolphin-emu-nogui", "dolphin",
-    "rpcs3.exe", "rpcs3", "vita3k.exe", "vita3k", "shadps4.exe", "shadps4", "pkg_extractor.exe", "pkg_extractor"}
+    "rpcs3.exe", "rpcs3", "vita3k.exe", "vita3k", "shadps4.exe", "shadps4", "pkg_extractor.exe", "pkg_extractor",
+    "ppssppwindows64.exe", "ppssppwindows.exe", "ppssppwindowsarm64.exe", "ppssppsdl", "ppssppqt", "ppsspp"}
 EMU_SMALL_FIRST = ("dolphintool", "dolphin-tool", "dolphin-emu-tool", "pkg_extractor")     # small tools that hold the same keys as their big programs
 EMU_NESTED = (".appimage", ".dmg", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar", ".zip", ".7z")   # a release packed inside a release (macOS shadPS4: a .tar.gz in a .zip)
 EMU_OTHER_MAX = 40                  # when none of those is there: at most this many other program files are read (a renamed or newer emulator)
@@ -12274,6 +12484,12 @@ KEY_INFO = {                        # name: (console, plain name, SHA-256 of the
     "vita_pkg_1": ("vita", "PS Vita package key 1", "9335a70be7b2ebac48b98b5d1b357078b6a64f6454f4717b0b48c0fd4b22b2d2"),
     "vita_pkg_2": ("vita", "PS Vita package key 2", "8c49e0fd7ddf8ef7dfe35754e4768e5578fab70fb9a241f861b2aab6d94386aa"),
     "vita_pkg_3": ("vita", "PS Vita package key 3", "3f5879684a9217356f58019d3184a575fd03ae2f8cb3b1d074e5367d738022fe"),
+    "psp_kirk_38": ("psp", "PSP ISO key (KIRK 0x38)", "b5e2a84dbaaf99015874182a8609494d3c8e38f1837755ee29858c78b986ad17"),    # the PSP's own keys, in PPSSPP:
+    "psp_kirk_39": ("psp", "PSP ISO key (KIRK 0x39)", "be3798d2e2a46c0018a4f7e41f5557e6cc2aeb64b0b15ae6b7063a8fa41c8559"),    # they open the game image
+    "psp_kirk_63": ("psp", "PSP ISO key (KIRK 0x63)", "16df5079b5e31b07045b9d117c9db8bf9c45e606dbe4a9c71bb763f12d61be83"),    # in a PSN EBOOT.PBP
+    "psp_amctl_3": ("psp", "PSP ISO key (AMCTL 3)", "dbe5dd77c4a5f3b930b30f520ae71064a4b48161ba43d79252351effc0ecb403"),
+    "psp_amctl_4": ("psp", "PSP ISO key (AMCTL 4)", "4aae0892755232421ac3077d844110b0c0334eeadc9cef6093e55a3fb8e56ee4"),
+    "psp_amctl_5": ("psp", "PSP ISO key (AMCTL 5)", "e0942366cf4a2142ac1369df3d404198ac8d9bf9df73ccde6e540f2554dbcf4c"),
 }
 RSA_KEY_INFO = {                    # name: (console, plain name, SHA-256 of the modulus (256 bytes, big-endian), SHA-256 of the private exponent)
     "ps4_pkg_derived_key3": ("ps4", "PS4 package key (PkgDerivedKey3)", "c80fecd0f96b5f06135505d9056794117697c3b2848c89fdf370e087ea3e6237", "a9ac2702937c953ce42a85fae1d3914443a4859fed76140126d8d52ab2778caf"),
@@ -12284,7 +12500,7 @@ CONSOLE_KEYS = {                    # what each console needs before its keyed c
     "wii": ("wii_common",), "ps3": ("ps3_pkg",), "psp": ("psp_pkg",), "vita": ("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
     "ps4": ("ps4_pkg_derived_key3", "ps4_fake")}                                 # (the debug licence key is only for debug licences)
 _KEY_GROUPS = (("wii_common", "wii_korean"), ("ps3_pkg", "psp_pkg", "vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
-               ("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"), tuple(RSA_KEY_INFO))     # keys that come together from one emulator
+               ("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"), tuple(RSA_KEY_INFO), PSP_ISO_KEYS)     # keys that come together from one emulator
 _IMM_STORE = re.compile(rb"\xC7\x45(.)(.{4})|\xC7\x44\x24(.)(.{4})|\xC7\x85(.{4})(.{4})|\xC7\x84\x24(.{4})(.{4})", re.S)
 
 
@@ -12343,8 +12559,9 @@ def _imm_keys(d, lo, hi):
     return out
 
 
-def find_keys_in_program(d, want=None, stopped=None):
-    """{name: bytes} of the known keys (only those named in want, when given) found in the bytes of one program file."""
+def find_keys_in_program(d, want=None, stopped=None, loose=()):
+    """{name: bytes} of the known keys (only those named in want, when given) found in the bytes of one program file. The keys named in
+    loose are also looked for at every place in the program's data, not only aligned ones (PPSSPP's PSP keys are byte arrays)."""
     want = set(want or (*KEY_INFO, *RSA_KEY_INFO))
     by_hash = {bytes.fromhex(v[2]): k for k, v in KEY_INFO.items() if k in want}
     by_mod = {bytes.fromhex(v[2]): k for k, v in RSA_KEY_INFO.items() if k in want}
@@ -12378,6 +12595,16 @@ def find_keys_in_program(d, want=None, stopped=None):
                     k = left.get(sha(cand).digest())
                     if k:
                         found[k] = cand
+    left = {h: k for h, k in by_hash.items() if k not in found and k in loose}
+    for lo, hi, code in secs if left else ():
+        if code:
+            continue
+        for o in range(lo, hi - 15):
+            k = left.get(sha(mv[o:o + 16]).digest())
+            if k:
+                found[k] = bytes(mv[o:o + 16])
+            if (o & 0xFFFFF) == 0 and stopped and stopped():
+                raise UnpackError("stopped")
     return found
 
 
@@ -12395,7 +12622,7 @@ def harvest_keys(path, progress=None, stopped=None, log=None):
             if f.stat().st_size > 1 << 30:
                 continue
             want = [k for k in (*KEY_INFO, *RSA_KEY_INFO) if k not in found]
-            got = find_keys_in_program(f.read_bytes(), want, stopped)
+            got = find_keys_in_program(f.read_bytes(), want, stopped, PSP_ISO_KEYS if "ppsspp" in f.name.lower() else ())
             if log:
                 log(f"{f.name}: " + (", ".join(sorted(got)) if got else "no keys"))
             found.update(got)
@@ -12554,7 +12781,9 @@ SETUP_ROWS = (                      # one entry per row of the Console setup win
     dict(id="ps3", name="PS3 packages", what=".pkg packages to a game folder, and game folders to .pkg", source="your RPCS3", pick="release",
          url="https://rpcs3.net/download", keys=("ps3_pkg",)),
     dict(id="psp", name="PSP packages", what="PSP .pkg packages", source="your RPCS3", pick="release", url="https://rpcs3.net/download",
-         keys=("psp_pkg",)),
+         keys=("psp_pkg",) + PSP_ISO_KEYS,
+         also=(PSP_ISO_KEYS, "To make ISOs of PSP games (as pkg2zip does), also choose your PPSSPP: it holds the PSP's own keys.",
+               "Set up to make ISOs of PSP games too.")),
     dict(id="vita", name="PS Vita packages", what="PS Vita .pkg packages (games, patches, DLC)", source="your RPCS3 or Vita3K", pick="release",
          url="https://vita3k.org/", keys=("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
          list=dict(setting="vita_licences", button="Licence list…", describe=licence_list_line, what="licence list",
@@ -12567,6 +12796,7 @@ SETUP_ROWS = (                      # one entry per row of the Console setup win
          url="", keys=()),
 )
 # (keys: every key the row's Remove forgets, optional ones included; what the row needs before it is ready is CONSOLE_KEYS, or console_ready;
+# also: (keys, what to say while they are missing, what to say when they are there): keys for more of the console's conversions;
 # list: a file or folder the row also looks in (only its path is kept, in the setting named), with its own button and a line saying what it holds)
 SETUP_NONE = ("GameCube, Wii U, 3DS, Xbox, Xbox 360, PS1, PS2, PSP discs, PS3 discs and folders, PS4 and PS Vita folders, "
               "and every other format.")
@@ -12636,10 +12866,10 @@ def harvest_report(found, source, programs=(), wanted=None):
                    "or the ShadPs4Plus PkgExtractor.")
         elif "dolphin" in hay:
             why = "No Wii keys were found in this Dolphin. Choose a complete Dolphin release: its folder, Dolphin.exe, or the .zip or .7z it came in."
-        elif "rpcs3" in hay or "vita3k" in hay:
+        elif "rpcs3" in hay or "vita3k" in hay or "ppsspp" in hay:
             why = "No package keys were found in it. Choose a complete release: its folder, its program, or the .zip, .7z or AppImage it came in."
         else:
-            why = ("No known keys were found in it. Choose a release of Dolphin, RPCS3, Vita3K, or shadPS4 0.7.0 or older: its folder, "
+            why = ("No known keys were found in it. Choose a release of Dolphin, RPCS3, Vita3K, PPSSPP, or shadPS4 0.7.0 or older: its folder, "
                    "its program file, or the .zip, .7z, AppImage or .dmg it came in.")
         return f"{name}: {why}", "warn"
     info = {**{k: v[1] for k, v in KEY_INFO.items()}, **{k: v[1] for k, v in RSA_KEY_INFO.items()}}
@@ -14420,6 +14650,8 @@ class App:
                     lines.append("Still missing: " + ", ".join(keys_missing(cid)) + ".")
             if row.get("note") and (row.get("note_always") or not ready):
                 lines.append(row["note"])
+            if row.get("also") and ready:                     # keys for more conversions, which may come from another emulator
+                lines.append(row["also"][2] if all(stored_key(k) for k in row["also"][0]) else row["also"][1])
             pick = (lambda b, c=cid: self.setup_switch_file()) if row["pick"] == "keys_file" else (lambda b, c=cid: self.setup_pick_menu(c, b))
             if ready:
                 buttons = [("Change…", pick, False), ("Remove", lambda b, c=cid: self.setup_remove(c), False)]
@@ -16155,7 +16387,7 @@ class App:
         ext = job.path.suffix.lower()
         return (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
             (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
-            (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts")) or (t in ("nup", "nup_raw") and job.container == "nup") or t in ("cue_fix", "art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
+            (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts", "psppkg")) or (t in ("nup", "nup_raw") and job.container == "nup") or t in ("cue_fix", "art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
 
     def needs_chdman(self, job):
         """Whether this item's conversion runs chdman: making, reading or checking a CHD, or passing through one. The others work without it."""
@@ -17660,6 +17892,8 @@ class App:
                 self.post("log", f"{job.path.name}: licence for {job.vita['content_id']} from {job.licence[1]}.", "info")
             if t == "zar":
                 return self.do_to_zar(job, o)
+        if t == "iso":
+            return self.do_psp_iso(job, o)
         out, skip = self.folder_target(job, o)
         if skip:
             return
@@ -17702,6 +17936,50 @@ class App:
                                  "them with sce_sys/package/work.bin" + (" (a patch needs none)." if job.vita["kind"] == "patch" else "."), "info")
             if o["delete_src"]:
                 self.remove_sources(job, o)
+
+    def do_psp_iso(self, job, o):
+        """A PSP game's package -> the game image inside its EBOOT.PBP, as pkg2zip makes it (with the PSP's own keys, from the user's PPSSPP)."""
+        keys = {k: stored_key(k) for k in PSP_ISO_KEYS}
+        if not all(keys.values()):
+            job.status, job.result = "Failed (setup needed)", ("making an ISO of a PSP game needs the PSP's own keys: Console setup, PSP packages, and "
+                                                               "choose your PPSSPP (the EBOOT.PBP folder needs none of them)")
+            self.post("log", f"{job.path.name}: {job.result}", "err")
+            return
+        out, _, skip = self.handle_exists(job, self.output_path(job, o, ".iso"), o)
+        if skip:
+            return
+        part = out.with_name(out.name + ".part")
+        self.post("log", f"\n{job.path.name}  [{job.psp.get('type', 'PSP')} package → ISO, as pkg2zip makes it, opened with your own keys]", "info")
+        try:
+            with open(part, "wb") as g:
+                psp_iso_write(job.psn, keys, g, self.cso_progress(job, "Making ISO"), lambda: self.stop_flag)
+            with open(part, "rb") as g:
+                g.seek(16 * 2048 + 1)
+                if g.read(5) != b"CD001":
+                    raise UnpackError("the game image came out without a disc header (CD001); it was discarded")
+            os.replace(part, out)
+        except (PsnKeyNeeded, PkgKeyError) as e:
+            job.status, job.result = "Failed (setup needed)" if isinstance(e, PsnKeyNeeded) else "Failed (wrong key)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        except UnpackError as e:
+            if self.stop_flag:
+                job.status = "Stopped"
+            else:
+                job.status, job.result = "Failed (can't unpack)", str(e)
+                self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        except OSError as e:
+            job.status, job.result = "Failed (disk)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        finally:
+            part.unlink(missing_ok=True)
+        job.out_path, job.out_size = out, out.stat().st_size
+        job.status, job.result = "Done", f"→ {out.name}"
+        self.post("log", f"OK  {out}  ({fmt_size(job.size)} → {fmt_size(job.out_size)})", "ok")
+        if o["delete_src"]:
+            self.remove_sources(job, o)
 
     def do_pkg_to_folder(self, job, o):
         """PS3 packages (a game, then its updates) -> the game's folder, opened with the package key from the key store."""
@@ -19872,7 +20150,7 @@ def cli_main(argv):
     ap.add_argument("--licences", metavar="PATH", help="PS Vita packages: a licence list (a NoPayStation .tsv, a text file of zRIFs, or a folder "
                     "of work.bin/.rif files) to look in, besides the licences next to each package (default: the one chosen in Console setup)")
     ap.add_argument("--setup", "--keys-from", dest="keys_from", metavar="PATH", action="append",
-                    help="Console setup: take the keys from your own emulator release (Dolphin, RPCS3, Vita3K, shadPS4 0.7.0 or older; its folder, "
+                    help="Console setup: take the keys from your own emulator release (Dolphin, RPCS3, Vita3K, PPSSPP, shadPS4 0.7.0 or older; its folder, "
                          "program file, .zip, .7z, AppImage or .dmg) and keep them in the keys folder; nothing is run (can be given more than once)")
     ap.add_argument("--rvz-method", choices=("zstd", "lzma", "lzma2", "bzip2", "none"), help="RVZ/WIA compression (default zstd)")
     ap.add_argument("--rvz-level", type=int, choices=range(1, 10), metavar="1-9", help="RVZ/WIA compression level (default 5)")
