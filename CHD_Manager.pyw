@@ -4686,7 +4686,7 @@ class Job:
 
     def available_targets(self):
         """[(key, label)] of everything this item can safely become. Nothing is offered that is known not to work."""
-        if self.container in VITA_TARGETS:          # a PS Vita dump: a ZAR of it
+        if self.container in VITA_TARGETS:          # a PS Vita dump: a ZAR of it; a zip also the folder it holds
             return [(k, job_target_label(self, k)) for k in VITA_TARGETS[self.container]]
         if self.container == "pszar":               # a PS4 or PS3 ZAR: its files, back out as the game folder they came from
             return [] if self.no_target else [("folder", "→ Game folder (loose files)")]
@@ -7225,7 +7225,7 @@ def entries_match(a, b, progress=lambda x: None, stopped=lambda: False):
 # A dump can become a ZAR, and a zip the folder it holds. No Vita emulator or decompilation tool reads a ZAR yet (Vita3K installs
 # .zip/.vpk/.pkg or takes a folder), so a ZAR follows the PS4 convention: the dump folder's contents at the archive's top, named
 # TITLEID.zar, TITLEID-UPDATE.zar, TITLEID-DLC-<label>.zar or, for several DLC, TITLEID-DLC.zar. It comes back out as that folder.
-VITA_TARGETS = {"vitazip": ("zar",), "vitafolder": ("zar",)}
+VITA_TARGETS = {"vitazip": ("zar", "folder"), "vitafolder": ("zar",)}
 VITA_KINDS = {"gd": "game", "gp": "patch", "ac": "DLC"}
 VITA_REGIONS = {"UP": "USA", "EP": "Europe", "JP": "Japan", "HP": "Asia", "KP": "Korea"}       # the first letters of its CONTENT_ID
 VITA_DIR = re.compile(r"[A-Z]{4}[0-9]{5}(?:[-_ ].*)?", re.I)      # how a dump's folder is named: PCSE00240, PCSE00240_patch, PCSE00240_addc
@@ -17316,8 +17316,9 @@ class App:
         """The files of a disc image (or a ZAR) -> a game folder: Xbox 360, PlayStation 3, or any other plain ISO 9660 disc."""
         if iso is None and job.container in ("zar", "xfolder"):
             return self.xbox_to_folder(job, dest, prog)
-        if iso is None and job.container in ("pszar", "ps4pkg"):     # a PS4 or PS3 ZAR, or a PS4 package: names are UTF-8
-            ents, read, close = zar_source(job.path) if job.container == "pszar" else ps4_pkg_source(job.path)
+        if iso is None and job.container in ("pszar", "ps4pkg", "vitazip"):     # a PS4, PS3 or PS Vita ZAR, a PS4 package, or a Vita dump's zip: names are UTF-8
+            ents, read, close = (zar_source(job.path) if job.container == "pszar" else ps4_pkg_source(job.path) if job.container == "ps4pkg"
+                                 else vita_job_source(job.path, job.container))
             try:
                 self.unpack_entries(job, ents, read, dest, prog, "utf-8", lambda r: ps3_folder_source(r, True))
             finally:
