@@ -4432,7 +4432,7 @@ PSP_DROP = [False]          # the setting that leaves the firmware UPDATE folder
 
 
 # A ZAR is read by a different emulator for each console, so its label says which one.
-ZAR_LABELS = {"PS4": "→ ZAR (PS4 game folder)", "PS Vita": "→ ZAR (PS Vita dump, its folder's files at the top)",
+ZAR_LABELS = {"PS4": "→ ZAR (PS4 game folder)", "PS5": "→ ZAR (PS5 game folder, for KytyPS5 and SharpEmu)", "PS Vita": "→ ZAR (PS Vita dump, its folder's files at the top)",
               "PS3": "→ ZAR (PS3, experimental: RPCS3 test builds only, PR 19437)"}
 
 
@@ -4562,6 +4562,7 @@ class Job:
         self.split_stem = ""           # a PS3 image kept in pieces (container 'ps3parts'): its name without '.iso' and the piece number
         self.ps3_info = {}             # its game ID, title, region and whether its protected parts are still encrypted
         self.ps4 = {}                  # a PS4 game folder (container 'ps4folder'): ps4_folder_info's findings
+        self.ps5 = {}                  # a PS5 game folder or package (container 'ps5folder' or 'ps5pkg', or a 'pszar' made from one)
         self.vita = {}                 # a PS Vita dump (container 'vitazip' or 'vitafolder', or a 'pszar' made from one): vita_info's findings
         self.psn, self.psp = {}, {}    # a PSP or PS Vita package (container 'psppkg' or 'vitapkg'): psn_pkg_header's findings; a PSP one's psp_pkg_info
         self.licence = (None, "")      # a PS Vita package's licence (bytes) and where it was found, as last looked up
@@ -4601,7 +4602,7 @@ class Job:
                 return sum(chd_logical_size(c) or c.stat().st_size * 3 for c in self.m3u_chds)
             if self.container == "cso":
                 return read_cso_header(p)[0]
-            if self.container in ("psnfolder", "swfolder", "nup", "pszar", "ps4pkg", "vitazip", "vitafolder", "vitapkg", "psppkg"):
+            if self.container in ("psnfolder", "swfolder", "nup", "pszar", "ps4pkg", "vitazip", "vitafolder", "vitapkg", "psppkg", "ps5pkg", "ps5folder"):
                 return self.zar_raw
             if self.container in ("z3ds", "cia3ds"):
                 return self.z3_raw
@@ -4731,6 +4732,8 @@ class Job:
             return [] if self.no_target else [(k, job_target_label(self, k)) for k in ("folder", "zar")]
         if self.container == "ps5pkg":              # a PS5 package: only recognised
             return []
+        if self.container == "ps5folder":           # a PS5 game folder: a ZAR of it, which KytyPS5 and SharpEmu run as it is
+            return [("zar", job_target_label(self, "zar"))]
         if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it (experimental)
             return [(k, target_label(k)) for k in ("nup", "nup_raw")]
         if self.container == "nup":                 # a NUP: the folder it holds; with extra content added to the item, a new NUP that has it too
@@ -4838,6 +4841,8 @@ class Job:
             return self.ps3_info.get("id", "")
         if self.ps4:
             return self.ps4.get("id", "")
+        if self.ps5:
+            return self.ps5.get("id", "")
         if self.vita:
             return self.vita.get("id", "")
         if self.pkgs:
@@ -5073,6 +5078,14 @@ class Job:
             self.size, self.src_files = p.stat().st_size, [p]
             self.auto_type = "DVD"
             self.reason = self.nup_reason = f"NUP file ({', '.join(NUP_KINDS.get(x['kind'], 'package') for x in pk)}; {len(nfiles)} files)"
+            return
+        if p.is_dir() and ps5_folder_info(p) is not None:     # a PS5 game folder (sce_sys/param.json, eboot.bin): one game, never a disc
+            n = self.ps5 = ps5_folder_info(p)
+            self.container, self.platform, self.types = "ps5folder", "PS5", ["MODE1"]
+            self.zar_raw = sum(sz for _pp, _fp, sz in nup_tree(p))
+            self.size, self.src_files = self.zar_raw, [p]
+            self.auto_type = "DVD"
+            self.reason = ps5_reason(n, "game folder")
             return
         if p.is_dir() and ps4_folder_info(p) is not None:     # a PS4 game folder as shadPS4 runs it (sce_sys/param.sfo, eboot.bin): one game, never a disc
             n = self.ps4 = ps4_folder_info(p)
@@ -7617,6 +7630,8 @@ def ps4_zar_stem(info, fallback):
 def ps_game_folder_of(path):
     """The PS3 or PS4 game folder a file sits in -> ('PS4', folder), or None. Such a file is part of the game, never a disc image of its own."""
     for d in Path(path).parents:
+        if ps5_folder_info(d) is not None:
+            return "PS5", d
         if ps4_folder_info(d) is not None:
             return "PS4", d
         if ps3_folder_info(d) is not None or psn_folder_info(d) is not None:
@@ -8071,6 +8086,75 @@ def ps4_pkg_source(path):
     """(entries, read, close) for the files of a PS4 package, as shadPS4's installer would write them into the game's folder."""
     pkg = Ps4Pkg(path)
     return pkg.entries(), pkg.read, pkg.close
+
+
+# --------------------------------------------------------------------------- PlayStation 5: game folders
+# A PS5 game dumped for an emulator (KytyPS5, SharpEmu) is a folder laid out like a PS4 one: eboot.bin at its top and sce_sys holding
+# param.json, the PS5's own description of the game (a param.sfo may be there too). Its title ID is PPSA and five digits. param.json says
+# what the folder is: a game has applicationCategoryType, extra content hasn't. A PS5 patch is a whole game of the same title with a higher
+# contentVersion, so only a folder named like a patch (PPSA01341-patch, -UPDATE) is taken for one. Such a folder is one game, never a disc
+# image. It can become a ZAR with the folder's contents at the archive's top (eboot.bin there), which KytyPS5 and SharpEmu run as it is,
+# named as a PS4 one is: PPSA01341.zar, PPSA01341-UPDATE.zar, PPSA01341-DLC-<label>.zar.
+PS5_ID = re.compile(r"PPSA[0-9]{5}")        # PS5 title IDs (every region)
+
+
+def ps5_param(data):
+    """A PS5 param.json's bytes -> {'id', 'title', 'kind', 'version', 'content_id', 'region'}, else None (not JSON, or not a PS5's)."""
+    try:
+        d = json.loads(bytes(data).decode("utf-8-sig"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("titleId", d.get("contentId")), str):
+        return None
+    loc = d.get("localizedParameters") if isinstance(d.get("localizedParameters"), dict) else {}
+    title = ""
+    for lang in (loc.get("defaultLanguage"), d.get("defaultLanguage"), "en-US"):
+        t = loc.get(lang) if isinstance(lang, str) else None
+        if isinstance(t, dict) and isinstance(t.get("titleName"), str):
+            title = t["titleName"].strip()
+            break
+    cid = str(d.get("contentId") or "").strip()
+    return {"id": str(d.get("titleId") or cid[7:16]).strip().upper(), "title": title, "content_id": cid,
+            "version": str(d.get("contentVersion") or "").strip(), "region": PS4_REGIONS.get(cid[:2].upper(), ""),
+            "kind": "game" if "applicationCategoryType" in d else "DLC (extra content)"}
+
+
+def ps5_folder_info(path):
+    """A PS5 game folder (sce_sys/param.json, or a param.sfo with a PPSA title ID) -> what ps5_param says, else None."""
+    p = Path(path)
+    sysd = _child(p, "SCE_SYS")
+    if sysd is None or not sysd.is_dir():
+        return None
+    info = None
+    j = _child(sysd, "PARAM.JSON")
+    if j is not None and j.is_file():
+        try:
+            info = ps5_param(j.read_bytes()[:4 << 20])
+        except OSError:
+            pass
+    if info is None:
+        s = _child(sysd, "PARAM.SFO")
+        try:
+            sfo = read_sfo(s.read_bytes()[:1 << 20]) if s is not None and s.is_file() else {}
+        except (OSError, UnpackError):
+            sfo = {}
+        gid = str(sfo.get("TITLE_ID", "")).strip().upper()
+        if not PS5_ID.fullmatch(gid):
+            return None
+        cid = str(sfo.get("CONTENT_ID", "")).strip()
+        info = {"id": gid, "title": str(sfo.get("TITLE", "")).strip(), "content_id": cid, "version": str(sfo.get("APP_VER", "")).strip(),
+                "region": PS4_REGIONS.get(cid[:2].upper(), ""), "kind": PS4_KINDS.get(str(sfo.get("CATEGORY", "")).strip().lower(), "game")}
+    if info["kind"] == "game" and _child(p, "EBOOT.BIN") is None:
+        return None                                             # a game without its program isn't a dump that runs
+    named = re.fullmatch(r"([A-Za-z]{4}[0-9]{5})[-_ ](patch|update|upd)", p.name, re.I)
+    if named and info["kind"] == "game":
+        info["kind"] = "patch"
+    return info
+
+
+def ps5_reason(info, what):
+    return (f"PS5 {what}, {info['kind']}: " + (info["title"] or "title unknown")
+            + f" ({', '.join(x for x in (info['id'], info['version'] and 'version ' + info['version'], info['region']) if x)})")
 
 
 class _P3Parts:
@@ -15890,6 +15974,10 @@ class App:
                 games.append(Path(dp))                          # a PS Vita dump (or a folder of its DLC): taken whole
                 dn[:] = []
                 continue
+            if any(x.upper() == "SCE_SYS" for x in dn) and ps5_folder_info(Path(dp)) is not None:
+                games.append(Path(dp))                          # a PS5 game folder: taken whole, as a PS4 one is
+                dn[:] = []
+                continue
             if (any(x.upper() == "SCE_SYS" for x in dn) or any(x.lower() == "eboot.bin" for x in fns)) and ps4_folder_info(Path(dp)) is not None:
                 games.append(Path(dp))                          # a PS4 game folder (as shadPS4 runs it): taken whole, so its eboot.bin is never taken for a disc
                 dn[:] = []
@@ -16325,6 +16413,8 @@ class App:
             return vita_stem(job.vita, job.home.stem)
         if job.container in PSN_PKG_TARGETS:          # a PSP or Vita package: its file name is a code; named as a dump of it, or as pkg2zip names it
             return psn_pkg_stem(job)
+        if job.container == "ps5folder":              # a PS5 folder or package: named as a PS4 one (a package's folder as SharpEmu's installer names it)
+            return ps4_zar_stem(job.ps5, job.home.name)
         stem = job.home.name if job.container in ("xfolder", "ps3folder", "psnfolder", "swfolder") else job.split_stem if job.container == "ps3parts" else job.home.stem
         if job.container == "god":                    # the package's file name is a code: the game's own name (and its disc number, when it has several) is what a person looks for
             g = job.god
@@ -17646,6 +17736,8 @@ class App:
             return vita_job_source(job.path, job.container)
         if job.container == "vitapkg":
             return vita_pkg_source(job.psn, job.vita, job.licence[0])
+        if job.container == "ps5folder":
+            return ps3_folder_source(job.path, True)
         return iso_source(job.path)
 
     def verify_wanted(self):
@@ -17711,7 +17803,7 @@ class App:
         prog(1.0)
 
     def xbox_job_is_iso(self, job):
-        return job.container not in ("zar", "xfolder", "ps4folder", "ps4pkg", "ps3folder", "vitazip", "vitafolder", "vitapkg")
+        return job.container not in ("zar", "xfolder", "ps4folder", "ps4pkg", "ps3folder", "vitazip", "vitafolder", "vitapkg", "ps5folder", "ps5pkg")
 
     def do_zar_to_iso(self, job, o):
         ext = ".xiso.iso" if job.target == "xiso" else ".iso"
@@ -17756,6 +17848,7 @@ class App:
         part = out.with_name(out.name + ".part")
         what = (f"PS4 {job.ps4['kind']} folder" if job.container == "ps4folder" else f"PS4 {job.ps4['kind']} package" if job.container == "ps4pkg"
                 else "PS3 game folder" if job.container == "ps3folder"
+                else f"PS5 {job.ps5['kind']} {'package' if job.container == 'ps5pkg' else 'folder'}" if job.container in ("ps5pkg", "ps5folder")
                 else f"PS Vita {job.vita['kind']} {'zip' if job.container == 'vitazip' else 'folder'}" if job.container in VITA_TARGETS
                 else f"PS Vita {job.vita['kind']} package" if job.container == "vitapkg" else "Xbox 360")
         self.post("log", f"\n{job.path.name}  [{what} → ZAR]", "info")
