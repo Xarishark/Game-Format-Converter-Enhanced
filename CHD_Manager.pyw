@@ -4656,6 +4656,12 @@ class Job:
             self.vita, self.container, self.platform = v, "pszar", "PS Vita"
             self.reason = vita_reason(v, "ZAR")
             return
+        o, s = files.get((b"SCE_SYS", b"PARAM.JSON"), (None, 0))
+        n = ps5_param(b"".join(z.read(o, s))) if o is not None and s <= 4 << 20 else None
+        if n and ((b"EBOOT.BIN",) in files or n["kind"].startswith("DLC")):    # a PS5 game or its extra content (sce_sys/param.json, which no PS4 game has)
+            self.ps5, self.container, self.platform = n, "pszar", "PS5"
+            self.reason = ps5_reason(n, "ZAR (for KytyPS5 and SharpEmu)")
+            return
         if (b"EBOOT.BIN",) in files and (b"SCE_SYS", b"PARAM.SFO") in files:
             d = sfo(b"SCE_SYS", b"PARAM.SFO")
             cid = str(d.get("CONTENT_ID", "")).strip()
@@ -4675,8 +4681,8 @@ class Job:
             self.reason = "PS3 ZAR holding a disc image (disc.iso), for RPCS3 test builds"
             self.no_target = "Game Format Converter Enhanced can't take the disc image back out of such a ZAR yet, so it was left out of the list"
             return
-        raise ValueError("this ZAR doesn't look like an Xbox 360, PS4 or PS3 game (there is no default.xex, eboot.bin with sce_sys/param.sfo, "
-                         "or PS3_GAME/PARAM.SFO at its top level)")
+        raise ValueError("this ZAR doesn't look like an Xbox 360, PS5, PS4 or PS3 game (there is no default.xex, eboot.bin with sce_sys/param.json "
+                         "or sce_sys/param.sfo, or PS3_GAME/PARAM.SFO at its top level)")
 
     def available_targets(self):
         """[(key, label)] of everything this item can safely become. Nothing is offered that is known not to work."""
