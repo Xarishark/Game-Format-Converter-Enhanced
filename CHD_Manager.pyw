@@ -15333,10 +15333,19 @@ class App:
         if self.adding:
             self.notify("Files are still being added. Wait for the bar at the bottom to finish, then press Start.")
             return
-        if not CHDMAN:
-            self.notify("chdman was not found, so nothing can be converted. Set it in Settings, Output page.", error=True)
-            return
         todo = [j for j in (only if only is not None else self.jobs) if not j.status.startswith("Done")]
+        if not CHDMAN and todo:                              # only the items that use chdman wait for it; the others go ahead
+            need = [j for j in todo if self.needs_chdman(j)]
+            for j in need:
+                j.status, j.result = "Failed (setup needed)", "this needs chdman, which wasn't found (Settings, Output page; cli: --chdman)"
+                self.refresh_job(j)
+                if len(need) < len(todo):
+                    self.log(f"{j.path.name}: {j.result}", "err")
+            if len(need) == len(todo):
+                self.notify("chdman was not found, so these can't be converted (they make, read or pass through a CHD). "
+                            "Set it in Settings, Output page.", error=True)
+                return
+            todo = [j for j in todo if j not in need]
         if not todo:
             self.status.config(text="Nothing to do - add files first.")
             if not self.jobs:
@@ -15513,6 +15522,23 @@ class App:
             base.mkdir(parents=True, exist_ok=True)
         return base / (stem + ext)
 
+    @staticmethod
+    def direct_extract(job, t):
+        """Whether an extract item (not from a CHD) is written straight from its source, without a temporary CHD on the way."""
+        ext = job.path.suffix.lower()
+        return (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
+            (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
+            (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts")) or (t in ("nup", "nup_raw") and job.container == "nup") or t in ("cue_fix", "art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
+
+    def needs_chdman(self, job):
+        """Whether this item's conversion runs chdman: making, reading or checking a CHD, or passing through one. The others work without it."""
+        t = (job.target or "").partition("_d")[0]
+        if job.kind in ("verify", "recompress") or t in ("chd", "verify", "recompress") or job.path.suffix.lower() == ".chd":
+            return True
+        if job.container == "disc":                          # GameCube, Wii and Wii U discs: this program's own code
+            return False
+        return job.kind == "convert" or not self.direct_extract(job, t)
+
     def space_needs(self, job, o):
         """[(folder, bytes)] this job will occupy at its peak: the finished file plus any temporary files, which are
         always written next to it. The ECM check also unpacks to the Windows temp folder."""
@@ -15531,10 +15557,7 @@ class App:
         elif job.kind == "convert":
             extra = raw if job.container else 0              # PBP / CDI / images are unpacked first
         else:
-            direct = (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
-                     (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
-                     (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts")) or (t in ("nup", "nup_raw") and job.container == "nup") or t in ("cue_fix","art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
-            if not direct:                                   # through a temporary uncompressed CHD
+            if not self.direct_extract(job, t):                                   # through a temporary uncompressed CHD
                 extra = raw + (raw if job.container else 0)
         if o.get("psp_drop_update") and job.platform == "PSP" and ext == ".iso" and t in ("chd", "cso", "cso2", "zso"):
             extra += raw                                     # the temporary copy without the firmware update
