@@ -2837,7 +2837,6 @@ class KeyNeeded(UnpackError):
 
 
 WII_KEYS = [None, None]                  # the Wii common key and the Korean one, only ever from the user's own files
-WII_TOOL = [""]                          # the user's DolphinTool.exe, when there is one
 WII_SCRUB = [True]
 KEYS_DIR = HERE / "keys"
 KEYS_README = """Put your own Wii keys in this folder. Game Format Converter Enhanced doesn't contain them and never downloads them.
@@ -2856,7 +2855,7 @@ gfce_keys.json in this folder holds the keys the program took from your own emul
 each checked against its fingerprint before it is used. It is yours: don't share it.
 
 The key is only needed to write RVZ, WIA or WBFS from a Wii disc. Reading every format, and everything for GameCube and
-Wii U discs, works without it. If Dolphin is on this PC, its DolphinTool.exe can do the RVZ and WIA conversions instead.
+Wii U discs, works without it.
 """
 
 
@@ -2876,8 +2875,8 @@ def parse_wii_keys(data, name=""):
     return out
 
 
-def load_wii_keys(pasted_common="", pasted_korean=""):
-    """Read the keys folder, then whatever was pasted into Settings, then the key store; sets WII_KEYS."""
+def load_wii_keys():
+    """Read the keys folder, then the key store (keys taken from the user's own Dolphin); sets WII_KEYS."""
     keys = [None, None]
     try:
         for f in sorted(KEYS_DIR.iterdir()):
@@ -2886,9 +2885,6 @@ def load_wii_keys(pasted_common="", pasted_korean=""):
                     keys[i] = keys[i] or k
     except OSError:
         pass
-    for i, text in enumerate((pasted_common, pasted_korean)):
-        if not keys[i] and text:
-            keys[i] = parse_wii_keys(text.encode("ascii", "ignore"))[0]
     for i, name in enumerate(("wii_common", "wii_korean")):        # last, the key store (keys taken from the user's own Dolphin)
         keys[i] = keys[i] or stored_key(name)
     WII_KEYS[:] = keys
@@ -2903,55 +2899,9 @@ def ensure_keys_dir():
         pass
 
 
-def find_dolphintool(configured=""):
-    """The user's DolphinTool.exe: the path set in Settings, next to this program, on the PATH, or in a folder named Dolphin*
-    directly inside the usual program folders. Nothing else is searched."""
-    cands = [Path(configured)] if configured else []
-    cands += [HERE / "DolphinTool.exe", HERE / "Dolphin" / "DolphinTool.exe", HERE / "Dolphin-x64" / "DolphinTool.exe"]
-    w = shutil.which("DolphinTool.exe") or shutil.which("dolphin-tool") or shutil.which("dolphin-emu-tool") or shutil.which("DolphinTool")
-    if w:
-        cands.append(Path(w))
-    if os.name != "nt":                                   # where Linux packages put it (Debian and Ubuntu use /usr/games)
-        cands += [HERE / "dolphin-tool", Path("/usr/games/dolphin-tool"), Path("/usr/bin/dolphin-tool"), Path("/usr/local/bin/dolphin-tool"),
-                  Path("/usr/games/dolphin-emu-tool"), Path("/usr/bin/dolphin-emu-tool")]
-    for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
-        root = os.environ.get(env)
-        base = Path(root) / ("Programs" if env == "LOCALAPPDATA" else "") if root else None
-        try:
-            if base and base.is_dir():
-                cands += [d / "DolphinTool.exe" for d in sorted(base.iterdir()) if d.name.lower().startswith("dolphin")]
-        except OSError:
-            pass
-    for c in cands:
-        if os.name != "nt" and c.suffix.lower() == ".exe":
-            continue                                      # a Windows program can't work on Linux paths (WSL finds them through the Windows PATH)
-        try:
-            if c.is_file():
-                return str(c)
-        except OSError:
-            pass
-    return ""
-
-
-def dolphin_tool_beside(p):
-    """The dolphin-tool for a file the user picked (the tool itself, or Dolphin's own program with the tool next to it) -> Path, or None."""
-    p = Path(p)
-    low = p.name.lower()
-    nt = os.name == "nt"
-    tools = ("DolphinTool.exe",) if nt else ("dolphin-tool", "dolphin-emu-tool", "DolphinTool")
-    guis = ("dolphin.exe",) if nt else ("dolphin-emu", "dolphin-emu-qt", "dolphin-emu-nogui", "dolphin")
-    if low in [t.lower() for t in tools]:
-        return p if p.is_file() else None
-    if low in guis:
-        for t in tools:
-            if p.with_name(t).is_file():
-                return p.with_name(t)
-    return None
-
-
 def wii_can(what):
     """Whether a conversion that needs the Wii key can be done on this PC: 'rvz' (RVZ and WIA) or 'wbfs'."""
-    return bool(WII_KEYS[0] or WII_TOOL[0]) or (what == "wbfs" and not WII_SCRUB[0])
+    return bool(WII_KEYS[0]) or (what == "wbfs" and not WII_SCRUB[0])
 
 
 def wii_partitions(disc):
@@ -3965,7 +3915,7 @@ def find_base_pbp(saved=""):
     return None
 
 
-PATH_SETTINGS = ("chdman", "base_pbp", "art_dir", "out_dir", "dolphintool", "rpcs3", "last_dir")
+PATH_SETTINGS = ("chdman", "base_pbp", "art_dir", "out_dir", "last_dir")
 
 
 def relocate_settings(settings, here=None):
@@ -3986,12 +3936,47 @@ def relocate_settings(settings, here=None):
                 new = here / Path(v).relative_to(old)
             except ValueError:
                 pass
-        if new is None and k in ("chdman", "base_pbp", "dolphintool") and not Path(v).exists():
+        if new is None and k in ("chdman", "base_pbp") and not Path(v).exists():
             new = here / Path(v).name
         if new is not None and norm(new) != norm(v) and new.exists():
             settings[k] = str(new)
             changed.append(k)
     return changed
+
+
+OLD_KEY_SETTINGS = ("wii_common_key", "wii_korean_key", "pkg_key", "dolphintool", "rpcs3", "wii_warn_off")
+
+
+def migrate_key_settings(settings):
+    """Settings from before Console setup held keys pasted into Settings and the paths of the user's Dolphin and RPCS3. Once: the pasted keys
+    go into the key store (only those that pass their fingerprint check), and the old settings are dropped (settings is changed in place).
+    -> (the folders of that Dolphin and RPCS3 that still exist, to be searched for their keys once; what was done, in words)"""
+    if not any(k in settings for k in OLD_KEY_SETTINGS):
+        return [], []
+    found, folders, said = {}, [], []
+    for k, name in (("wii_common_key", "wii_common"), ("wii_korean_key", "wii_korean")):
+        v = str(settings.get(k) or "").strip()
+        key = parse_wii_keys(v.encode("ascii", "ignore"))[0] if v else None
+        if key and key_ok(name, key):
+            found[name] = key
+    key = parse_hex_key(str(settings.get("pkg_key") or ""))
+    if key and key_ok("ps3_pkg", key):
+        found["ps3_pkg"] = key
+    if found:
+        info = {k: v[1] for k, v in KEY_INFO.items()}
+        said.append("The keys pasted into the old Settings were moved to Console setup: " + ", ".join(info[k] for k in save_keys(found, "your earlier settings")) + ".")
+    for k in ("dolphintool", "rpcs3"):
+        v = str(settings.get(k) or "").strip()
+        try:
+            if v and Path(v).is_file():
+                folders.append(str(Path(v).parent))
+        except OSError:
+            pass
+    if settings.get("wii_warn_off"):
+        settings["setup_help_off"] = True                 # "don't show the Wii warning again" carries over to the Console setup window
+    for k in OLD_KEY_SETTINGS:
+        settings.pop(k, None)
+    return folders, said
 
 
 def download_base_pbp(dest_dir):
@@ -4950,7 +4935,7 @@ class Job:
             self.size, self.src_files = info["size"], [p]
             self.auto_type = "DVD"
             self.reason = "PS3 update package" if info["patch"] else "PS3 DLC package" if info["dlc"] else "PS3 game package"
-            if not RPCS3[0] and not PKG_KEY[0]:
+            if not PKG_KEY[0]:
                 self.warn = ("it needs the PS3 package key to be unpacked, and it isn't set up yet "
                              "(Console setup, PS3 packages: choose your RPCS3)")
             return
@@ -8476,9 +8461,8 @@ def is_iso9660(path):
         return False
 
 
-# ---- PlayStation 3 packages (.pkg). Only the plain header is read here; the contents are opened by the user's own RPCS3, which holds
-# whatever it needs for that. Nothing in this program decrypts a package.
-RPCS3 = [""]                                   # the user's rpcs3.exe, when there is one
+# ---- PlayStation 3 packages (.pkg). The plain header is read here; the contents are opened with the package key from the key store (taken
+# from the user's own RPCS3 in Console setup). The emulator itself is never run.
 PKG_CONTENT = {4: "game data", 5: "game"}
 PKG_OTHER = {9: "a theme", 11: "a widget", 13: "a licence file"}   # other kinds are named by their number
 
@@ -8528,7 +8512,7 @@ def pkg_info(path):
     return info
 
 
-PKG_KEY = [None]                               # the user's own package key (16 bytes), only ever from what they pasted or chose
+PKG_KEY = [None]                               # the PS3 package key (16 bytes), from the key store (taken from the user's own RPCS3)
 
 
 class PkgKeyError(UnpackError):
@@ -8748,38 +8732,6 @@ def build_pkg(ents, read, dest, key, content_id, prog, stopped, content_type=5, 
         if stream != data_size:
             raise UnpackError("the package came out the wrong size; it was discarded")
         g.write(sha.digest() + bytes(PKG_TRAILER - 20))
-
-
-def find_rpcs3(configured=""):
-    """The user's rpcs3.exe: the path set in Settings, or next to this program. Nothing else is searched."""
-    cands = [Path(configured)] if configured else []
-    cands += [HERE / "rpcs3.exe", HERE / "rpcs3" / "rpcs3.exe", HERE / "RPCS3" / "rpcs3.exe"]
-    if os.name != "nt":                         # this way of using RPCS3 needs its Windows program folder
-        return ""
-    for c in cands:
-        try:
-            if c.is_file():
-                return str(c)
-        except OSError:
-            pass
-    return ""
-
-
-def rpcs3_workdir(exe, work):
-    """A throwaway copy of RPCS3's program files (nothing of the user's games, settings or library) in the folder work, so an install
-    there leaves the real RPCS3 untouched. Files are linked where the drive allows it, else copied."""
-    work = Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    (work / "log").mkdir(exist_ok=True)         # RPCS3 won't make its log folder itself, and then it has no log to say what it did
-    src = Path(exe).parent
-    for f in sorted(src.iterdir()):
-        if f.is_file() and (f.suffix.lower() == ".dll" or f.name.lower() == "rpcs3.exe"):
-            dst = work / f.name
-            try:
-                os.link(f, dst)
-            except OSError:
-                shutil.copy2(f, dst)
-    return work / "rpcs3.exe"
 
 
 # ---- Nintendo Switch: NSP <-> XCI (the user's own keys; none are shipped)
@@ -11941,8 +11893,8 @@ def harvest_keys(path, progress=None, stopped=None, log=None):
 
 # ---- the key store: one file, keys/gfce_keys.json, beside the program's settings. It holds keys taken from the user's emulator (and can hold
 # keys the user gives in other ways); every key in it is checked against its fingerprint each time it is read, so a damaged or edited file can't
-# hand a wrong key to a conversion. The older places still work as before: Wii keys in the keys folder's text files or pasted into Settings,
-# the PS3 package key pasted into Settings, and prod.keys for the Switch.
+# hand a wrong key to a conversion. Wii keys can also be text files in the keys folder; the Switch keys are the user's prod.keys, kept in the
+# settings. All of it is set up in the Console setup window (or with cli --setup).
 KEY_STORE = KEYS_DIR / "gfce_keys.json"
 _KEY_CACHE = [None, None]                    # (the store file's modification time and size, {name: bytes}) as last read
 
@@ -12028,13 +11980,10 @@ def harvest_and_save(path, progress=None, stopped=None, log=None):
 
 
 def apply_stored_keys():
-    """Give the stored keys to the parts of the program that use them, without replacing a key the user set in the older ways."""
+    """Give the stored keys to the parts of the program that use them (a Wii key file in the keys folder comes first)."""
     store = key_store()
-    for i, k in enumerate(("wii_common", "wii_korean")):
-        if not WII_KEYS[i] and k in store:
-            WII_KEYS[i] = store[k]
-    if not PKG_KEY[0] and "ps3_pkg" in store:
-        PKG_KEY[0] = store["ps3_pkg"]
+    load_wii_keys()
+    PKG_KEY[0] = store.get("ps3_pkg")
     for short, stored in (("dk3", "ps4_pkg_derived_key3"), ("fake", "ps4_fake"), ("debugrif", "ps4_debug_rif")):
         k = ps4_keyset(stored) if stored in store else None    # the PS4 package reader takes its keys from PS4_KEYS
         if k:
@@ -12044,8 +11993,8 @@ def apply_stored_keys():
 
 
 def pkg_key_for(o):
-    """The PS3 package key for a conversion: the one pasted into Settings, else the one in the key store, else None."""
-    return parse_hex_key(o.get("pkg_key", "")) or stored_key("ps3_pkg")
+    """The PS3 package key for a conversion (from the key store), or None."""
+    return stored_key("ps3_pkg")
 
 
 def ps4_keyset(name):
@@ -12806,7 +12755,7 @@ DEFAULTS = {
     "exists": "Skip", "verify_after": True, "delete_src": False, "delete_forever": False, "auto_cue": True, "make_m3u": True, "space_check": True, "ps3_split": False, "ps3_update": False, "psp_drop_update": False,
     "extract_subfolder": False,
     "out_mode": "same", "out_dir": "", "keep_structure": False, "last_dir": "", "geometry": "",
-    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "dolphintool": "", "rpcs3": "", "pkg_key": "", "switch_keys": "", "wii_common_key": "", "wii_korean_key": "", "wii_warn_off": False, "setup_help_off": False, "switch_keys_from": "", "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
+    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "switch_keys": "", "setup_help_off": False, "switch_keys_from": "", "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
 }
 
 
@@ -12890,6 +12839,16 @@ class App:
         except Exception:  # noqa: BLE001
             pass
         moved = relocate_settings(self.settings)
+        try:
+            had_old = any(k in json.loads(SETTINGS_FILE.read_text("utf-8")) for k in OLD_KEY_SETTINGS)
+        except (OSError, ValueError, AttributeError):
+            had_old = False
+        old_folders, old_said = migrate_key_settings(self.settings) if had_old else ([], [])
+        if had_old:                                       # written back at once without them, so this happens only once
+            try:
+                SETTINGS_FILE.write_text(json.dumps({k: v for k, v in self.settings.items() if k not in OLD_KEY_SETTINGS}, indent=2), "utf-8")
+            except OSError:
+                pass
         CHDMAN = find_chdman(self.settings.get("chdman", ""))
         file_log(f"==== {APP_NAME} {APP_VER} started: {platform.platform()}, Python {platform.python_version()}, "
                  f"{'packaged exe' if FROZEN else 'source'}, chdman: {Path(CHDMAN).name if CHDMAN else 'NOT FOUND'}")
@@ -12918,7 +12877,11 @@ class App:
         self.latest = None
         self.refresh_suggestions()
         ensure_keys_dir()
-        self.refresh_wii()
+        for line in old_said:
+            self.log(line, "info")
+        if old_folders:
+            self.migrate_folders(old_folders)
+        self.refresh_keys()
         if initial_paths:
             self.root.after(400, lambda: self.handle_external([str(x) for x in initial_paths], auto_start, target))
         self.ipc_q, self.pending_start, self.start_due = queue.Queue(), [], 0.0
@@ -13130,8 +13093,8 @@ class App:
         for key in ("compression", "custom_comp", "hunk", "threads", "verify_after", "low_priority", "delete_src", "delete_forever",
                     "exists", "out_mode", "out_dir", "auto_suggest"):
             self.v[key].trace_add("write", lambda *a: self.refresh_summary())
-        for key in ("dolphintool", "wii_common_key", "wii_korean_key", "wbfs_scrub", "rpcs3", "pkg_key", "switch_keys"):
-            self.v[key].trace_add("write", lambda *a: self.refresh_wii())
+        for key in ("wbfs_scrub", "switch_keys"):
+            self.v[key].trace_add("write", lambda *a: self.refresh_keys())
         PSP_DROP[0] = bool(self.v["psp_drop_update"].get())
         self.v["psp_drop_update"].trace_add("write", lambda *a: self.psp_drop_changed())
         self.style_widgets()
@@ -13292,9 +13255,6 @@ class App:
                      values=[32768, 65536, 131072, 262144, 524288, 1048576, 2097152]).grid(row=0, column=5, padx=4)
         ttk.Checkbutton(g3, text="WBFS: leave out data nothing uses (scrub)", variable=v["wbfs_scrub"]).grid(
             row=1, column=0, columnspan=6, sticky="w", pady=(6, 0))
-        ttk.Button(g3, text="Wii setup (Dolphin or your key)…", command=self.show_wii_setup).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        self.wii_status = ttk.Label(g3, text="", style="Muted.TLabel", wraplength=560, justify="left")
-        self.wii_status.grid(row=3, column=0, columnspan=6, sticky="w", pady=(4, 0))
 
         g5 = ttk.LabelFrame(f, text=" PSP (CSO, ZSO and CHD) ", padding=10)
         g5.grid(row=20, column=0, sticky="ew", pady=(8, 0))
@@ -13305,50 +13265,18 @@ class App:
                        "that gets compressed, which saves its size (usually tens of MB). Your original ISO is not changed. A few games are reported to "
                        "want that folder: if one misbehaves, convert it again with this off.").grid(row=1, column=0, sticky="w", pady=(4, 0))
 
-        g4 = ttk.LabelFrame(f, text=" PlayStation 3 (game folder ↔ ISO, .pkg packages) ", padding=10)
+        g4 = ttk.LabelFrame(f, text=" PlayStation 3 (game folder ↔ ISO) ", padding=10)
         g4.grid(row=4, column=0, sticky="ew", pady=(8, 0))
         ttk.Checkbutton(g4, text="Split ISOs of more than 4 GB into .iso.0, .iso.1 … parts (only for FAT32 drives on a real PS3; leave off for RPCS3)",
                         variable=v["ps3_split"]).grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(g4, text="Keep the PS3_UPDATE folder when making an ISO (a system update on real discs; no emulator uses it)",
                         variable=v["ps3_update"]).grid(row=1, column=0, sticky="w", pady=(6, 0))
-        if os.name == "nt":
-            ttk.Label(g4, text="To unpack .pkg packages (a game, with its updates merged in), Game Format Converter Enhanced uses your own RPCS3 and contains no keys.\n"
-                               "Show it where rpcs3.exe is (your RPCS3 and its games are never changed):").grid(row=2, column=0, sticky="w", pady=(10, 0))
-            pr = ttk.Frame(g4)
-            pr.grid(row=3, column=0, sticky="w", pady=(4, 0))
-            ttk.Entry(pr, textvariable=v["rpcs3"], width=44).grid(row=0, column=0)
-            ttk.Button(pr, text="Browse…", command=self.pick_rpcs3).grid(row=0, column=1, padx=4)
-            ttk.Label(g4, text="No RPCS3? Then give your own package key instead (32 letters and numbers, or a file that holds it).\n"
-                               "Game Format Converter Enhanced contains no keys and never downloads them. RPCS3 is used first when both are set.").grid(
-                row=4, column=0, sticky="w", pady=(10, 0))
-        else:
-            ttk.Label(g4, text="To unpack .pkg packages (a game, with its updates merged in), Game Format Converter Enhanced needs your own package key: RPCS3 can only be used\n"
-                               "from Windows. Give the key here (32 letters and numbers, or a file that holds it); Game Format Converter Enhanced contains no keys and never downloads them.").grid(
-                row=4, column=0, sticky="w", pady=(10, 0))
-        kf = ttk.Frame(g4)
-        kf.grid(row=5, column=0, sticky="w", pady=(4, 0))
-        self.pkg_key_entry = tk.StringVar()
-        ttk.Entry(kf, textvariable=self.pkg_key_entry, width=44, show="•").grid(row=0, column=0)
-        ttk.Button(kf, text="Use this key", command=self.take_pkg_key).grid(row=0, column=1, padx=4)
-        ttk.Button(kf, text="Choose key file…", command=self.pick_pkg_key_file).grid(row=0, column=2)
-        ttk.Button(kf, text="Forget the key", command=lambda: self.v["pkg_key"].set("")).grid(row=0, column=3, padx=4)
-        self.rpcs3_status = ttk.Label(g4, text="", style="Muted.TLabel", wraplength=560, justify="left")
-        self.rpcs3_status.grid(row=6, column=0, sticky="w", pady=(4, 0))
-
-        g5 = ttk.LabelFrame(f, text=" Nintendo Switch (NSP ↔ XCI) ", padding=10)
-        g5.grid(row=5, column=0, sticky="ew", pady=(8, 0))
-        ttk.Label(g5, text="Some Switch games are locked with a ticket, and turning them into an XCI needs your own keys (your prod.keys).\n"
-                           "Game Format Converter Enhanced contains no keys and never downloads them. Choose your prod.keys file, or open it in a text editor,\n"
-                           "copy everything and paste it here. Only the few keys this uses are kept; nothing else is stored.").grid(row=0, column=0, sticky="w")
-        self.sw_keys_box = tk.Text(g5, width=60, height=3, wrap="none")
-        self.sw_keys_box.grid(row=1, column=0, sticky="w", pady=(6, 0))
-        sf = ttk.Frame(g5)
-        sf.grid(row=2, column=0, sticky="w", pady=(4, 0))
-        ttk.Button(sf, text="Use these keys", command=self.take_switch_keys).grid(row=0, column=0)
-        ttk.Button(sf, text="Choose prod.keys file…", command=self.pick_switch_keys_file).grid(row=0, column=1, padx=4)
-        ttk.Button(sf, text="Forget the keys", command=lambda: self.v["switch_keys"].set("")).grid(row=0, column=2)
-        self.sw_status = ttk.Label(g5, text="", style="Muted.TLabel", wraplength=560, justify="left")
-        self.sw_status.grid(row=3, column=0, sticky="w", pady=(4, 0))
+        g6 = ttk.LabelFrame(f, text=" Keys (Wii; PS3, PSP, PS Vita and PS4 packages; Switch) ", padding=10)
+        g6.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        ttk.Label(g6, style="Muted.TLabel", wraplength=560, justify="left",
+                  text="The keys these need are taken once from your own emulator (for the Switch, your own prod.keys), all in one window. "
+                       "Game Format Converter Enhanced contains no keys and never downloads them.").grid(row=0, column=0, sticky="w")
+        ttk.Button(g6, text="Console setup…", command=self.show_console_setup).grid(row=1, column=0, sticky="w", pady=(8, 0))
 
         # --- Output
         f = tab("Output")
@@ -14009,7 +13937,7 @@ class App:
         self.v["switch_keys_from"].set(name)
         self.v["switch_keys"].set(switch_keys_text(keys))
         self.save_settings()
-        self.refresh_wii()
+        self.refresh_keys()
         if "header_key" not in keys:
             self.setup_say(f"{name} has no header_key line, so the Switch keys in it can't be used. Choose a complete prod.keys file.", "warn")
         else:
@@ -14022,18 +13950,25 @@ class App:
         msg = f"Forget the keys for {name}? You can set it up again at any time."
         if not self.silent and not messagebox.askyesno(APP_NAME, msg, parent=getattr(self, "setup_win", None)):
             return
+        src = key_sources()
+        mine = {src[k][0] for k in setup_row(cid)["keys"] if k in src}
         if setup_row(cid)["pick"] == "keys_file":
             self.v["switch_keys_from"].set("")
             self.v["switch_keys"].set("")
             self.save_settings()
         else:
-            forget_keys(setup_row(cid)["keys"])
-        self.refresh_wii()
+            forget_keys(setup_row(cid)["keys"])                # only this row's keys: a release that set up other rows too leaves them as they are
+        self.refresh_keys()
         if console_ready(cid):
             self.setup_say(f"The keys for {name} kept by this program were forgotten, but a key file in {KEYS_DIR} is still used. "
                            "Delete that file to forget it too.", "warn")
         else:
-            self.setup_say(f"The keys for {name} were forgotten.", "info")
+            src = key_sources()
+            kept = [r["name"] for r in SETUP_ROWS if r["id"] != cid and console_ready(r["id"])
+                    and any(src.get(k, ("",))[0] in mine for k in r["keys"] if k in src)]
+            self.setup_say(f"The keys for {name} were forgotten." + (
+                f" {' and '.join(kept) if len(kept) < 3 else ', '.join(kept[:-1]) + ' and ' + kept[-1]}, set up from the same release, "
+                f"keep {'its' if len(kept) == 1 else 'their'} keys." if kept else ""), "info")
         self.render_setup_rows()
 
     def setup_harvest(self, paths, before="", wanted=None):
@@ -14123,7 +14058,7 @@ class App:
                 text, t = harvest_report(found, p, progs, job["wanted"])
             said.append(text)
             tone = "err" if "err" in (tone, t) else "warn" if "warn" in (tone, t) else tone
-        self.refresh_wii()
+        self.refresh_keys()
         self.setup_say("\n".join(said), tone)
         self.render_setup_rows()
 
@@ -15263,57 +15198,6 @@ class App:
         if d:
             self.v["art_dir"].set(d)
 
-    def take_pkg_key(self, data=None):
-        key = parse_hex_key(self.pkg_key_entry.get() if data is None else data)
-        if not key:
-            messagebox.showerror(APP_NAME, "That isn't a key. A package key is 32 letters and numbers (0-9 and a-f).", parent=self.settings_win)
-            return
-        self.v["pkg_key"].set(key.hex())
-        self.pkg_key_entry.set("")
-        self.save_settings()
-
-    def pick_pkg_key_file(self):
-        p = filedialog.askopenfilename(parent=self.settings_win, title="Choose the file that holds your package key",
-                                       filetypes=[("Key files", "*.txt *.key *.bin *.hex"), ("All files", "*.*")])
-        if p:
-            try:
-                if Path(p).stat().st_size > 4096:
-                    raise OSError("that file is too big to be a key file")
-                self.take_pkg_key(Path(p).read_bytes())
-            except OSError as e:
-                messagebox.showerror(APP_NAME, f"Couldn't read that file: {e}", parent=self.settings_win)
-
-    def take_switch_keys(self, data=None):
-        keys = parse_switch_keys(self.sw_keys_box.get("1.0", "end") if data is None else data)
-        if not keys or "header_key" not in keys:
-            messagebox.showerror(APP_NAME, "That doesn't look like a prod.keys file (it has no header_key line). Copy the whole file, or choose it with the button.",
-                                 parent=self.settings_win)
-            return
-        self.v["switch_keys"].set(switch_keys_text(keys))
-        self.sw_keys_box.delete("1.0", "end")
-        self.save_settings()
-
-    def pick_switch_keys_file(self):
-        p = filedialog.askopenfilename(parent=self.settings_win, title="Choose your prod.keys file",
-                                       filetypes=[("Key files", "*.keys *.txt"), ("All files", "*.*")])
-        if p:
-            try:
-                if Path(p).stat().st_size > 1 << 20:
-                    raise OSError("that file is too big to be a key file")
-                self.take_switch_keys(Path(p).read_bytes())
-            except OSError as e:
-                messagebox.showerror(APP_NAME, f"Couldn't read that file: {e}", parent=self.settings_win)
-
-    def pick_rpcs3(self):
-        p = filedialog.askopenfilename(parent=self.settings_win, title="Find RPCS3: choose rpcs3.exe",
-                                       filetypes=[("RPCS3", "rpcs3.exe"), ("All programs", "*.exe")])
-        if p:
-            if Path(p).name.lower() != "rpcs3.exe":
-                messagebox.showerror(APP_NAME, "That isn't rpcs3.exe. Pick rpcs3.exe from your RPCS3 folder.", parent=self.settings_win)
-                return
-            self.v["rpcs3"].set(p)
-            self.save_settings()
-
     def pick_base_pbp(self):
         p = filedialog.askopenfilename(title="Choose a working PlayStation 1 .pbp",
                                        filetypes=[("PBP files", "*.pbp"), ("All files", "*.*")])
@@ -15640,8 +15524,7 @@ class App:
         final = job.size if t == "recompress" else job.nds["cap"] if t == "nds_untrim" else int(raw * SPACE_RATIO.get(t, 1.0))
         extra = 0
         if job.container == "disc":
-            if t == "wbfs" and job.platform == "Wii" and o["wbfs_scrub"] and not WII_KEYS[0]:
-                extra = raw                                  # the scrubbed ISO Dolphin makes first
+            pass
         elif ext == ".chd":
             if t in ("cso", "cso2", "zso", "ecm", "pbp", "cdi", "vcd", "zar", "folder", "cue_fix") or (t == "iso" and job.disc == "CD"):
                 extra = raw                                  # extracted to a temporary folder first
@@ -15655,8 +15538,6 @@ class App:
                 extra = raw + (raw if job.container else 0)
         if o.get("psp_drop_update") and job.platform == "PSP" and ext == ".iso" and t in ("chd", "cso", "cso2", "zso"):
             extra += raw                                     # the temporary copy without the firmware update
-        if job.container == "ps3pkg":
-            extra = 300 * 1024 * 1024                        # the throwaway copy of RPCS3's program files, if they can't be linked
         out = self.output_path(job, o, SPACE_EXT.get(t, ".x"), make=False).parent
         needs = [(out, final + extra)]
         if t == "ecm" and o["verify_after"]:
@@ -17110,106 +16991,20 @@ class App:
             self.remove_sources(job, o)
 
     def do_pkg_to_folder(self, job, o):
-        """PS3 packages (a game, then its updates) -> the game's folder. The packages are installed by the user's own RPCS3 into a throwaway
-        copy of its program files, and the finished game folder is moved out of that copy. The real RPCS3 and its library are not touched."""
-        exe = find_rpcs3(o.get("rpcs3", ""))
+        """PS3 packages (a game, then its updates) -> the game's folder, opened with the package key from the key store."""
         key = pkg_key_for(o)
-        if not exe and not key:
-            job.status, job.result = "Failed (setup needed)", (("this needs your own RPCS3 or your own package key: Settings, Formats, PlayStation 3, "
-                                                                "and show it where rpcs3.exe is, or give it your key") if os.name == "nt" else
-                                                               ("this needs your own package key (RPCS3 can only be used from Windows): "
-                                                                "Settings, Formats, PlayStation 3, and give it your key"))
+        if not key:
+            job.status, job.result = "Failed (setup needed)", "this needs the PS3 package key: Console setup, PS3 packages, and choose your RPCS3"
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         only_updates = all(i["patch"] for i in job.pkgs)
-        if only_updates:                                    # RPCS3 itself installs these without the game, so they are unpacked too
+        if only_updates:                                    # unpacked too: the result holds just what the updates carry
             self.post("log", f"{job.path.name}: only updates were added, so the result holds just the files the updates carry, not the whole game. "
                              "Add the game's own package as well to get the whole game.", "warn")
         out, skip = self.folder_target(job, o)
         if skip:
             return
-        if not exe:
-            return self.pkg_own_unpack(job, o, out, key)
-        work = out.parent / f".{out.name[:40]}.chdm_rpcs3"
-        shutil.rmtree(work, ignore_errors=True)
-        n = len(job.pkgs)
-        self.post("log", f"\n{job.path.name}  [PS3 package{'s' if n != 1 else ''} → game folder, installed by your RPCS3]", "info")
-        ok = False
-        try:
-            wexe = rpcs3_workdir(exe, work)
-            seen = []
-            for k, info in enumerate(job.pkgs):
-                log = work / "log" / "RPCS3.log"
-                log.unlink(missing_ok=True)
-                cmd = [str(wexe), "--allow-any-location", "--headless", "--installpkg", str(info["path"])]
-                self.post("log", f"Installing {k + 1} of {n}: {info['path'].name}" + ("  (update)" if info["patch"] else "  (DLC)" if info["dlc"] else ""), "info")
-                si = None
-                if os.name == "nt":                         # RPCS3 crashes at start-up with no console at all, so it gets one that is hidden
-                    si = subprocess.STARTUPINFO()
-                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                    si.wShowWindow = 0
-                proc = subprocess.Popen(cmd, cwd=str(work), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                                        **({"startupinfo": si} if si else {}))
-                self.proc, last, t0 = proc, -1, time.time()
-                while proc.poll() is None:
-                    time.sleep(0.2)
-                    if self.stop_flag:
-                        proc.kill()
-                        raise UnpackError("stopped")
-                    if time.time() - t0 > 3 * 3600:
-                        proc.kill()
-                        raise UnpackError("RPCS3 took far too long to install this package, so it was stopped")
-                    try:
-                        made = log.read_bytes().count(b"PKG: Created file") if log.exists() else 0
-                    except OSError:
-                        made = 0
-                    pct = min(99, int(100 * made / max(1, info["files"])))
-                    if pct != last:
-                        last = pct
-                        job.status = f"Installing {k + 1}/{n} {pct}%" if n > 1 else f"Installing {pct}%"
-                        self.post("job", job)
-                        self.post("progress", (k * 100 + pct) / n)
-                text = log.read_bytes().decode("utf-8", "replace") if log.exists() else ""
-                m = re.search(r"Successfully installed .*?\(title_id=(\w+)", text)
-                if not m:
-                    self.post("log", f"RPCS3 exited with code {proc.returncode}. The end of its own log:" if text else
-                                     f"RPCS3 exited with code {proc.returncode} and wrote no log.", "warn")
-                    for ln in text.splitlines()[-6:]:
-                        self.post("log", "  " + ln[:200], "info")
-                    why = re.findall(r"^·[EF] .*$", text, re.M)
-                    detail = (why[-1].split("}", 1)[-1].strip() if why else "")[:160]
-                    raise UnpackError("your RPCS3 could not install " + info["path"].name + (f": {detail}" if detail else
-                                      ". (Is this RPCS3 recent enough, and is the package complete?)"))
-                seen.append(m.group(1))
-            games = work / "dev_hdd0" / "game"
-            ids = sorted(d.name for d in games.iterdir() if d.is_dir() and d.name.replace("＄", "$") != "$locks" and d.name != "TEST12345")
-            if not ids:
-                raise UnpackError("RPCS3 said it installed the package, but no game folder appeared")
-            if len(ids) == 1:
-                os.replace(games / ids[0], out)
-            else:                                           # the packages put files in more than one place: each gets a folder of its own
-                out.mkdir(parents=True)
-                for x in ids:
-                    os.replace(games / x, out / x)
-            ok = True
-        except UnpackError as e:
-            if self.stop_flag:
-                job.status = "Stopped"
-            else:
-                job.status, job.result = "Failed (can't unpack)", str(e)
-                self.post("log", f"{job.path.name}: {e}", "err")
-        except OSError as e:
-            job.status, job.result = "Failed (disk)", str(e)
-            self.post("log", f"{job.path.name}: {e}", "err")
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-            if not ok:
-                shutil.rmtree(out, ignore_errors=True)
-        if ok:
-            job.note = "; ".join(x for x in (f"{n} packages merged" if n > 1 else "", "updates only: not the whole game" if only_updates else "") if x)
-            self.folder_finish(job, out)
-            self.post("log", "The package sources were kept (a package has no checksum to prove the copy against). No licence (RAP) is needed to unpack; "
-                             "keep yours for playing.", "info")
+        return self.pkg_own_unpack(job, o, out, key)
 
     def pkg_own_unpack(self, job, o, out, key):
         """The packages (game, then its updates) -> the game folder, opened by this program with the user's own key."""
@@ -18049,45 +17844,35 @@ class App:
             shutil.rmtree(tmp, ignore_errors=True)
             out.with_name(out.name + ".part").unlink(missing_ok=True)
 
-    # ---- Wii keys and Dolphin
-    def refresh_wii(self):
-        RPCS3[0] = find_rpcs3(self.v["rpcs3"].get().strip())
-        PKG_KEY[0] = parse_hex_key(self.v["pkg_key"].get()) or stored_key("ps3_pkg")     # pasted in Settings, else taken from the user's RPCS3
+    # ---- keys
+    def refresh_keys(self):
+        """Read the keys again (key store, keys folder, the Switch keys in the settings) and update what the list offers."""
+        apply_stored_keys()
         SWITCH_KEYS[0] = parse_switch_keys(self.v["switch_keys"].get())
-        if hasattr(self, "sw_status"):
-            k = SWITCH_KEYS[0]
-            self.sw_status.config(text=(f"✓ Keys are set ({len(k)} kept). They open games made for Switch firmware up to {sw_fw(sw_level(k))}." +
-                                        ("" if "header_key" in k else " The header_key line is missing, so they can't be used.")) if k
-                                  else "Keys: not set. Games without a ticket convert without them.")
-        if hasattr(self, "rpcs3_status"):
-            if os.name != "nt":
-                self.rpcs3_status.config(text=("✓ A package key is set." if PKG_KEY[0] else "Package key: not set. Without it, .pkg packages can be added but not unpacked."))
-            else:
-                self.rpcs3_status.config(text=(f"✓ RPCS3 found: {RPCS3[0]}" if RPCS3[0] else "RPCS3: not set yet.") + "   " +
-                                         ("✓ A package key is set." if PKG_KEY[0] else "Package key: not set.") +
-                                         ("" if RPCS3[0] or PKG_KEY[0] else "  Without either, .pkg packages can be added but not unpacked."))
-        load_wii_keys(self.v["wii_common_key"].get(), self.v["wii_korean_key"].get())
-        WII_TOOL[0] = find_dolphintool(self.v["dolphintool"].get().strip())
         WII_SCRUB[0] = bool(self.v["wbfs_scrub"].get())
-        if hasattr(self, "wii_status"):
-            self.wii_status.config(text=self.wii_status_text())
         for j in getattr(self, "jobs", []):
             if j.container == "disc" and not j.status.startswith("Done") and j.target not in [k for k, _ in j.available_targets()]:
                 j.set_target(j.default_target())
         if hasattr(self, "tree"):
             self.update_action_labels()
 
-    def wii_status_text(self):
-        if not (WII_KEYS[0] or WII_TOOL[0]):
-            return "Not set up yet: needs Dolphin, or your Wii key (use the Wii setup button)"
-        return "Ready: " + " and ".join(x for x in ("Dolphin found" if WII_TOOL[0] else "", "Wii key found" if WII_KEYS[0] else "") if x)
-
-    def open_keys_folder(self):
-        ensure_keys_dir()
-        try:
-            os.startfile(KEYS_DIR)
-        except OSError as e:
-            messagebox.showerror(APP_NAME, f"Couldn't open {KEYS_DIR}: {e}")
+    def migrate_folders(self, folders):
+        """Once, after an update: the keys from the Dolphin and RPCS3 folders the old settings pointed to (searched in the background)."""
+        def work():
+            for f in folders:
+                try:
+                    found = harvest_and_save(f)
+                    info = {**{k: v[1] for k, v in KEY_INFO.items()}, **{k: v[1] for k, v in RSA_KEY_INFO.items()}}
+                    if found:
+                        self.post("log", f"Keys taken from {f}, which your earlier settings pointed to (Console setup has them now): "
+                                         + ", ".join(info[k] for k in sorted(found)) + ".", "info")
+                except Exception as e:  # noqa: BLE001  (a folder that can't be read is only mentioned; Console setup can still do it)
+                    self.post("log", f"Keys from {f} (your earlier settings): {e}", "warn")
+            self.post("keys")
+        if self.silent:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True).start()
 
     def themed_dialog(self, title):
         w = tk.Toplevel(self.root)
@@ -18105,151 +17890,6 @@ class App:
         y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - w.winfo_reqheight()) // 3)
         w.geometry(f"+{x}+{y}")
 
-    def show_wii_setup(self):
-        """One window for everything Wii: show where Dolphin is, or give your key (pick the file, or paste it)."""
-        old = getattr(self, "wii_win", None)
-        try:
-            if old is not None and old.winfo_exists():
-                old.lift()
-                return
-        except tk.TclError:
-            pass
-        w, fr = self.themed_dialog("Wii setup")
-        self.wii_win = w
-        ttk.Label(fr, justify="left", wraplength=470, font=("Segoe UI Semibold", 10),
-                  text="To turn a Wii disc into RVZ, WIA or WBFS, Game Format Converter Enhanced needs ONE of these two things:").grid(
-            row=0, column=0, sticky="w")
-        o1 = ttk.LabelFrame(fr, text=" Option 1: Dolphin (the easy way) ", padding=10)
-        o1.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-        ttk.Label(o1, justify="left", wraplength=450, text="If Dolphin is on this PC, just show Game Format Converter Enhanced where it is. "
-                  "That is all it needs; no key is required.").grid(row=0, column=0, columnspan=2, sticky="w")
-        d_stat = ttk.Label(o1, text="", wraplength=300, justify="left")
-        d_stat.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=(8, 0))
-        o2 = ttk.LabelFrame(fr, text=" Option 2: your own Wii key ", padding=10)
-        o2.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        ttk.Label(o2, justify="left", wraplength=450, text="Choose the file that holds your key, or paste the key "
-                  "(32 letters and numbers). Game Format Converter Enhanced contains no keys and never downloads them.").grid(row=0, column=0, columnspan=3, sticky="w")
-        k_stat = ttk.Label(o2, text="", wraplength=300, justify="left")
-        k_stat.grid(row=1, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=(8, 0))
-        pasted = tk.StringVar()
-        ttk.Label(o2, text="Or paste the key here:").grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
-        ttk.Entry(o2, textvariable=pasted, width=38).grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        ttk.Label(fr, justify="left", wraplength=470, style="Muted.TLabel", text="Without either, a Wii disc can still become an ISO, "
-                  "GCZ or CISO. GameCube and Wii U discs and every other format never need any of this.").grid(
-            row=3, column=0, sticky="w", pady=(10, 0))
-
-        def refresh():
-            d_stat.config(text=f"✓ Found: {WII_TOOL[0]}" if WII_TOOL[0] else "Not set yet")
-            k_stat.config(text="✓ A key is set" if WII_KEYS[0] else "Not set yet")
-            self.wii_status.config(text=self.wii_status_text())
-
-        def find_dolphin():
-            nt = os.name == "nt"
-            p = filedialog.askopenfilename(parent=w, title="Find Dolphin: choose Dolphin.exe (or DolphinTool.exe)" if nt else "Find Dolphin: choose dolphin-tool (or dolphin-emu)",
-                                           filetypes=[("Dolphin", "Dolphin.exe DolphinTool.exe"), ("All programs", "*.exe")] if nt else [("All files", "*")])
-            if not p:
-                return
-            p = dolphin_tool_beside(p)
-            if p is None:
-                messagebox.showerror(APP_NAME, ("That isn't Dolphin, or this Dolphin has no DolphinTool.exe next to it. "
-                                                "Pick Dolphin.exe from the Dolphin folder (a recent Dolphin download).") if nt else
-                                     ("That isn't Dolphin's dolphin-tool, or there is none next to it. Pick the file called dolphin-tool "
-                                      "(Debian and Ubuntu keep it in /usr/games), or dolphin-emu if dolphin-tool is in the same folder. "
-                                      "A Flatpak or AppImage Dolphin can't be used this way; give your own Wii key instead."), parent=w)
-                return
-            self.v["dolphintool"].set(str(p))
-            self.save_settings()
-            refresh()
-
-        def take_key(data, name=""):
-            keys = parse_wii_keys(data, name)
-            if not keys[0] and not keys[1]:
-                messagebox.showerror(APP_NAME, "No key found there. A key is 32 letters and numbers (0-9 and a-f).", parent=w)
-                return
-            if keys[0]:
-                self.v["wii_common_key"].set(keys[0].hex())
-            if keys[1]:
-                self.v["wii_korean_key"].set(keys[1].hex())
-            self.save_settings()
-            pasted.set("")
-            refresh()
-
-        def choose_key():
-            p = filedialog.askopenfilename(parent=w, title="Choose the file that holds your Wii key",
-                                           filetypes=[("Key files", "*.txt *.key *.bin *.hex"), ("All files", "*.*")])
-            if not p:
-                return
-            try:
-                if Path(p).stat().st_size > 4096:
-                    raise OSError("that file is too big to be a key file")
-                take_key(Path(p).read_bytes(), Path(p).name)
-            except OSError as e:
-                messagebox.showerror(APP_NAME, f"Couldn't read that file: {e}", parent=w)
-
-        ttk.Button(o1, text="Find Dolphin…", style="Accent.TButton", command=find_dolphin).grid(row=1, column=0, sticky="w", pady=(8, 0))
-        ttk.Button(o2, text="Choose key file…", style="Accent.TButton", command=choose_key).grid(row=1, column=0, sticky="w", pady=(8, 0))
-        ttk.Button(o2, text="Use this key", command=lambda: take_key(pasted.get().strip().encode("ascii", "ignore"))).grid(
-            row=3, column=2, padx=(8, 0), pady=(4, 0))
-        bf = ttk.Frame(fr)
-        bf.grid(row=4, column=0, sticky="e", pady=(14, 0))
-        ttk.Button(bf, text="Open the keys folder", command=self.open_keys_folder).pack(side="left", padx=(0, 16))
-        ttk.Button(bf, text="Done", command=w.destroy).pack(side="left")
-        refresh()
-        self.place_dialog(w)
-
-    def wii_warning(self):
-        """At start: say that Wii to RVZ/WIA/WBFS is switched off until Dolphin or a key is set up."""
-        if WII_KEYS[0] or WII_TOOL[0] or self.v["wii_warn_off"].get():
-            return
-        w, fr = self.themed_dialog("Wii keys needed")
-        ttk.Label(fr, justify="left", wraplength=430, text=(
-            "Turning a Wii disc into RVZ, WIA or WBFS needs Dolphin on this PC, or your own Wii key. Neither was found, "
-            "so those conversions are switched off for now.\n\n"
-            "Everything else works without it: GameCube and Wii U discs and every other format, and Wii discs can still "
-            "become ISO, GCZ or CISO.\n\nSet it up now? It takes a moment: just show it where Dolphin is, or give it your key.")
-                  ).grid(row=0, column=0, columnspan=2, sticky="w")
-        dont = tk.BooleanVar(value=False)
-        ttk.Checkbutton(fr, text="Don't show this again", variable=dont).grid(row=1, column=0, sticky="w", pady=(14, 0))
-
-        def close(setup):
-            if dont.get():
-                self.v["wii_warn_off"].set(True)
-                self.save_settings()
-            w.destroy()
-            if setup:
-                self.show_wii_setup()
-        bf = ttk.Frame(fr)
-        bf.grid(row=1, column=1, sticky="e", pady=(14, 0))
-        ttk.Button(bf, text="Not now", command=lambda: close(False)).pack(side="left", padx=4)
-        ttk.Button(bf, text="Set up…", style="Accent.TButton", command=lambda: close(True)).pack(side="left")
-        w.protocol("WM_DELETE_WINDOW", lambda: close(False))
-        self.place_dialog(w)
-
-    def dolphin_convert(self, job, o, t, part, method, scrub=False):
-        """Wii disc -> RVZ/WIA (or a scrubbed ISO) with the user's own DolphinTool.exe, used when there is no Wii key. True on success."""
-        tool = find_dolphintool(o.get("dolphintool", ""))
-        if not tool:
-            job.status, job.result = "Failed (setup needed)", "this needs Dolphin or your Wii key (Settings, Formats, Set up…)"
-            self.post("log", f"{job.path.name}: {job.result}", "err")
-            return False
-        udir = Path(tempfile.mkdtemp(prefix="chdm_dolphin_"))
-        try:
-            cmd = [tool, "convert", "-i", str(job.path), "-o", str(part), "-f", t, "-u", str(udir)]
-            if t == "iso":
-                cmd += ["-s"] if scrub else []
-            else:
-                name = {v: k for k, v in self.RVZ_METHODS.items()}[method]
-                cmd += ["-b", str(o["rvz_chunk"] if t == "rvz" else 0x200000), "-c", name, "-l", str(o["rvz_level"])]
-            self.post("log", "No Wii key, so Dolphin's own tool does the work:", "info")
-            self.post("log", "$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd), "cmd")
-            rc = self.run_proc(cmd, job, "Converting with Dolphin")
-        finally:
-            shutil.rmtree(udir, ignore_errors=True)
-        if self.stop_flag or rc != 0 or not part.exists():
-            job.status = "Stopped" if self.stop_flag else f"Failed (code {rc})"
-            return False
-        return True
-
     # ---- GameCube / Wii discs (Dolphin's formats)
     DISC_EXT = {"iso": ".iso", "rvz": ".rvz", "wia": ".wia", "gcz": ".gcz", "ciso": ".ciso", "wbfs": ".wbfs", "wud": ".wud",
                 "wux": ".wux"}
@@ -18266,7 +17906,11 @@ class App:
         self.post("log", f"\n{job.path.name}  [{job.platform}: {fmt} → {t.upper()}]", "info")
         prog = self.cso_progress(job, "Converting")
         stop = lambda: self.stop_flag  # noqa: E731
-        src = vsrc = tmpiso = None
+        src = None
+        if job.platform == "Wii" and not WII_KEYS[0] and (t in ("rvz", "wia") or (t == "wbfs" and o["wbfs_scrub"])):
+            job.status, job.result = "Failed (setup needed)", "this needs the Wii key: Console setup, Wii, and choose your Dolphin"
+            self.post("log", f"{job.path.name}: {job.result}", "err")
+            return
         try:
             src = open_disc(job.path)
             if t in ("iso", "wud"):
@@ -18277,25 +17921,15 @@ class App:
                 write_gcz(src, part, prog, stop)
             elif t == "ciso":
                 write_ciso(src, part, prog, stop)
-            elif t == "wbfs" and job.platform == "Wii" and o["wbfs_scrub"] and not WII_KEYS[0]:
-                tmpiso = out.with_name(f".{out.stem[:40]}.chdm_scrub.iso")
-                if not self.dolphin_convert(job, o, "iso", tmpiso, 0, scrub=True):
-                    return
-                vsrc = open_disc(tmpiso)
-                write_wbfs(vsrc, part, prog, stop, scrub=False)
             elif t == "wbfs":
                 write_wbfs(src, part, prog, stop, scrub=bool(o["wbfs_scrub"]))
             else:
                 method = self.RVZ_METHODS.get(str(o["rvz_method"]).lower(), 5)
                 if t == "wia" and method == 5:
                     self.post("log", "WIA can't use zstd; using LZMA2 instead.", "info")
-                if job.platform == "Wii" and not WII_KEYS[0]:
-                    if not self.dolphin_convert(job, o, t, part, method):
-                        return
-                else:
-                    write_rvz(src, part, prog, stop, rvz=t == "rvz", method=method, level=o["rvz_level"], chunk=o["rvz_chunk"])
+                write_rvz(src, part, prog, stop, rvz=t == "rvz", method=method, level=o["rvz_level"], chunk=o["rvz_chunk"])
             if o["verify_after"] and t not in ("iso", "wud"):
-                if not verify_disc_file(part, vsrc or src, t, self.cso_progress(job, "Verifying"), stop):
+                if not verify_disc_file(part, src, t, self.cso_progress(job, "Verifying"), stop):
                     job.status, job.result = "Verify failed", "the finished file didn't match the disc it was made from; it was discarded."
                     self.post("log", f"{job.path.name}: {job.result}", "err")
                     return
@@ -18304,7 +17938,7 @@ class App:
             if self.stop_flag:
                 job.status = "Stopped"
             else:
-                job.status, job.result = "Failed (can't convert)", str(e)
+                job.status, job.result = "Failed (setup needed)" if isinstance(e, KeyNeeded) else "Failed (can't convert)", str(e)
                 self.post("log", f"{job.path.name}: {e}", "err")
             return
         except (OSError, struct.error, zlib.error, lzma.LZMAError) as e:
@@ -18312,12 +17946,9 @@ class App:
             self.post("log", f"{job.path.name}: {e}", "err")
             return
         finally:
-            for d in (src, vsrc):
-                if d:
-                    d.close()
-            for f in (part, tmpiso):
-                if f:
-                    f.unlink(missing_ok=True)
+            if src:
+                src.close()
+            part.unlink(missing_ok=True)
         job.out_size = out.stat().st_size
         job.status, job.result = "Done", f"→ {out.name}"
         self.post("log", f"OK  {out}  ({fmt_size(job.size)} → {fmt_size(job.out_size)})", "ok")
@@ -19385,6 +19016,9 @@ class App:
                         self.echo(ev[1], "label")
                 elif kind == "info":
                     self.show_info(ev[1], ev[2])
+                elif kind == "keys":
+                    self.refresh_keys()
+                    self.render_setup_rows()
                 elif kind == "upd_info":
                     self.on_update_info(ev[1], ev[2], ev[3])
                 elif kind == "upd_progress":
@@ -19468,7 +19102,7 @@ examples:
   Game Format Converter Enhanced cli game.chd --to pbp --level 9 -o D:\\psp
   Game Format Converter Enhanced cli D:\\roms --to chd --exists overwrite --log convert.txt
   Game Format Converter Enhanced cli game.chd game2.iso --list
-  Game Format Converter Enhanced cli --keys-from D:\\Downloads\\dolphin-2509-x64.7z
+  Game Format Converter Enhanced cli --setup D:\\Downloads\\dolphin-2509-x64.7z    (Console setup: the keys, taken once)
 
 targets (--list shows which ones a given file can become):
 """ + "\n".join(f"  {k:<11}{v}" for k, v in TARGET_LABELS.items()) + """
@@ -19520,13 +19154,10 @@ def cli_main(argv):
     ap.add_argument("--hunk", metavar="BYTES", help="CHD hunk size")
     ap.add_argument("--threads", type=int, default=0, metavar="N", help="CHD processors (default: all)")
     ap.add_argument("--level", type=int, choices=range(10), metavar="0-9", help="PBP compression (default 6)")
-    ap.add_argument("--wii-key", metavar="HEX", help="your Wii common key (32 hex characters); or put it in the keys folder")
-    ap.add_argument("--rpcs3", metavar="EXE", help="your rpcs3.exe, used to unpack PS3 .pkg packages")
-    ap.add_argument("--pkg-key", metavar="HEX", help="your own PS3 package key (32 hex characters), used to unpack .pkg packages when there is no RPCS3")
     ap.add_argument("--switch-keys", metavar="FILE", help="your own prod.keys, used to turn Switch NSP files that have tickets into XCI, and to unpack Switch games (NUP, game folder)")
-    ap.add_argument("--dolphintool", metavar="EXE", help="your DolphinTool.exe, used for Wii RVZ/WIA when there is no key")
-    ap.add_argument("--keys-from", metavar="PATH", action="append", help="take the keys from your own emulator release (its folder, program file, "
-                    ".zip, .7z, AppImage or .dmg) and keep them in the keys folder; nothing is run (can be given more than once)")
+    ap.add_argument("--setup", "--keys-from", dest="keys_from", metavar="PATH", action="append",
+                    help="Console setup: take the keys from your own emulator release (Dolphin, RPCS3, Vita3K, shadPS4 0.7.0 or older; its folder, "
+                         "program file, .zip, .7z, AppImage or .dmg) and keep them in the keys folder; nothing is run (can be given more than once)")
     ap.add_argument("--rvz-method", choices=("zstd", "lzma", "lzma2", "bzip2", "none"), help="RVZ/WIA compression (default zstd)")
     ap.add_argument("--rvz-level", type=int, choices=range(1, 10), metavar="1-9", help="RVZ/WIA compression level (default 5)")
     ap.add_argument("--rvz-block", type=int, metavar="KIB", help="RVZ block size in KiB, 32 to 2048 (default 128)")
@@ -19542,6 +19173,15 @@ def cli_main(argv):
     ap.add_argument("--log", metavar="FILE", help="also write the full log to this file")
     ap.add_argument("-v", "--verbose", action="store_true", help="show the full log, including chdman's output")
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VER}")
+    gone = {"--dolphintool": "Dolphin is no longer run: its keys are taken from it once with --setup <your Dolphin's folder, program or download>",
+            "--rpcs3": "RPCS3 is no longer run: its keys are taken from it once with --setup <your RPCS3's folder, program or download>",
+            "--wii-key": "keys are no longer given by hand: take them from your own Dolphin once with --setup <its folder, program or download>",
+            "--pkg-key": "keys are no longer given by hand: take them from your own RPCS3 once with --setup <its folder, program or download>"}
+    for arg in argv:
+        flag = arg.split("=", 1)[0]
+        if flag in gone:
+            print(f"{flag} was removed: {gone[flag]}.")
+            return 2
     a = ap.parse_args(argv)
     for src in a.keys_from or []:                          # keys from the user's own emulator: found, checked, kept; the emulator is never run
         try:
@@ -19583,7 +19223,7 @@ def cli_main(argv):
     code = 1
     try:
         for k, d in DEFAULTS.items():                    # only the machine's own paths come from the saved settings
-            if k in app.v and k not in ("base_pbp", "art_dir", "dolphintool", "rpcs3", "pkg_key", "switch_keys", "wii_common_key", "wii_korean_key"):
+            if k in app.v and k not in ("base_pbp", "art_dir", "switch_keys", "switch_keys_from"):
                 app.v[k].set(d)
         v = app.v
         if a.output:
@@ -19603,14 +19243,6 @@ def cli_main(argv):
         v["threads"].set(a.threads)
         if a.level is not None:
             v["pbp_level"].set(a.level)
-        if a.wii_key:
-            v["wii_common_key"].set(a.wii_key)
-        if a.dolphintool:
-            v["dolphintool"].set(a.dolphintool)
-        if a.rpcs3:
-            v["rpcs3"].set(a.rpcs3)
-        if a.pkg_key:
-            v["pkg_key"].set(a.pkg_key)
         if a.switch_keys:
             try:
                 ks = parse_switch_keys(Path(a.switch_keys).read_bytes())
@@ -19674,8 +19306,7 @@ def cli_main(argv):
         for j in app.jobs:
             ok = [k for k, _ in j.available_targets()]
             if a.to and a.to not in ok:
-                hint = ("; RVZ, WIA and WBFS from a Wii disc need your Wii key (--keys-from your Dolphin, --wii-key, or the keys folder) or "
-                        "DolphinTool.exe (--dolphintool)"
+                hint = ("; RVZ, WIA and WBFS from a Wii disc need the Wii key: take it once from your own Dolphin with --setup PATH"
                         if j.platform == "Wii" and a.to in ("rvz", "wia", "wbfs") else "")
                 say(f"FAIL {j.path.name}: can't become '{a.to}' (it can become: {', '.join(ok) or 'nothing'}){hint}")
                 bad += 1
