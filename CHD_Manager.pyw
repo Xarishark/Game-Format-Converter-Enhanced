@@ -12555,9 +12555,10 @@ SETUP_ROWS = (                      # one entry per row of the Console setup win
          url="https://rpcs3.net/download", keys=("ps3_pkg",)),
     dict(id="psp", name="PSP packages", what="PSP .pkg packages", source="your RPCS3", pick="release", url="https://rpcs3.net/download",
          keys=("psp_pkg",)),
-    dict(id="vita", name="PS Vita packages", what="PS Vita .pkg packages", source="your RPCS3 or Vita3K", pick="release",
+    dict(id="vita", name="PS Vita packages", what="PS Vita .pkg packages (games, patches, DLC)", source="your RPCS3 or Vita3K", pick="release",
          url="https://vita3k.org/", keys=("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
-         note="Encrypted PSN packages will also need each game's own licence; that part isn't built yet.", note_always=True),
+         list=dict(setting="vita_licences", button="Licence list…", describe=licence_list_line, what="licence list",
+                   kinds=("Licence lists", "*.tsv *.txt *.zrif *.csv *.rif *.bin"))),
     dict(id="ps4", name="PS4 fake packages", what="PS4 fake packages (fPKG) to a game folder or ZAR",
          source="your shadPS4 0.7.0 or older, or the ShadPs4Plus PkgExtractor", pick="release",
          url="https://github.com/shadps4-emu/shadPS4/releases/tag/v.0.7.0", keys=tuple(RSA_KEY_INFO),
@@ -12565,7 +12566,8 @@ SETUP_ROWS = (                      # one entry per row of the Console setup win
     dict(id="switch", name="Switch", what="NSP and XCI with a ticket, NUP and game folders", source="your own prod.keys file (or the folder or .zip it is in; you can drop it here)", pick="keys_file",
          url="", keys=()),
 )
-# (keys: every key the row's Remove forgets, optional ones included; what the row needs before it is ready is CONSOLE_KEYS, or console_ready)
+# (keys: every key the row's Remove forgets, optional ones included; what the row needs before it is ready is CONSOLE_KEYS, or console_ready;
+# list: a file or folder the row also looks in (only its path is kept, in the setting named), with its own button and a line saying what it holds)
 SETUP_NONE = ("GameCube, Wii U, 3DS, Xbox, Xbox 360, PS1, PS2, PSP discs, PS3 discs and folders, PS4 and PS Vita folders, "
               "and every other format.")
 
@@ -13305,7 +13307,7 @@ DEFAULTS = {
     "exists": "Skip", "verify_after": True, "delete_src": False, "delete_forever": False, "auto_cue": True, "make_m3u": True, "space_check": True, "ps3_split": False, "ps3_update": False, "psp_drop_update": False,
     "extract_subfolder": False,
     "out_mode": "same", "out_dir": "", "keep_structure": False, "last_dir": "", "geometry": "",
-    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "switch_keys": "", "setup_help_off": False, "switch_keys_from": "", "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
+    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "switch_keys": "", "setup_help_off": False, "switch_keys_from": "", "vita_licences": "", "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
 }
 
 
@@ -14423,6 +14425,9 @@ class App:
                 buttons = [("Change…", pick, False), ("Remove", lambda b, c=cid: self.setup_remove(c), False)]
             else:
                 buttons = [("Set up…", pick, True)]
+            if row.get("list"):
+                lines.append(row["list"]["describe"](self.v[row["list"]["setting"]].get().strip()))
+                buttons.append((row["list"]["button"], lambda b, c=cid: self.setup_list_menu(c, b), False))
             btns += self.setup_card(i, row["name"], state, lines, buttons, None if ready else row["url"] or None, cid)
         self.setup_card(len(SETUP_ROWS), "Everything else", "none", ["No setup is needed for " + SETUP_NONE])
         for b in btns:
@@ -14449,6 +14454,43 @@ class App:
         m.add_command(label="Choose folder…", command=lambda: self.setup_choose("folder", cid))
         m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
 
+    def setup_list_menu(self, cid, btn):
+        """A row's list button (PS Vita: Licence list…): choose a file or a folder, or stop using the one chosen."""
+        lst = setup_row(cid)["list"]
+        w = getattr(self, "setup_win", None)
+
+        def choose(kind):
+            if kind == "folder":
+                p = filedialog.askdirectory(parent=w, title=f"Choose the folder of your {lst['what']}")
+            else:
+                p = filedialog.askopenfilename(parent=w, title=f"Choose your {lst['what']}", filetypes=[lst["kinds"], ("All files", "*")])
+            if p:
+                self.setup_set_list(cid, p)
+        m = tk.Menu(w, tearoff=0)
+        m.add_command(label="Choose file…", command=lambda: choose("file"))
+        m.add_command(label="Choose folder…", command=lambda: choose("folder"))
+        if self.v[lst["setting"]].get().strip():
+            m.add_command(label=f"Stop using this {lst['what']}", command=lambda: self.setup_set_list(cid, ""))
+        m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+
+    def setup_set_list(self, cid, path):
+        """Keep the path of a row's list (only the path is saved), say what it holds, and look again at the items it may help."""
+        lst = setup_row(cid)["list"]
+        path = str(Path(path).resolve()) if path else ""
+        self.v[lst["setting"]].set(path)
+        self.save_settings()
+        self.refresh_keys()
+        if not path:
+            self.setup_say(f"The {lst['what']} is no longer used.", "info")
+        else:
+            n = len(licence_index(path))
+            self.setup_say(f"{setup_name(cid)}: {lst['describe'](path)}" + ("" if n else " Nothing usable was found in it."), "ok" if n else "warn")
+        for j in getattr(self, "jobs", []):
+            if j.container == "vitapkg" and not j.status.startswith("Done") and not self.running:
+                vita_licence_status(j)
+                self.refresh_job(j)
+        self.render_setup_rows()
+
     def setup_choose(self, kind, cid=None):
         w, row = getattr(self, "setup_win", None), setup_row(cid)
         who = row["source"].replace("your ", "", 1) if row else "your emulator"
@@ -14467,6 +14509,10 @@ class App:
         paths = [str(p) for p in paths if str(p).strip()]
         if wanted is None:                  # dropped: on a console's card it counts as that card's Set up…, elsewhere on the window as for any card
             wanted = self.setup_drop_card()
+            row = setup_row(wanted) if wanted else None
+            if row and row.get("list") and len(paths) == 1 and (Path(paths[0]).suffix.lower() in LICENCE_TEXT + (".rif",)
+                                                               or (Path(paths[0]).is_dir() and licence_index(paths[0]))):
+                return self.setup_set_list(wanted, paths[0])     # a licence list dropped on its card
         # Switch keys: a prod.keys itself, or a folder or .zip that holds one (as keys packs and Ryujinx's portable folder do). On the
         # Switch card anything dropped is looked through for one; elsewhere only what holds a prod.keys goes this way.
         keys = [p for p in paths if (wanted == "switch" or find_prod_keys(p, quick=True)) and find_prod_keys(p)]
@@ -18516,6 +18562,7 @@ class App:
         """Read the keys again (key store, keys folder, the Switch keys in the settings) and update what the list offers."""
         apply_stored_keys()
         SWITCH_KEYS[0] = parse_switch_keys(self.v["switch_keys"].get())
+        VITA_LICENCES[0] = self.v["vita_licences"].get().strip()
         WII_SCRUB[0] = bool(self.v["wbfs_scrub"].get())
         for j in getattr(self, "jobs", []):
             if j.container == "disc" and not j.status.startswith("Done") and j.target not in [k for k, _ in j.available_targets()]:
@@ -19822,6 +19869,8 @@ def cli_main(argv):
     ap.add_argument("--threads", type=int, default=0, metavar="N", help="CHD processors (default: all)")
     ap.add_argument("--level", type=int, choices=range(10), metavar="0-9", help="PBP compression (default 6)")
     ap.add_argument("--switch-keys", metavar="FILE", help="your own prod.keys, used to turn Switch NSP files that have tickets into XCI, and to unpack Switch games (NUP, game folder)")
+    ap.add_argument("--licences", metavar="PATH", help="PS Vita packages: a licence list (a NoPayStation .tsv, a text file of zRIFs, or a folder "
+                    "of work.bin/.rif files) to look in, besides the licences next to each package (default: the one chosen in Console setup)")
     ap.add_argument("--setup", "--keys-from", dest="keys_from", metavar="PATH", action="append",
                     help="Console setup: take the keys from your own emulator release (Dolphin, RPCS3, Vita3K, shadPS4 0.7.0 or older; its folder, "
                          "program file, .zip, .7z, AppImage or .dmg) and keep them in the keys folder; nothing is run (can be given more than once)")
@@ -19890,7 +19939,7 @@ def cli_main(argv):
     code = 1
     try:
         for k, d in DEFAULTS.items():                    # only the machine's own paths come from the saved settings
-            if k in app.v and k not in ("base_pbp", "art_dir", "switch_keys", "switch_keys_from"):
+            if k in app.v and k not in ("base_pbp", "art_dir", "switch_keys", "switch_keys_from", "vita_licences"):
                 app.v[k].set(d)
         v = app.v
         if a.output:
@@ -19920,6 +19969,9 @@ def cli_main(argv):
                 print(f"{a.switch_keys} doesn't look like a prod.keys file")
                 return 1
             v["switch_keys"].set(switch_keys_text(ks))
+        if a.licences:
+            v["vita_licences"].set(str(Path(a.licences).resolve()))
+            app.refresh_keys()
         if a.rvz_method:
             v["rvz_method"].set(a.rvz_method)
         if a.rvz_level:
