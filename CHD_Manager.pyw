@@ -13769,7 +13769,7 @@ class SevenZip:
 # which only unpacks; a .dmg is attached read-only by macOS's hdiutil and detached again.)
 EMU_PROGRAMS = {                    # the program files of the emulators keys can come from (lower case); others are only read when none of these is there
     "dolphintool.exe", "dolphin.exe", "dolphin-tool", "dolphin-emu-tool", "dolphintool", "dolphin-emu", "dolphin-emu-nogui", "dolphin",
-    "rpcs3.exe", "rpcs3", "vita3k.exe", "vita3k", "shadps4.exe", "shadps4", "pkg_extractor.exe", "pkg_extractor",
+    "rpcs3.exe", "rpcs3", "vita3k.exe", "vita3k", "shadps4.exe", "shadps4", "pkg_extractor.exe", "pkg_extractor", "sharpemu.exe", "sharpemu",
     "ppssppwindows64.exe", "ppssppwindows.exe", "ppssppwindowsarm64.exe", "ppssppsdl", "ppssppqt", "ppsspp"}
 EMU_SMALL_FIRST = ("dolphintool", "dolphin-tool", "dolphin-emu-tool", "pkg_extractor")     # small tools that hold the same keys as their big programs
 EMU_NESTED = (".appimage", ".dmg", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar", ".zip", ".7z")   # a release packed inside a release (macOS shadPS4: a .tar.gz in a .zip)
@@ -14182,6 +14182,8 @@ def find_keys_in_program(d, want=None, stopped=None, loose=()):
                         found[k] = bytes(mv[o:o + 256])
         if stopped and stopped():
             raise UnpackError("stopped")
+    if any(k not in found for k in by_mod.values()):
+        found.update(_dotnet_rsa_keys(d, {h: k for h, k in by_mod.items() if k not in found}))
     left = {h: k for h, k in by_hash.items() if k not in found}
     if left:
         for lo, hi, code in secs:
@@ -14201,6 +14203,98 @@ def find_keys_in_program(d, want=None, stopped=None, loose=()):
             if (o & 0xFFFFF) == 0 and stopped and stopped():
                 raise UnpackError("stopped")
     return found
+
+
+# ---- .NET programs (SharpEmu): a C# program keeps an RSA key as two hex strings, its modulus and its private exponent, in UTF-16 among its
+# assembly's strings, and a single-file release packs its assemblies (most of them deflate-compressed) into the program file after a bundle
+# header that the program finds by a fixed 32-byte signature. Each assembly is unpacked in memory and searched; a 512-digit string whose bytes
+# have a known modulus's fingerprint is that modulus, one with a known private exponent's fingerprint is its exponent, and the two primes
+# (what the key store keeps) are worked out from them.
+_DOTNET_BUNDLE = bytes.fromhex("8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae")
+_HEX_UTF16 = re.compile(rb"(?:[0-9A-Fa-f]\x00){512}(?![0-9A-Fa-f]\x00)")
+
+
+def _dotnet_assemblies(d):
+    """The program's own bytes, then each assembly packed into it when it is a .NET single-file bundle (unpacked when compressed)."""
+    yield d
+    i = d.find(_DOTNET_BUNDLE)
+    if i < 8:
+        return
+    try:
+        hdr, = struct.unpack_from("<q", d, i - 8)
+        major, _minor, count = struct.unpack_from("<IIi", d, hdr)
+        p = hdr + 12
+
+        def text(p):
+            n = sh = 0
+            while True:
+                b = d[p]
+                p += 1
+                n |= (b & 0x7F) << sh
+                sh += 7
+                if not b & 0x80:
+                    return bytes(d[p:p + n]).decode("utf-8", "replace"), p + n
+        _bid, p = text(p)
+        if major >= 2:
+            p += 40                                     # where the .deps.json and .runtimeconfig.json are, and flags
+        for _ in range(min(count, 100000)):
+            off, size = struct.unpack_from("<qq", d, p)
+            p += 16
+            comp = 0
+            if major >= 6:
+                comp, = struct.unpack_from("<q", d, p)
+                p += 8
+            typ = d[p]
+            name, p = text(p + 1)
+            if typ != 1 or not name.lower().endswith(".dll"):       # 1: an assembly
+                continue
+            raw = bytes(d[off:off + (comp or size)])
+            yield zlib.decompress(raw, -15) if comp else raw
+    except (struct.error, IndexError, zlib.error):
+        return
+
+
+def _rsa_primes(n, d, e=65537):
+    """The two primes of an RSA key from its modulus and private exponent (big first), or None."""
+    import math
+    k = d * e - 1
+    t = (k & -k).bit_length() - 1
+    r = k >> t
+    for g in range(2, 200):
+        x = pow(g, r, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(t):
+            y = pow(x, 2, n)
+            if y == 1:
+                p = math.gcd(x - 1, n)
+                return (max(p, n // p), min(p, n // p)) if 1 < p < n and n % p == 0 else None
+            if y == n - 1:
+                break
+            x = y
+    return None
+
+
+def _dotnet_rsa_keys(d, by_mod):
+    """{name: the two primes, 128 bytes each} of the known RSA keys a .NET program holds as hex strings."""
+    by_exp = {bytes.fromhex(RSA_KEY_INFO[k][3]): k for k in by_mod.values()}
+    mods, exps = {}, {}
+    for blob in _dotnet_assemblies(d):
+        for m in _HEX_UTF16.finditer(blob):
+            v = bytes.fromhex(m.group().decode("utf-16-le"))
+            h = hashlib.sha256(v).digest()
+            if h in by_mod:
+                mods[by_mod[h]] = int.from_bytes(v, "big")
+            elif h in by_exp:
+                exps[by_exp[h]] = int.from_bytes(v, "big")
+        if all(k in mods and k in exps for k in by_mod.values()):
+            break
+    out = {}
+    for k in mods:
+        pq = _rsa_primes(mods[k], exps[k]) if k in exps else None
+        if pq and pq[0].bit_length() <= 1024 and pq[1].bit_length() <= 1024:
+            out[k] = pq[0].to_bytes(128, "big") + pq[1].to_bytes(128, "big")
+    return out
 
 
 def harvest_keys(path, progress=None, stopped=None, log=None):
