@@ -13757,7 +13757,7 @@ class App:
         if not self.silent:
             try:
                 if self.add_drop_target(w, self.setup_dropped):
-                    drop_lab.config(text="You can also drop an emulator release, or your prod.keys, onto this window.")
+                    drop_lab.config(text="You can also drop an emulator release, or your prod.keys, onto a console's card (or anywhere on this window).")
             except Exception as e:  # noqa: BLE001  (without dropping, each row's own button still works)
                 file_log(f"Console setup: drag and drop unavailable: {e}", "warn")
         if not drop_lab.cget("text"):
@@ -13800,9 +13800,11 @@ class App:
         cv.create_text(x0 + icon + 6, h / 2, text=text, anchor="w", fill=col, font=fnt)
         return cv
 
-    def setup_card(self, row, title, state, lines, buttons=(), link=None):
-        """One card of the Console setup window: name and badge on top, muted lines under them, the row's buttons on the right."""
+    def setup_card(self, row, title, state, lines, buttons=(), link=None, cid=None):
+        """One card of the Console setup window: name and badge on top, muted lines under them, the row's buttons on the right. cid: the
+        console the card is for, so a release dropped on it is taken as that card's Set up… (setup_drop_card)."""
         card = ttk.Frame(self._setup_rows, style="Card.TFrame", padding=(14, 10))
+        card._setup_cid = cid
         card.grid(row=row, column=0, sticky="ew", pady=(0, 8))
         card.columnconfigure(0, weight=1)
         top = ttk.Frame(card, style="CardInner.TFrame", padding=0)
@@ -13868,7 +13870,7 @@ class App:
                 buttons = [("Change…", pick, False), ("Remove", lambda b, c=cid: self.setup_remove(c), False)]
             else:
                 buttons = [("Set up…", pick, True)]
-            btns += self.setup_card(i, row["name"], state, lines, buttons, None if ready else row["url"] or None)
+            btns += self.setup_card(i, row["name"], state, lines, buttons, None if ready else row["url"] or None, cid)
         self.setup_card(len(SETUP_ROWS), "Everything else", "none", ["No setup is needed for " + SETUP_NONE])
         for b in btns:
             b.state(["disabled"] if busy else ["!disabled"])
@@ -13910,12 +13912,27 @@ class App:
         """Files or folders dropped onto the Console setup window, or chosen from a row: a prod.keys sets up the Switch, anything else is
         searched for keys (wanted: the row it was chosen from, so the report can say whether that row got its keys)."""
         paths = [str(p) for p in paths if str(p).strip()]
+        if wanted is None:                  # dropped: on a console's card it counts as that card's Set up…, elsewhere on the window as for any card
+            wanted = self.setup_drop_card()
         keys = [p for p in paths if Path(p).suffix.lower() == ".keys" and Path(p).is_file()]
         if keys:
             self.setup_switch_file(keys[0])
         rest = [p for p in paths if p not in keys]
         if rest:
             self.setup_harvest(rest, self._setup_status.cget("text") if keys else "", wanted)
+
+    def setup_drop_card(self):
+        """The console of the card under the mouse pointer (where a drop just landed) -> its id, or None off the cards. Read when the drop
+        arrives, while the pointer is still where the files were let go."""
+        try:
+            w = self.root.winfo_containing(*self.root.winfo_pointerxy())
+        except (tk.TclError, KeyError):
+            return None
+        while w is not None:
+            if hasattr(w, "_setup_cid"):
+                return w._setup_cid
+            w = w.master
+        return None
 
     def setup_switch_file(self, path=None):
         if path is None:
