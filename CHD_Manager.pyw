@@ -10663,6 +10663,547 @@ def write_zar(out_path, entries, read, progress=lambda x: None, stopped=lambda: 
     progress(1.0)
 
 
+# --------------------------------------------------------------------------- keys from the user's own emulator
+# Some conversions need a console's keys (the Wii's common key, the PS3 package key, ...). This program contains none of them and never downloads
+# them, nor any emulator. Instead the user points it once at an emulator release they already have (its folder, its program file, or the .zip,
+# .7z, AppImage or .dmg it came in): the program files are read as data (never run), the known keys are found in them, each is checked against
+# a SHA-256 fingerprint kept below (only fingerprints are in this file, never key bytes), and the ones that match go into the user's key store.
+# ---- reading .7z archives (enough for emulator releases): the header (also when it is itself packed), folders whose coders are LZMA, LZMA2,
+# BCJ (x86), BCJ2 or plain copy, solid folders holding many files, and the CRC of every file. Only the files asked for are written out; the
+# files before them in a solid folder are decoded and thrown away, since a solid folder can only be read from its start. The layout follows
+# 7-Zip's own 7zFormat.txt; LZMA, LZMA2 and BCJ are done by Python's lzma module (liblzma), and BCJ2 is decoded here, after 7-Zip's Bcj2.c.
+# Password-protected archives and the rarer coders (PPMd, BZip2 inside 7z, ARM filters, Delta) are refused with a plain sentence.
+SZ_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
+SZ_COPY, SZ_LZMA, SZ_LZMA2, SZ_BCJ, SZ_BCJ2, SZ_AES = b"\x00", b"\x03\x01\x01", b"\x21", b"\x03\x03\x01\x03", b"\x03\x03\x01\x1b", b"\x06\xf1\x07\x01"
+_BCJ2_JUMP = re.compile(rb"[\xe8\xe9]|\x0f[\x80-\x8f]")     # where the next CALL (E8), JMP (E9) or conditional jump (0F 80..8F) may be
+
+
+class SevenZipError(UnpackError):
+    """A .7z archive this reader can't open (damaged, password-protected, or packed with a coder it doesn't know)."""
+
+
+class _SzBuf:
+    """A cursor over the bytes of a 7z header."""
+
+    def __init__(self, data):
+        self.d, self.p = data, 0
+
+    def byte(self):
+        if self.p >= len(self.d):
+            raise SevenZipError("the archive's list of files is cut short")
+        self.p += 1
+        return self.d[self.p - 1]
+
+    def take(self, n):
+        if self.p + n > len(self.d):
+            raise SevenZipError("the archive's list of files is cut short")
+        self.p += n
+        return self.d[self.p - n:self.p]
+
+    def num(self):
+        """7z's variable-length number: the high bits of the first byte say how many more bytes follow (little-endian)."""
+        first, mask, val = self.byte(), 0x80, 0
+        for i in range(8):
+            if not first & mask:
+                return val | ((first & (mask - 1)) << (8 * i))
+            val |= self.byte() << (8 * i)
+            mask >>= 1
+        return val
+
+    def u32(self):
+        return struct.unpack("<I", self.take(4))[0]
+
+    def bits(self, n):
+        out, b, mask = [], 0, 0
+        for _ in range(n):
+            if not mask:
+                b, mask = self.byte(), 0x80
+            out.append(bool(b & mask))
+            mask >>= 1
+        return out
+
+    def defined(self, n):
+        return [True] * n if self.byte() else self.bits(n)
+
+
+def _sz_folder(b):
+    coders = []
+    for _ in range(b.num()):
+        flags = b.byte()
+        if flags & 0x80:
+            raise SevenZipError("the archive uses an old 7-Zip feature (alternative coders) this reader doesn't know")
+        cid = bytes(b.take(flags & 0x0F))
+        nin, nout = (b.num(), b.num()) if flags & 0x10 else (1, 1)
+        props = bytes(b.take(b.num())) if flags & 0x20 else b""
+        coders.append({"id": cid, "nin": nin, "nout": nout, "props": props})
+    tin, tout = sum(c["nin"] for c in coders), sum(c["nout"] for c in coders)
+    pairs = [(b.num(), b.num()) for _ in range(tout - 1)]          # (the in stream, the out stream that feeds it)
+    if tin - len(pairs) == 1:
+        bound = {i for i, _ in pairs}
+        packed = [i for i in range(tin) if i not in bound][:1]
+    else:
+        packed = [b.num() for _ in range(tin - len(pairs))]
+    return {"coders": coders, "pairs": pairs, "packed": packed, "sizes": [], "crc": None}
+
+
+def _sz_main_out(f):
+    """The folder's own result: the one out stream no other coder takes in."""
+    used = {o for _, o in f["pairs"]}
+    return next(i for i in range(sum(c["nout"] for c in f["coders"])) if i not in used)
+
+
+def _sz_streams(b):
+    st = {"pack_pos": 0, "pack_sizes": [], "folders": [], "nums": None, "sizes": None, "crcs": None}
+    while True:
+        t = b.num()
+        if t == 0:
+            break
+        if t == 0x06:                                               # where the packed streams are, and their sizes
+            st["pack_pos"] = b.num()
+            n = b.num()
+            st["pack_sizes"] = [0] * n
+            while (t2 := b.num()) != 0:
+                if t2 == 0x09:
+                    st["pack_sizes"] = [b.num() for _ in range(n)]
+                elif t2 == 0x0A:
+                    for d in b.defined(n):
+                        if d:
+                            b.u32()
+                else:
+                    raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+        elif t == 0x07:                                             # the folders: which coders, how they connect, and the sizes they give
+            if b.num() != 0x0B:
+                raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+            n = b.num()
+            if b.byte():
+                raise SevenZipError("the archive keeps its folder list elsewhere, which this reader doesn't support")
+            st["folders"] = [_sz_folder(b) for _ in range(n)]
+            if b.num() != 0x0C:
+                raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+            for f in st["folders"]:
+                f["sizes"] = [b.num() for _ in range(sum(c["nout"] for c in f["coders"]))]
+            while (t2 := b.num()) != 0:
+                if t2 == 0x0A:
+                    for f, d in zip(st["folders"], b.defined(n)):
+                        f["crc"] = b.u32() if d else None
+                else:
+                    raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+        elif t == 0x08:                                             # how each folder splits into files
+            folders = st["folders"]
+            nums = [1] * len(folders)
+            t2 = b.num()
+            if t2 == 0x0D:
+                nums = [b.num() for _ in folders]
+                t2 = b.num()
+            sizes = []
+            for f, k in zip(folders, nums):
+                if not k:
+                    continue
+                total, s = f["sizes"][_sz_main_out(f)], 0
+                if t2 == 0x09:
+                    for _ in range(k - 1):
+                        x = b.num()
+                        sizes.append(x)
+                        s += x
+                elif k > 1:
+                    raise SevenZipError("the archive doesn't give the sizes of the files in a folder")
+                sizes.append(total - s)
+            if t2 == 0x09:
+                t2 = b.num()
+            unknown = sum(k for f, k in zip(folders, nums) if not (k == 1 and f["crc"] is not None))
+            crcs = None
+            while t2 != 0:
+                if t2 == 0x0A:
+                    vals = iter([b.u32() if d else None for d in b.defined(unknown)])
+                    crcs = []
+                    for f, k in zip(folders, nums):
+                        crcs += [f["crc"]] if k == 1 and f["crc"] is not None else [next(vals) for _ in range(k)]
+                else:
+                    b.take(b.num())
+                t2 = b.num()
+            st["nums"], st["sizes"], st["crcs"] = nums, sizes, crcs
+        else:
+            raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+    if st["nums"] is None:                                          # no split given: each folder is one file
+        st["nums"] = [1] * len(st["folders"])
+        st["sizes"] = [f["sizes"][_sz_main_out(f)] for f in st["folders"]]
+    if st["crcs"] is None:
+        st["crcs"] = [f["crc"] if k == 1 else None for f, k in zip(st["folders"], st["nums"]) for _ in range(k)]
+    return st
+
+
+class _SzPack:
+    """One packed stream inside the archive file (several can be read in turn; each remembers where it is)."""
+
+    def __init__(self, f, off, size):
+        self.f, self.pos, self.left = f, off, size
+
+    def read(self, n):
+        n = min(n, self.left)
+        if n <= 0:
+            return b""
+        self.f.seek(self.pos)
+        d = self.f.read(n)
+        if len(d) != n:
+            raise SevenZipError("the archive is cut short")
+        self.pos += n
+        self.left -= n
+        return d
+
+
+class _SzLzma:
+    """LZMA or LZMA2 (with BCJ x86 in front when the folder has it), through Python's lzma module."""
+
+    def __init__(self, src, filters, size):
+        self.src, self.left, self.dec = src, size, lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=filters)
+
+    def read(self, n):
+        n = min(n, self.left)
+        out = bytearray()
+        while len(out) < n:
+            chunk = b""
+            if self.dec.needs_input:
+                chunk = self.src.read(1 << 20)
+                if not chunk:
+                    raise SevenZipError("the archive is damaged (a packed stream ends too early)")
+            try:
+                out += self.dec.decompress(chunk, n - len(out))
+            except lzma.LZMAError as e:
+                raise SevenZipError(f"the archive is damaged ({e})") from e
+            if self.dec.eof and len(out) < n:
+                raise SevenZipError("the archive is damaged (a packed stream ends too early)")
+        self.left -= len(out)
+        return bytes(out)
+
+
+class _SzCopy:
+    def __init__(self, src, size):
+        self.src, self.left = src, size
+
+    def read(self, n):
+        d = self.src.read(min(n, self.left))
+        self.left -= len(d)
+        return d
+
+
+def _sz_read_all(r, size):
+    out = bytearray()
+    while len(out) < size:
+        d = r.read(min(size - len(out), 1 << 22))
+        if not d:
+            raise SevenZipError("the archive is damaged (a stream ends too early)")
+        out += d
+    return bytes(out)
+
+
+class _SzBcj2:
+    """BCJ2: x86 code with the targets of its CALL and JMP instructions taken out into two streams of their own (they pack better there), and a
+    small range-coded stream saying, for each E8 / E9 / 0F 8x byte, whether the 4 bytes after it were taken out. Decoding puts them back as
+    relative addresses. Written after 7-Zip's Bcj2.c (public domain). The main stream is read in large pieces and searched for the next
+    such byte with a regular expression, so Python only looks at the few bytes that can be jumps."""
+
+    def __init__(self, main, call, jump, rc, call_size, jump_size, rc_size, size):
+        self.main, self.left = main, size
+        self.call, self.jump = _sz_read_all(call, call_size), _sz_read_all(jump, jump_size)
+        self.rc = _sz_read_all(rc, rc_size) + bytes(8)
+        self.cp = self.jp = 0
+        self.code, self.rng, self.rp = int.from_bytes(self.rc[:5], "big"), 0xFFFFFFFF, 5
+        self.probs = [1024] * 258
+        self.prev, self.done, self.buf = 0, 0, b""
+
+    def _more(self):
+        m = self.main.read(1 << 20)
+        if not m:
+            raise SevenZipError("the archive is damaged (a BCJ2 stream ends too early)")
+        out, i, n, prev = bytearray(), 0, len(m), self.prev
+        probs, rc = self.probs, self.rc
+        rng, code, rp = self.rng, self.code, self.rp
+        limit = self.left - len(self.buf)                         # bytes this stream still has to give
+        while i < n:
+            b = m[i]
+            if (b & 0xFE) == 0xE8 or (prev == 0x0F and (b & 0xF0) == 0x80):
+                j = i
+            else:
+                hit = _BCJ2_JUMP.search(m, i)
+                if not hit:
+                    out += m[i:]
+                    prev = m[-1]
+                    break
+                j = hit.end() - 1
+                prev = m[j - 1]
+            out += m[i:j + 1]
+            i = j + 1
+            if len(out) >= limit:                                  # the stream's last byte: nothing more is decoded after it
+                break
+            b = m[j]
+            k = prev if b == 0xE8 else 256 if b == 0xE9 else 257
+            p = probs[k]
+            bound = (rng >> 11) * p
+            if code < bound:
+                rng = bound
+                probs[k] = p + ((2048 - p) >> 5)
+                bit = 0
+            else:
+                rng -= bound
+                code -= bound
+                probs[k] = p - (p >> 5)
+                bit = 1
+            if rng < 0x1000000:
+                rng = (rng << 8) & 0xFFFFFFFF
+                code = ((code << 8) | rc[rp]) & 0xFFFFFFFF
+                rp += 1
+            if not bit:
+                prev = b
+                continue
+            if b == 0xE8:
+                v, self.cp = self.call[self.cp:self.cp + 4], self.cp + 4
+            else:
+                v, self.jp = self.jump[self.jp:self.jp + 4], self.jp + 4
+            if len(v) != 4:
+                raise SevenZipError("the archive is damaged (a BCJ2 stream ends too early)")
+            dest = (int.from_bytes(v, "big") - (self.done + len(self.buf) + len(out) + 4)) & 0xFFFFFFFF
+            out += dest.to_bytes(4, "little")
+            prev = dest >> 24
+        self.prev, self.rng, self.code, self.rp = prev, rng, code, rp
+        self.buf += bytes(out)
+
+    def read(self, n):
+        n = min(n, self.left)
+        while len(self.buf) < n:
+            self._more()
+        d, self.buf = self.buf[:n], self.buf[n:]
+        self.left -= n
+        self.done += n
+        return d
+
+
+def _sz_lzma_filter(c):
+    p = c["props"]
+    if c["id"] == SZ_LZMA:
+        if len(p) < 5:
+            raise SevenZipError("the archive is damaged (LZMA settings)")
+        d = p[0]
+        return {"id": lzma.FILTER_LZMA1, "dict_size": max(4096, struct.unpack("<I", p[1:5])[0]), "lc": d % 9, "lp": d // 9 % 5, "pb": d // 45}
+    if not p or p[0] > 40:
+        raise SevenZipError("the archive is damaged (LZMA2 settings)")
+    return {"id": lzma.FILTER_LZMA2, "dict_size": 0xFFFFFFFF if p[0] == 40 else (2 | (p[0] & 1)) << (p[0] // 2 + 11)}
+
+
+def _sz_folder_reader(f, packs):
+    """A reader for the folder's whole result. packs are the readers of its packed streams, in the folder's order."""
+    coders = f["coders"]
+    first_in, first_out, a, b = [], [], 0, 0
+    for c in coders:
+        first_in.append(a)
+        first_out.append(b)
+        a += c["nin"]
+        b += c["nout"]
+    feed = {i: o for i, o in f["pairs"]}
+
+    def coder_of_out(o):
+        for k, c in enumerate(coders):
+            if first_out[k] <= o < first_out[k] + c["nout"]:
+                if c["nout"] != 1:
+                    raise SevenZipError("the archive uses a coder with several results, which this reader doesn't know")
+                return k
+        raise SevenZipError("the archive is damaged (a folder's coders don't connect)")
+
+    def in_reader(i):
+        if i in f["packed"]:
+            return packs[f["packed"].index(i)], None
+        if i not in feed:
+            raise SevenZipError("the archive is damaged (a folder's coders don't connect)")
+        return out_reader(feed[i]), f["sizes"][feed[i]]
+
+    def out_reader(o):
+        k = coder_of_out(o)
+        c, size = coders[k], f["sizes"][o]
+        cid = c["id"]
+        if cid == SZ_AES:
+            raise SevenZipError("the archive is protected by a password")
+        if cid == SZ_COPY:
+            return _SzCopy(in_reader(first_in[k])[0], size)
+        if cid in (SZ_LZMA, SZ_LZMA2):
+            return _SzLzma(in_reader(first_in[k])[0], [_sz_lzma_filter(c)], size)
+        if cid == SZ_BCJ:
+            i = first_in[k]
+            if i in feed and coders[coder_of_out(feed[i])]["id"] in (SZ_LZMA, SZ_LZMA2):
+                inner = coders[coder_of_out(feed[i])]
+                src = in_reader(first_in[coder_of_out(feed[i])])[0]
+                return _SzLzma(src, [{"id": lzma.FILTER_X86}, _sz_lzma_filter(inner)], size)
+            raise SevenZipError("the archive uses BCJ in a way this reader doesn't know")
+        if cid == SZ_BCJ2 and c["nin"] == 4:
+            ins = [in_reader(first_in[k] + j) for j in range(4)]
+            sizes = [s if s is not None else packs[f["packed"].index(first_in[k] + j)].left for j, (_, s) in enumerate(ins)]
+            return _SzBcj2(ins[0][0], ins[1][0], ins[2][0], ins[3][0], sizes[1], sizes[2], sizes[3], size)
+        raise SevenZipError(f"the archive is packed with a method this reader doesn't know (coder {cid.hex()})")
+
+    return out_reader(_sz_main_out(f))
+
+
+class SevenZip:
+    """A .7z archive: .files is a list of {'name', 'size', 'dir', 'folder', 'start' (offset in the folder's result), 'crc'}. extract() writes
+    chosen files out."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        with open(self.path, "rb") as f:
+            sig = f.read(32)
+            if len(sig) < 32 or sig[:6] != SZ_SIGNATURE:
+                raise SevenZipError("this isn't a 7z archive")
+            if zlib.crc32(sig[12:32]) != struct.unpack("<I", sig[8:12])[0]:
+                raise SevenZipError("the archive is damaged (its start doesn't check out)")
+            off, size, crc = struct.unpack("<QQI", sig[12:32])
+            f.seek(32 + off)
+            head = f.read(size)
+            if len(head) != size:
+                raise SevenZipError("the archive is cut short (it was probably not downloaded to the end)")
+            if zlib.crc32(head) != crc:
+                raise SevenZipError("the archive is damaged (its list of files doesn't check out)")
+            while head[:1] == b"\x17":                          # the list of files is itself packed: unpack it first
+                st = _sz_streams(self._after(head, 1))
+                head = self._folder_bytes(f, st, 0)
+        b = _SzBuf(head)
+        if b.num() != 0x01:
+            raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+        t = b.num()
+        if t == 0x02:                                           # archive properties: nothing here needs them
+            while b.num() != 0:
+                b.take(b.num())
+            t = b.num()
+        if t == 0x03:
+            _sz_streams(b)
+            t = b.num()
+        st = {"pack_pos": 0, "pack_sizes": [], "folders": [], "nums": [], "sizes": [], "crcs": []}
+        if t == 0x04:
+            st = _sz_streams(b)
+            t = b.num()
+        names, empty, empty_file, attrs, n = [], [], [], [], 0
+        if t == 0x05:
+            n = b.num()
+            empty, attrs = [False] * n, [None] * n
+            while (t2 := b.num()) != 0:
+                size = b.num()
+                end = b.p + size
+                if t2 == 0x0E:
+                    empty = b.bits(n)
+                elif t2 == 0x0F:
+                    empty_file = b.bits(sum(empty))
+                elif t2 == 0x11:
+                    if b.byte():
+                        raise SevenZipError("the archive keeps its file names elsewhere, which this reader doesn't support")
+                    names = bytes(b.d[b.p:end]).decode("utf-16-le", "replace").split("\0")[:n]
+                elif t2 == 0x15:
+                    defs = b.defined(n)
+                    if b.byte():
+                        raise SevenZipError("the archive keeps its file details elsewhere, which this reader doesn't support")
+                    attrs = [b.u32() if d else None for d in defs]
+                b.p = end
+        self.st = st
+        self.files = []
+        folder, within, start, si, ei = 0, 0, 0, 0, 0
+        for i in range(n):
+            name = names[i] if i < len(names) else f"file{i}"
+            if empty[i]:
+                is_file = ei < len(empty_file) and empty_file[ei]
+                ei += 1
+                is_dir = not is_file or bool(attrs[i] and attrs[i] & 0x10)
+                self.files.append({"name": name, "size": 0, "dir": is_dir, "folder": None, "start": 0, "crc": None})
+                continue
+            while folder < len(st["nums"]) and within >= st["nums"][folder]:
+                folder, within, start = folder + 1, 0, 0
+            if folder >= len(st["nums"]):
+                raise SevenZipError("the archive is damaged (more files than packed data)")
+            size = st["sizes"][si]
+            self.files.append({"name": name, "size": size, "dir": False, "folder": folder, "start": start, "crc": st["crcs"][si]})
+            start += size
+            within += 1
+            si += 1
+
+    @staticmethod
+    def _after(head, n):
+        b = _SzBuf(head)
+        b.p = n
+        return b
+
+    def _pack_readers(self, f, st, k):
+        first = sum(len(x["packed"]) for x in st["folders"][:k])
+        pos = 32 + st["pack_pos"] + sum(st["pack_sizes"][:first])
+        out = []
+        for s in st["pack_sizes"][first:first + len(st["folders"][k]["packed"])]:
+            out.append(_SzPack(f, pos, s))
+            pos += s
+        return out
+
+    def _folder_bytes(self, f, st, k):
+        fo = st["folders"][k]
+        size = fo["sizes"][_sz_main_out(fo)]
+        data = _sz_read_all(_sz_folder_reader(fo, self._pack_readers(f, st, k)), size)
+        if fo["crc"] is not None and zlib.crc32(data) != fo["crc"]:
+            raise SevenZipError("the archive is damaged (a packed part doesn't check out)")
+        return data
+
+    def extract(self, want, dest, progress=None, stopped=None):
+        """Write the files for which want(name) is true (or whose names are in the list want) under the folder dest, keeping their folders.
+        -> {archive name: Path written}. Every file's CRC is checked; a file that doesn't match is removed and an error is raised."""
+        pick = want if callable(want) else (lambda nm, s=set(want): nm in s)
+        dest = Path(dest)
+        chosen = [x for x in self.files if not x["dir"] and pick(x["name"])]
+        total = sum(x["size"] for x in chosen) or 1
+        done, out = 0, {}
+        with open(self.path, "rb") as f:
+            for x in [x for x in chosen if x["folder"] is None]:
+                out[x["name"]] = self._target(dest, x["name"])
+                out[x["name"]].write_bytes(b"")
+            by_folder = {}
+            for x in chosen:
+                if x["folder"] is not None:
+                    by_folder.setdefault(x["folder"], []).append(x)
+            for k in sorted(by_folder):
+                fo = self.st["folders"][k]
+                r = _sz_folder_reader(fo, self._pack_readers(f, self.st, k))
+                pos = 0
+                for x in sorted(by_folder[k], key=lambda y: y["start"]):
+                    while pos < x["start"]:                         # the files before it in the solid folder: decoded, not kept
+                        d = r.read(min(x["start"] - pos, 1 << 22))
+                        if not d:
+                            raise SevenZipError("the archive is damaged (a packed part ends too early)")
+                        pos += len(d)
+                        if stopped and stopped():
+                            raise UnpackError("stopped")
+                    p = self._target(dest, x["name"])
+                    crc, left = 0, x["size"]
+                    with open(p, "wb") as g:
+                        while left:
+                            d = r.read(min(left, 1 << 22))
+                            if not d:
+                                raise SevenZipError("the archive is damaged (a packed part ends too early)")
+                            g.write(d)
+                            crc = zlib.crc32(d, crc)
+                            left -= len(d)
+                            done += len(d)
+                            if progress:
+                                progress(done / total)
+                            if stopped and stopped():
+                                raise UnpackError("stopped")
+                    pos += x["size"]
+                    if x["crc"] is not None and crc != x["crc"]:
+                        p.unlink(missing_ok=True)
+                        raise SevenZipError(f"{x['name']} in the archive doesn't check out (the archive is damaged)")
+                    out[x["name"]] = p
+        return out
+
+    @staticmethod
+    def _target(dest, name):
+        """Where an archive name goes under dest; names that would climb out of it (.., a drive, a leading slash) are refused."""
+        parts = [p for p in re.split(r"[\\/]+", name) if p not in ("", ".")]
+        if not parts or any(p == ".." or ":" in p for p in parts):
+            raise SevenZipError(f"the archive holds a file name that isn't safe to write ({name})")
+        p = dest.joinpath(*parts)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+
+
 # --------------------------------------------------------------------------- Linux / macOS: what has to be installed, and why
 LINUX_PKGS = {"chdman": {"apt": "mame-tools", "dnf": "mame-tools", "pacman": "mame-tools", "brew": "rom-tools"},
               "tkdnd": {"apt": "tkdnd", "dnf": "tkdnd"},
