@@ -4542,7 +4542,7 @@ class Job:
                 return sum(chd_logical_size(c) or c.stat().st_size * 3 for c in self.m3u_chds)
             if self.container == "cso":
                 return read_cso_header(p)[0]
-            if self.container in ("psnfolder", "swfolder", "nup", "pszar"):
+            if self.container in ("psnfolder", "swfolder", "nup", "pszar", "ps4pkg"):
                 return self.zar_raw
             if self.container in ("z3ds", "cia3ds"):
                 return self.z3_raw
@@ -4659,6 +4659,10 @@ class Job:
             return [("folder", target_label("folder"))]
         if self.container == "ps4folder":           # a PS4 game folder: a ZAR of it, which shadPS4 0.17 and later runs as it is
             return [(k, job_target_label(self, k)) for k in PS4_FOLDER_TARGETS]
+        if self.container == "ps4pkg":              # a PS4 package: the game folder shadPS4's installer would make, or a ZAR of it, made straight from the package
+            return [] if self.no_target else [(k, job_target_label(self, k)) for k in ("folder", "zar")]
+        if self.container == "ps5pkg":              # a PS5 package: only recognised
+            return []
         if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it (experimental)
             return [(k, target_label(k)) for k in ("nup", "nup_raw")]
         if self.container == "nup":                 # a NUP: the folder it holds; with extra content added to the item, a new NUP that has it too
@@ -4823,6 +4827,38 @@ class Job:
             elif info["ticketed"] and not SWITCH_KEYS[0]:
                 self.warn = ("it needs your own keys to be converted to an XCI, and none are set up yet "
                              "(Settings, Formats, Nintendo Switch: choose your prod.keys file or paste it in)")
+            return
+        if ext == ".pkg" and not p.is_dir() and pkg_console(p) in ("PS5", "PS5 part"):     # a PS5 package: recognised, and nothing can open it
+            cid = re.search(r"[A-Z]{2}[0-9]{4}-([A-Z]{4}[0-9]{5})_[0-9]{2}-[A-Z0-9]{16}", p.name)
+            self.container, self.platform, self.types = "ps5pkg", "PS5", ["MODE1"]
+            self.size, self.src_files = p.stat().st_size, [p]
+            self.reason = ("PS5 package" if pkg_console(p) == "PS5" else "a piece of a PS5 package split into parts") + (f" ({cid.group(1)})" if cid else "")
+            self.no_target = ("PS5 packages can't be unpacked: their contents are encrypted for a PS5 console, and Game Format Converter Enhanced "
+                              "has no way to decrypt them. Nothing in it was changed")
+            return
+        if ext == ".pkg" and not p.is_dir() and pkg_console(p) == "PS4":   # a PS4 package: the game folder as shadPS4's installer writes it, or a ZAR of that
+            n = self.ps4 = ps4_pkg_info(p)
+            self.container, self.platform, self.types = "ps4pkg", "PS4", ["MODE1"]
+            self.size, self.src_files = n["size"], [p]
+            self.zar_raw = n["size"]                             # until the package is opened: about its own size (its files are stored compressed)
+            self.auto_type = "DVD"
+            self.reason = (f"PS4 package, {n['kind']}: " + (n["title"] or "title unknown")
+                           + f" ({', '.join(x for x in (n['id'], n['version'] and 'version ' + n['version'], n['region']) if x)})")
+            if n["retail"]:
+                self.no_target = "It can't be unpacked: " + PS4_RETAIL + ". Nothing in it was changed"
+                return
+            try:
+                pk = Ps4Pkg(p)                                   # with the keys set up: opened now, so a package that can't be unpacked is said at once
+            except Ps4KeyNeeded:
+                self.warn = "it needs your own PS4 package keys to be unpacked, and they aren't set up yet. " + PS4_KEY_HELP
+            except UnpackError as e:
+                if PS4_RETAIL in str(e):
+                    self.no_target = "It can't be unpacked: " + PS4_RETAIL + ". Nothing in it was changed"
+                else:
+                    self.warn = f"it can't be unpacked: {e}"
+            else:
+                self.zar_raw = pk.total + sum(e[6] for e in pk.ents)
+                pk.close()
             return
         if ext == ".pkg" and not p.is_dir():
             info = pkg_info(p)
@@ -13563,6 +13599,8 @@ class App:
         fmt = (o.get("name_format") or "%FILENAME%").strip()
         if job.container == "ps4folder":              # shadPS4 pairs a game with its patch by these names, so no other naming applies
             return ps4_zar_stem(job.ps4, job.home.name)
+        if job.container == "ps4pkg":                 # likewise for a package: a ZAR named as above, a folder as shadPS4's installer names it
+            return ps4_zar_stem(job.ps4, job.home.stem) if (job.target or "").startswith("zar") else ps4_pkg_folder_stem(job.ps4, job.home.stem)
         stem = job.home.name if job.container in ("xfolder", "ps3folder", "psnfolder", "swfolder") else job.split_stem if job.container == "ps3parts" else job.home.stem
         if job.container == "god":                    # the package's file name is a code: the game's own name (and its disc number, when it has several) is what a person looks for
             g = job.god
@@ -14863,6 +14901,8 @@ class App:
             return folder_source(job.path)
         if job.container == "ps4folder":
             return ps3_folder_source(job.path, True)
+        if job.container == "ps4pkg":
+            return ps4_pkg_source(job.path)
         if job.container == "ps3folder":
             return ps3_folder_source(job.path, bool(getattr(self, "cur_opts", {}).get("ps3_update")))
         return iso_source(job.path)
@@ -14930,7 +14970,7 @@ class App:
         prog(1.0)
 
     def xbox_job_is_iso(self, job):
-        return job.container not in ("zar", "xfolder", "ps4folder", "ps3folder")
+        return job.container not in ("zar", "xfolder", "ps4folder", "ps4pkg", "ps3folder")
 
     def do_zar_to_iso(self, job, o):
         ext = ".xiso.iso" if job.target == "xiso" else ".iso"
@@ -14973,7 +15013,7 @@ class App:
         if skip:
             return
         part = out.with_name(out.name + ".part")
-        what = f"PS4 {job.ps4['kind']} folder" if job.container == "ps4folder" else "PS3 game folder" if job.container == "ps3folder" else "Xbox 360"
+        what = f"PS4 {job.ps4['kind']} folder" if job.container == "ps4folder" else f"PS4 {job.ps4['kind']} package" if job.container == "ps4pkg" else "PS3 game folder" if job.container == "ps3folder" else "Xbox 360"
         self.post("log", f"\n{job.path.name}  [{what} → ZAR]", "info")
         if job.container == "ps3folder":
             self.post("log", f"{job.path.name}: a PS3 ZAR is experimental. Only RPCS3 test builds read one (pull request 19437, not merged yet); "
@@ -15786,8 +15826,8 @@ class App:
         """The files of a disc image (or a ZAR) -> a game folder: Xbox 360, PlayStation 3, or any other plain ISO 9660 disc."""
         if iso is None and job.container in ("zar", "xfolder"):
             return self.xbox_to_folder(job, dest, prog)
-        if iso is None and job.container == "pszar":     # a PS4 or PS3 ZAR: names are UTF-8, as they were in the folder it was made from
-            ents, read, close = zar_source(job.path)
+        if iso is None and job.container in ("pszar", "ps4pkg"):     # a PS4 or PS3 ZAR, or a PS4 package: names are UTF-8
+            ents, read, close = zar_source(job.path) if job.container == "pszar" else ps4_pkg_source(job.path)
             try:
                 self.unpack_entries(job, ents, read, dest, prog, "utf-8", lambda r: ps3_folder_source(r, True))
             finally:
