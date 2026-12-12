@@ -7245,6 +7245,452 @@ def ps_game_folder_of(path):
             break
     return None
 
+# --------------------------------------------------------------------------- PlayStation 4: packages (.pkg)
+# A PS4 package starts with 7F 'CNT'. Its header and its entry table are plain: the table holds the small files the PS4 keeps in the
+# game's sce_sys folder (param.sfo, icon0.png, the package's own key and digest tables, ...). Everything else is in one PFS image, a file
+# system encrypted with AES-XTS in 0x1000-byte sectors. Inside it is pfs_image.dat, a second PFS image compressed in blocks of 0x10000
+# (a 'PFSC' file: a table of where each block starts, each block zlib-compressed or stored as it is), and that one holds the game's files
+# under 'uroot'. Reaching the XTS keys takes three RSA keys: PkgDerivedKey3 opens the package's key 3 (dk3); dk3 with the image key entry
+# gives an AES key that opens the image key; the Fake key opens that, which gives EKPFS; an HMAC-SHA256 of the PFS image's seed with EKPFS
+# gives the data and tweak keys. The Fake key only opens packages made for homebrew-enabled consoles (fake packages, 'fPKG'): a package
+# from the PlayStation Store or a disc locks EKPFS for the one console it was bought on, so it can't be decrypted anywhere else.
+# Game Format Converter Enhanced contains none of these keys and never downloads them: they are read from the user's own copy of a
+# program that has them (see PS4_KEYS). The files come out as shadPS4's own package installer (shadPS4 0.7.0 and older, and the
+# ShadPs4Plus PkgExtractor built from it) writes them: the game in a folder named after its ID (CUSA12345), a patch in CUSA12345-patch,
+# extra content in CUSA12345/<its label>; the entry table's files in sce_sys, named as that installer names them (by the entry's id).
+# A PS5 package (7F 'FIH') is only recognised: nothing here can open one.
+PS4_KEYS = {}                  # the user's own PS4 package keys, filled in by the key store: {'dk3': ..., 'fake': ..., 'debugrif': ...}
+PS4_KEY_NAMES = {"dk3": "PkgDerivedKey3Keyset", "fake": "FakeKeyset", "debugrif": "DebugRifKeyset"}
+PS4_KEY_HELP = ("PS4 packages are opened with keys that Game Format Converter Enhanced doesn't contain and never downloads. They are read from "
+                "your own copy of a program that has them: shadPS4 0.7.0 or older, or the ShadPs4Plus PkgExtractor (Settings, Formats, PlayStation 4)")
+PS4_PKG_PATCH_FLAGS = 0x40300000         # the content flags shadPS4's installer takes for a patch (FIRST_PATCH, PATCHGO, SUBSEQUENT/DELTA/CUMULATIVE_PATCH)
+PS4_SECTOR = 0x1000                      # the PFS image's XTS sector
+
+
+class Ps4KeyNeeded(UnpackError):
+    """One of the PS4 package keys isn't set up (or isn't usable)."""
+
+
+def ps4_key(name):
+    """The PS4 key `name` ('dk3', 'fake' or 'debugrif') from PS4_KEYS -> (n, d) as numbers. The key store may hold it as (n, d, ...), as a dict
+    with 'n' and 'd' (or 'p' and 'q', from which they are worked out), each a number or big-endian bytes. Raises Ps4KeyNeeded when it isn't there."""
+    k = PS4_KEYS.get(name)
+    num = lambda x: int.from_bytes(bytes(x), "big") if isinstance(x, (bytes, bytearray, memoryview)) else int(x) if x is not None else 0  # noqa: E731
+    try:
+        if isinstance(k, dict):
+            n, d = num(k.get("n") or k.get("modulus")), num(k.get("d") or k.get("private_exponent") or k.get("exponent"))
+            p, q = num(k.get("p") or k.get("prime1")), num(k.get("q") or k.get("prime2"))
+            if p and q and not (n and d):
+                n, d = p * q, pow(num(k.get("e")) or 65537, -1, (p - 1) * (q - 1))
+        elif isinstance(k, (tuple, list)) and len(k) >= 2:
+            n, d = num(k[0]), num(k[1])
+        else:
+            n = d = 0
+    except (TypeError, ValueError):
+        n = d = 0
+    if not (n and d and n.bit_length() > 1024):
+        raise Ps4KeyNeeded(f"the PS4 key {PS4_KEY_NAMES.get(name, name)} isn't set up. " + PS4_KEY_HELP)
+    return n, d
+
+
+def _rsa_pkcs1(cipher, key):
+    """RSA decryption with PKCS #1 v1.5 padding -> the message, or None when the padding is wrong (the key isn't the one it was locked with)."""
+    n, d = key
+    size = (n.bit_length() + 7) // 8
+    m = pow(int.from_bytes(cipher, "big"), d, n).to_bytes(size, "big")
+    end = m.find(b"\0", 2)
+    return m[end + 1:] if m[:2] == b"\0\2" and end >= 10 else None
+
+
+def _ps4_entry_names():
+    """A package entry's id -> its file name in sce_sys, as shadPS4's installer names them (the PS4 SDK's own names)."""
+    n = {0x1: "digests", 0x10: "entry_keys", 0x20: "image_key", 0x80: "general_digests", 0x100: "metas", 0x200: "entry_names",
+         0x400: "license.dat", 0x401: "license.info", 0x402: "nptitle.dat", 0x403: "npbind.dat", 0x404: "selfinfo.dat", 0x406: "imageinfo.dat",
+         0x407: "target-deltainfo.dat", 0x408: "origin-deltainfo.dat", 0x409: "psreserved.dat", 0x1000: "param.sfo", 0x1001: "playgo-chunk.dat",
+         0x1002: "playgo-chunk.sha", 0x1003: "playgo-manifest.xml", 0x1004: "pronunciation.xml", 0x1005: "pronunciation.sig", 0x1006: "pic1.png",
+         0x1007: "pubtoolinfo.dat", 0x1008: "app/playgo-chunk.dat", 0x1009: "app/playgo-chunk.sha", 0x100A: "app/playgo-manifest.xml",
+         0x100B: "shareparam.json", 0x100C: "shareoverlayimage.png", 0x100D: "save_data.png", 0x100E: "shareprivacyguardimage.png",
+         0x1200: "icon0.png", 0x1220: "pic0.png", 0x1240: "snd0.at9", 0x1260: "changeinfo/changeinfo.xml", 0x1280: "icon0.dds",
+         0x12A0: "pic0.dds", 0x12C0: "pic1.dds"}
+    for i in range(31):                                  # the versions of the pictures and notes for each of 31 languages
+        n[0x1201 + i], n[0x1241 + i], n[0x1261 + i] = f"icon0_{i:02}.png", f"pic1_{i:02}.png", f"changeinfo/changeinfo_{i:02}.xml"
+        n[0x1281 + i], n[0x12C1 + i] = f"icon0_{i:02}.dds", f"pic1_{i:02}.dds"
+    for i in range(100):
+        n[0x1400 + i] = f"trophy/trophy{i:02}.trp"
+    for i in range(10):                                  # Remote Play button pictures: ten, then ten more for each of 31 languages
+        n[0x1600 + i] = f"keymap_rp/{i + 1:03}.png"
+        for lang in range(31):
+            n[0x1610 + 16 * lang + i] = f"keymap_rp/{lang:02}/{i + 1:03}.png"
+    return n
+
+
+PS4_ENTRY_NAMES = _ps4_entry_names()
+
+
+def ps4_xts(data_key, tweak_key):
+    """-> dec(data, sector): AES-128-XTS decryption as a PS4 PFS image uses it (sectors of 0x1000 bytes, numbered from the image's start,
+    the number little endian as the tweak); data is whole sectors, the first one numbered `sector`. Made with what this computer already
+    has: the 'cryptography' package, Windows' own bcrypt, or the system's OpenSSL; failing those, plain AES blocks (much slower)."""
+    S = PS4_SECTOR
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        alg = algorithms.AES(bytes(data_key) + bytes(tweak_key))
+        Cipher(alg, modes.XTS(bytes(16)))
+
+        def dec_c(data, sector):
+            return b"".join(Cipher(alg, modes.XTS(struct.pack("<QQ", sector + i, 0))).decryptor().update(data[i * S:(i + 1) * S])
+                            for i in range(len(data) // S))
+        return dec_c
+    except Exception:  # noqa: BLE001  (not installed, or too old: the next way is tried)
+        pass
+    if os.name == "nt":
+        try:
+            bc = ctypes.WinDLL("bcrypt")
+            alg, hk = ctypes.c_void_p(), ctypes.c_void_p()
+            unit = ctypes.c_ulong(S)
+            if not (bc.BCryptOpenAlgorithmProvider(ctypes.byref(alg), "XTS-AES", None, 0) or
+                    bc.BCryptGenerateSymmetricKey(alg, ctypes.byref(hk), None, 0, bytes(data_key) + bytes(tweak_key), 32, 0) or
+                    bc.BCryptSetProperty(hk, "MessageBlockLength", ctypes.byref(unit), 4, 0)):
+                def dec_nt(data, sector):
+                    n = len(data)
+                    out, got = ctypes.create_string_buffer(n), ctypes.c_ulong(0)
+                    iv = ctypes.create_string_buffer(struct.pack("<Q", sector), 8)        # the first sector's number; bcrypt counts on from it
+                    if bc.BCryptDecrypt(hk, bytes(data), n, None, iv, 8, out, n, ctypes.byref(got), 0):
+                        raise UnpackError("Windows' own encryption code (bcrypt) failed")
+                    return out.raw[:got.value]
+                return dec_nt
+        except (OSError, AttributeError):
+            pass                                                    # Windows 8 and older have no XTS in bcrypt
+    else:
+        from ctypes.util import find_library
+        name = find_library("crypto")
+        if name:
+            try:
+                lib = ctypes.CDLL(name)
+                lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+                lib.EVP_aes_128_xts.restype = ctypes.c_void_p
+                ctx = ctypes.c_void_p(lib.EVP_CIPHER_CTX_new())
+                if lib.EVP_DecryptInit_ex(ctx, ctypes.c_void_p(lib.EVP_aes_128_xts()), None, bytes(data_key) + bytes(tweak_key), bytes(16)):
+                    def dec_ssl(data, sector):
+                        out, n, parts = ctypes.create_string_buffer(S), ctypes.c_int(0), []
+                        for i in range(len(data) // S):
+                            if not (lib.EVP_DecryptInit_ex(ctx, None, None, None, struct.pack("<QQ", sector + i, 0)) and
+                                    lib.EVP_DecryptUpdate(ctx, out, ctypes.byref(n), bytes(data[i * S:(i + 1) * S]), S)):
+                                raise UnpackError("the system's OpenSSL failed")
+                            parts.append(out.raw[:n.value])
+                        return b"".join(parts)
+                    return dec_ssl
+            except (OSError, AttributeError):
+                pass
+    enc_t, dec_d, mask = aes_ecb(bytes(tweak_key)), aes_ecb(bytes(data_key), decrypt=True), (1 << 128) - 1
+
+    def dec_py(data, sector):
+        parts = []
+        for i in range(len(data) // S):
+            t = int.from_bytes(enc_t(struct.pack("<QQ", sector + i, 0)), "little")
+            tw = bytearray(S)
+            for j in range(S // 16):
+                tw[16 * j:16 * j + 16] = t.to_bytes(16, "little")
+                t = ((t << 1) & mask) ^ (0x87 if t >> 127 else 0)
+            parts.append(_xor(dec_d(_xor(data[i * S:(i + 1) * S], bytes(tw))), bytes(tw)))
+        return b"".join(parts)
+    return dec_py
+
+
+def pkg_console(path):
+    """Which PlayStation a .pkg is for, from its first bytes: 'PS3' (7F 'PKG', also PSP and Vita ones), 'PS4' (7F 'CNT'), 'PS5' (7F 'FIH'),
+    'PS5 part' (a later piece of a PS5 package split into parts: name_1.pkg, name_2.pkg, ... beside a name_0.pkg), else None."""
+    p = Path(path)
+    try:
+        with open(p, "rb") as f:
+            magic = f.read(4)
+    except OSError:
+        return None
+    kind = {b"\x7fPKG": "PS3", b"\x7fCNT": "PS4", b"\x7fFIH": "PS5"}.get(magic)
+    m = re.fullmatch(r"(.+)_([0-9]+)\.pkg", p.name, re.I)
+    if kind is None and m and int(m.group(2)) > 0:
+        first = p.with_name(f"{m.group(1)}_0{p.suffix}")
+        try:
+            with open(first, "rb") as f:
+                if f.read(4) == b"\x7fFIH":
+                    return "PS5 part"
+        except OSError:
+            pass
+    return kind
+
+
+def ps4_pkg_info(path):
+    """The plain parts of a PS4 package (no keys needed) -> {'id', 'title', 'kind', 'version', 'content_id', 'region', 'label', 'retail',
+    'size', 'flags'}: what ps4_folder_info says about a game folder, plus whether it is a retail package. Raises ValueError with a plain
+    sentence when it isn't a whole PS4 package."""
+    path = Path(path)
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        h = f.read(0x1000)
+        if len(h) < 0x1000 or h[:4] != b"\x7fCNT":
+            raise ValueError("this isn't a PS4 package (it doesn't start like one)")
+        typ, = struct.unpack_from(">I", h, 4)
+        count, = struct.unpack_from(">I", h, 0x10)
+        table, = struct.unpack_from(">I", h, 0x18)
+        flags, = struct.unpack_from(">I", h, 0x78)
+        pkg_size, = struct.unpack_from(">Q", h, 0x430)
+        if pkg_size > size:
+            raise ValueError("this package is cut short (the file is smaller than its header says); download or copy it again")
+        f.seek(table)
+        ents = f.read(32 * min(count, 0x10000))
+        sfo = {}
+        for i in range(len(ents) // 32):
+            eid, _nm, _f1, _f2, off, sz = struct.unpack_from(">IIIIII", ents, 32 * i)
+            if eid == 0x1000 and sz <= 1 << 20:
+                f.seek(off)
+                sfo = read_sfo(f.read(sz))
+    cid = str(sfo.get("CONTENT_ID", "")).strip() or h[0x40:0x64].split(b"\0")[0].decode("ascii", "replace")
+    gid = str(sfo.get("TITLE_ID", "")).strip().upper() or cid[7:16]
+    cat = str(sfo.get("CATEGORY", "")).strip().lower()
+    kind = PS4_KINDS.get(cat) or ("patch" if flags & PS4_PKG_PATCH_FLAGS else "game")
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", cid.split("-")[2] if cid.count("-") >= 2 else "").strip(" .")
+    return {"id": gid, "title": str(sfo.get("TITLE", "")).strip(), "content_id": cid, "kind": kind, "label": label,
+            "version": str(sfo.get("APP_VER", "") or sfo.get("VERSION", "")).strip(), "region": PS4_REGIONS.get(cid[:2].upper(), ""),
+            "retail": bool(typ & 0x80000000), "size": size, "flags": flags}
+
+
+def ps4_pkg_folder_stem(info, fallback):
+    """The folder a PS4 package's files go into, as shadPS4's installer names it: CUSA12345 for the game, CUSA12345-patch for its patch,
+    CUSA12345/<label> for extra content (shadPS4 looks for extra content in a folder named after the game, inside its add-on folder)."""
+    gid = info.get("id") or fallback
+    if info.get("kind") == "patch":
+        return f"{gid}-patch"
+    if info.get("kind", "").startswith("DLC"):
+        return str(Path(gid, info.get("label") or fallback))
+    return gid
+
+
+PS4_RETAIL = ("it is a retail package (from the PlayStation Store or a disc). Its contents are locked to the PS4 it was bought on and can't "
+              "be decrypted anywhere else; only fake packages (fPKG, made for homebrew-enabled consoles) can be unpacked")
+
+
+class Ps4Pkg:
+    """An open PS4 package: its sce_sys files and the files of its PFS image, read and decrypted as they are asked for.
+    Raises Ps4KeyNeeded when a key isn't set up, UnpackError when the package can't be read."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.f = open(self.path, "rb")
+        try:
+            self._open()
+        except (struct.error, ValueError, IndexError, zlib.error) as e:
+            self.f.close()
+            raise UnpackError(f"this PS4 package is damaged or laid out in a way that isn't understood ({e})") from None
+        except BaseException:
+            self.f.close()
+            raise
+
+    def close(self):
+        self.f.close()
+
+    def _at(self, off, size):
+        self.f.seek(off)
+        b = self.f.read(size)
+        if len(b) != size:
+            raise UnpackError("this PS4 package is cut short")
+        return b
+
+    def _open(self):
+        h = self._at(0, 0x1000)
+        if h[:4] != b"\x7fCNT":
+            raise UnpackError("this isn't a PS4 package")
+        if struct.unpack_from(">I", h, 4)[0] & 0x80000000:
+            raise UnpackError(PS4_RETAIL)
+        count, = struct.unpack_from(">I", h, 0x10)
+        table, = struct.unpack_from(">I", h, 0x18)
+        self.pfs_off, self.pfs_size = struct.unpack_from(">QQ", h, 0x410)
+        raw = self._at(table, 32 * count)
+        self.ents = [(raw[32 * i:32 * i + 32],) + struct.unpack_from(">IIIIII", raw, 32 * i) for i in range(count)]
+        by_id = {e[1]: e for e in self.ents}
+        # the package's key 3, then the image key, then EKPFS (see the notes above this class)
+        if 0x10 not in by_id or 0x20 not in by_id:
+            raise UnpackError("this PS4 package has no key entries, so it can't be opened")
+        keys = self._at(by_id[0x10][5], 32 + 7 * 32 + 7 * 256)
+        dk3 = _rsa_pkcs1(keys[32 + 7 * 32 + 3 * 256:32 + 7 * 32 + 4 * 256], ps4_key("dk3"))
+        if not dk3 or len(dk3) < 32:
+            raise UnpackError("the package's own key doesn't open with your PkgDerivedKey3 key, so the package is damaged or the key isn't the right one")
+        self.dk3 = dk3[:32]
+        e = by_id[0x20]
+        iv = self._entry_key(e[0])
+        ekpfs = _rsa_pkcs1(AesCbc(iv[16:]).crypt(self._at(e[5], 256), iv[:16], decrypt=True), ps4_key("fake"))
+        if not ekpfs or len(ekpfs) < 32:
+            raise UnpackError(PS4_RETAIL)
+        self.inodes, self.tree, self.total = {}, [], 0
+        if not (self.pfs_off and self.pfs_size):
+            return                                          # nothing in a PFS image (some extra content is only a licence): the sce_sys files are all
+        import hmac
+        hdr = self._at(self.pfs_off, 0x400)
+        mode, = struct.unpack_from("<H", hdr, 0x1C)
+        if mode & 4:                                        # encrypted, as in every package: the keys come from EKPFS and the image's seed
+            d = hmac.new(ekpfs[:32], struct.pack("<I", 1) + hdr[0x370:0x380], hashlib.sha256).digest()
+            self.xts = ps4_xts(d[16:32], d[:16])
+        else:
+            self.xts = None
+        # pfs_image.dat (the compressed inner image) starts on a 0x10000 boundary after the outer image's own tables, as shadPS4 finds it
+        self.pfsc = next((o for o in range(0x20000, min(self.pfs_size, 1 << 30), 0x10000) if self._outer(o, 4) == b"PFSC"), None)
+        if self.pfsc is None:
+            raise UnpackError("this PS4 package's file system has no compressed image in it, which isn't a layout that can be read here")
+        c = self._outer(self.pfsc, 0x30)
+        self.cblock, = struct.unpack_from("<q", c, 0x10)
+        table_at, _start, length = struct.unpack_from("<qQq", c, 0x18)
+        if self.cblock <= 0 or self.cblock > 1 << 24 or length < 0:
+            raise UnpackError("this PS4 package's compressed image has a header that doesn't make sense")
+        n = -(-length // self.cblock)
+        self.map = struct.unpack(f"<{n + 1}Q", self._outer(self.pfsc + table_at, 8 * (n + 1)))
+        if any(b < a or b - a > self.cblock for a, b in zip(self.map, self.map[1:])) or self.pfsc + self.map[-1] > self.pfs_size:
+            raise UnpackError("this PS4 package's compressed image has a block table that doesn't make sense")
+        self.inner_size = length
+        # the inner image: a PFS of its own, files whole and in order, 0xA8-byte inodes from block 1 on, folders as lists of entries
+        sb = self._inner(0, 0x50)
+        self.bs, = struct.unpack_from("<i", sb, 0x20)
+        ninodes, = struct.unpack_from("<q", sb, 0x30)
+        superroot, = struct.unpack_from("<q", sb, 0x48)
+        if self.bs <= 0 or ninodes <= 0 or ninodes > 1 << 24:
+            raise UnpackError("this PS4 package's inner file system has a header that doesn't make sense")
+        if struct.unpack_from("<H", sb, 0x1C)[0] & 3:       # signed or 64-bit inodes: bigger than 0xA8, and never seen in a package's inner image
+            raise UnpackError("this PS4 package's inner file system is of a kind that can't be read here (signed or 64-bit)")
+        per = self.bs // 0xA8
+        for i in range(ninodes):
+            if i % per == 0:
+                blk = self._inner(self.bs * (1 + i // per), min(per, ninodes - i) * 0xA8)
+            mode, _nl, fl, size = struct.unpack_from("<HHIq", blk, (i % per) * 0xA8)
+            nblocks, loc = struct.unpack_from("<II", blk, (i % per) * 0xA8 + 0x60)
+            self.inodes[i] = (mode, fl, size, nblocks, loc)
+        top = {n: (ino, t) for n, ino, t in self._dir(superroot)}
+        if "uroot" not in top:
+            raise UnpackError("this PS4 package's inner file system has no 'uroot' folder, so its files can't be found")
+        self._walk(top["uroot"][0], (), set())
+
+    def _entry_key(self, raw):
+        """The IV and AES key of an entry (the image key, or one of the PSN files): SHA-256 of the entry, its last 8 bytes zeroed, and dk3."""
+        return hashlib.sha256(raw[:24] + bytes(8) + self.dk3).digest()
+
+    def _outer(self, off, size):
+        """Bytes of the outer PFS image, decrypted."""
+        s0, end = off // PS4_SECTOR, -(-(off + size) // PS4_SECTOR)
+        b = self._at(self.pfs_off + s0 * PS4_SECTOR, (end - s0) * PS4_SECTOR)
+        if self.xts is not None:
+            b = self.xts(b, s0)
+        return b[off - s0 * PS4_SECTOR:off - s0 * PS4_SECTOR + size]
+
+    def _blocks(self, first, count):
+        """Blocks first .. first+count of the inner image, uncompressed, one bytes object each (decrypted in runs of up to 8 MiB)."""
+        j, end = first, first + count
+        while j < end:
+            k = j + 1
+            while k < end and self.map[k + 1] - self.map[j] <= 8 << 20:
+                k += 1
+            raw = self._outer(self.pfsc + self.map[j], self.map[k] - self.map[j])
+            for i in range(j, k):
+                a, b = self.map[i] - self.map[j], self.map[i + 1] - self.map[j]
+                if b - a == self.cblock:
+                    yield raw[a:b]
+                elif b == a:
+                    yield bytes(self.cblock)
+                else:
+                    out = zlib.decompress(raw[a:b])
+                    if len(out) > self.cblock:
+                        raise UnpackError("a block of this PS4 package's compressed image unpacks to more than a block")
+                    yield out + bytes(self.cblock - len(out))
+            j = k
+
+    def _inner_stream(self, off, size):
+        if off < 0 or size < 0:
+            raise UnpackError("a file in this PS4 package points outside its file system, so the package is damaged")
+        first, skip = divmod(off, self.cblock)
+        count = -(-(skip + size) // self.cblock)
+        if first + count > len(self.map) - 1:
+            raise UnpackError("a file in this PS4 package points outside its file system, so the package is damaged")
+        for blk in self._blocks(first, count):
+            piece = blk[skip:skip + size]
+            skip = 0
+            size -= len(piece)
+            if piece:
+                yield piece
+            if size <= 0:
+                break
+
+    def _inner(self, off, size):
+        return b"".join(self._inner_stream(off, size))
+
+    def _dir(self, ino):
+        """[(name, inode, type)] of the folder with inode `ino` ('.' and '..' left out)."""
+        mode, _fl, size, nblocks, loc = self.inodes.get(ino, (0, 0, 0, 0, 0))
+        if not mode & 0x4000:
+            raise UnpackError("this PS4 package's file system lists something as a folder that isn't one")
+        data, out = self._inner(loc * self.bs, max(size, nblocks * self.bs)), []
+        for b in range(0, len(data), self.bs):
+            pos = b
+            while pos + 16 <= b + self.bs:
+                d_ino, typ, nlen, esize = struct.unpack_from("<iiii", data, pos)
+                if esize <= 0 or d_ino == 0:
+                    break
+                if typ in (2, 3):
+                    out.append((data[pos + 16:pos + 16 + nlen].decode("utf-8", "replace"), d_ino, typ))
+                pos += esize
+        return out
+
+    def _walk(self, ino, parts, seen):
+        if ino in seen:
+            raise UnpackError("this PS4 package's file system loops back on itself")
+        seen.add(ino)
+        for name, child, typ in self._dir(ino):
+            if not name or name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
+                raise UnpackError(f"this PS4 package holds a name that isn't a plain file name ({name[:40]!r})")
+            p = parts + (name,)
+            if typ == 3:
+                self.tree.append((p, False, None, 0))
+                self._walk(child, p, seen)
+            else:
+                mode, fl, size, _nb, loc = self.inodes.get(child, (0, 0, 0, 0, 0))
+                if not mode & 0x8000 or size < 0:
+                    raise UnpackError("this PS4 package's file system lists something as a file that isn't one")
+                if fl & 1:                                  # a file compressed on its own (the inner image is compressed as a whole instead)
+                    raise UnpackError(f"{'/'.join(p)} in this PS4 package is stored compressed on its own, which can't be read here")
+                self.tree.append((p, True, ("pfs", loc * self.bs), size))
+                self.total += size
+
+    def entries(self):
+        """[(path parts as UTF-8 bytes, is_file, src, size)] of everything in the package: sce_sys's files from the entry table first (a file of
+        the same name in the PFS image takes their place, as it does when shadPS4's installer writes them one after the other), then the PFS image's."""
+        pfs = {tuple(x.lower() for x in p): None for p, _f, _s, _n in self.tree}
+        out, dirs = [], set()
+        for raw, eid, _nm, _f1, _f2, off, size in self.ents:
+            name = PS4_ENTRY_NAMES.get(eid, str(eid))
+            p = ("sce_sys",) + tuple(name.split("/"))
+            for k in range(1, len(p)):
+                if p[:k] not in dirs and tuple(x.lower() for x in p[:k]) not in pfs:
+                    dirs.add(p[:k])
+                    out.append((p[:k], False, None, 0))
+            if tuple(x.lower() for x in p) not in pfs:
+                out.append((p, True, ("ent", off, raw if 0x400 <= eid <= 0x403 else None), size))
+        out += self.tree
+        return [(tuple(x.encode("utf-8") for x in p), f, s, n) for p, f, s, n in out]
+
+    def read(self, src, size, chunk=1 << 20):
+        if src[0] == "ent":
+            _k, off, raw = src
+            data = self._at(off, size)
+            if raw is not None:                             # the PSN files (licence, NP title and binding), which shadPS4's installer writes decrypted
+                iv = self._entry_key(raw)
+                n = size - size % 16
+                data = AesCbc(iv[16:]).crypt(data[:n], iv[:16], decrypt=True) + data[n:]
+            yield data
+            return
+        for piece in _rebuffer(self._inner_stream(src[1], size), chunk):
+            yield piece
+
+
+def ps4_pkg_source(path):
+    """(entries, read, close) for the files of a PS4 package, as shadPS4's installer would write them into the game's folder."""
+    pkg = Ps4Pkg(path)
+    return pkg.entries(), pkg.read, pkg.close
+
 
 class _P3Parts:
     """One disc image that may be kept in several files (name.iso.0, name.iso.1, ...), read as if it were one."""
