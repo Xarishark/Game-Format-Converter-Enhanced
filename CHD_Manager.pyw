@@ -4542,7 +4542,7 @@ class Job:
                 return sum(chd_logical_size(c) or c.stat().st_size * 3 for c in self.m3u_chds)
             if self.container == "cso":
                 return read_cso_header(p)[0]
-            if self.container in ("psnfolder", "swfolder", "nup"):
+            if self.container in ("psnfolder", "swfolder", "nup", "pszar"):
                 return self.zar_raw
             if self.container in ("z3ds", "cia3ds"):
                 return self.z3_raw
@@ -4577,8 +4577,46 @@ class Job:
             return next((k for k in ("cue_split", "cue", "gdi", "iso", "auto") if k in t), "verify")
         return t[0] if t else "chd"
 
+    def _analyze_ps_zar(self, z, ents):
+        """A ZAR that isn't an Xbox 360 game: a PS4 game (eboot.bin and sce_sys/param.sfo at its top, as shadPS4 reads it) or a PS3 disc
+        (PS3_DISC.SFB and PS3_GAME, or a disc.iso, as RPCS3's test builds read it). Its files can come back out as a game folder."""
+        files = {tuple(x.upper() for x in pp): (o, s) for pp, f, o, s in ents if f}
+
+        def sfo(*name):
+            o, s = files.get(name, (None, 0))
+            try:
+                return read_sfo(b"".join(z.read(o, s))) if o is not None and s < 1 << 20 else {}
+            except UnpackError:
+                return {}
+        self.size, self.src_files = self.path.stat().st_size, [self.path]
+        self.zar_raw = sum(s for o, s in files.values())
+        self.types, self.auto_type = ["MODE1"], "DVD"
+        if (b"EBOOT.BIN",) in files and (b"SCE_SYS", b"PARAM.SFO") in files:
+            d = sfo(b"SCE_SYS", b"PARAM.SFO")
+            cid = str(d.get("CONTENT_ID", "")).strip()
+            self.ps4 = {"id": str(d.get("TITLE_ID", "")).strip().upper(), "title": str(d.get("TITLE", "")).strip(), "content_id": cid,
+                        "version": str(d.get("APP_VER", "")).strip(), "kind": PS4_KINDS.get(str(d.get("CATEGORY", "")).strip().lower(), "game"),
+                        "region": PS4_REGIONS.get(cid[:2].upper(), "")}
+            self.container, self.platform = "pszar", "PS4"
+            self.reason = f"PS4 ZAR (for shadPS4), {self.ps4['kind']}: " + (self.ps4["title"] or "title unknown") + (f" ({self.ps4['id']})" if self.ps4["id"] else "")
+            return
+        if (b"PS3_GAME", b"PARAM.SFO") in files:
+            self.ps3_info = dict(ps3_sfo_info(sfo(b"PS3_GAME", b"PARAM.SFO")), encrypted=False)
+            self.container, self.platform = "pszar", "PS3"
+            self.reason = "PS3 ZAR (RPCS3 test builds): " + (self.ps3_info.get("title") or "title unknown")
+            return
+        if (b"DISC.ISO",) in files:
+            self.container, self.platform = "pszar", "PS3"
+            self.reason = "PS3 ZAR holding a disc image (disc.iso), for RPCS3 test builds"
+            self.no_target = "Game Format Converter Enhanced can't take the disc image back out of such a ZAR yet, so it was left out of the list"
+            return
+        raise ValueError("this ZAR doesn't look like an Xbox 360, PS4 or PS3 game (there is no default.xex, eboot.bin with sce_sys/param.sfo, "
+                         "or PS3_GAME/PARAM.SFO at its top level)")
+
     def available_targets(self):
         """[(key, label)] of everything this item can safely become. Nothing is offered that is known not to work."""
+        if self.container == "pszar":               # a PS4 or PS3 ZAR: its files, back out as the game folder they came from
+            return [] if self.no_target else [("folder", "→ Game folder (loose files)")]
         if self.container == "zar":                 # Xbox 360: the files become a disc image, or a CHD of one
             return [(k, target_label(k)) for k in ("chd", "iso", "folder")]
         if self.container == "z3ds":                # a 3DS file: compressed for Azahar, or back to the plain file
@@ -5019,10 +5057,11 @@ class Job:
             z = ZarArchive(p)
             try:
                 ents = list(z.entries())
+                if not any(len(pp) == 1 and pp[0].lower() == b"default.xex" and f for pp, f, _o, _s in ents):
+                    self._analyze_ps_zar(z, ents)
+                    return
             finally:
                 z.close()
-            if not any(len(pp) == 1 and pp[0].lower() == b"default.xex" and f for pp, f, _o, _s in ents):
-                raise ValueError("this ZAR doesn't look like an Xbox 360 game (there is no default.xex at its top level)")
             self.container, self.platform, self.types = "zar", "Xbox 360", ["MODE1"]
             self.size, self.src_files = p.stat().st_size, [p]
             self.zar_raw = sum(sz for _p, f, _o, sz in ents if f)
@@ -15304,6 +15343,14 @@ class App:
         """The files of a disc image (or a ZAR) -> a game folder: Xbox 360, PlayStation 3, or any other plain ISO 9660 disc."""
         if iso is None and job.container in ("zar", "xfolder"):
             return self.xbox_to_folder(job, dest, prog)
+        if iso is None and job.container == "pszar":     # a PS4 or PS3 ZAR: names are UTF-8, as they were in the folder it was made from
+            ents, read, close = zar_source(job.path)
+            try:
+                self.unpack_entries(job, ents, read, dest, prog, "utf-8", lambda r: ps3_folder_source(r, True))
+            finally:
+                close()
+            prog(1.0)
+            return
         path = iso or (job.src_files if job.container == "ps3parts" else job.path)
         if ps3_iso_kind(path) is not None:
             return self.ps3_to_folder(job, dest, prog, path)
