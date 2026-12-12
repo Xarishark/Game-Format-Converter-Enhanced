@@ -4376,7 +4376,7 @@ PSP_DROP = [False]          # the setting that leaves the firmware UPDATE folder
 
 
 # A ZAR is read by a different emulator for each console, so its label says which one.
-ZAR_LABELS = {"PS4": "→ ZAR (PS4, for shadPS4 0.17 or later)",
+ZAR_LABELS = {"PS4": "→ ZAR (PS4 game folder)",
               "PS3": "→ ZAR (PS3, experimental: RPCS3 test builds only, PR 19437)"}
 
 
@@ -4975,9 +4975,6 @@ class Job:
             if not PS4_FOLDER_TARGETS:
                 self.no_target = ("Game Format Converter Enhanced can't convert PS4 games yet, so it was left out of the list. shadPS4 runs the folder "
                                   "as it is, and nothing in it was changed")
-            elif n["kind"].startswith("DLC"):
-                self.warn = ("shadPS4 0.17 runs a game and its patch from ZAR files; reading extra content (DLC) from one isn't confirmed yet, "
-                             "so keep this folder as well")
             return
         if p.is_dir() and psn_folder_info(p) is not None:     # a PSN game as RPCS3 keeps it (PARAM.SFO and USRDIR): can become a package for RPCS3
             ents = ps3_folder_source(p, True)[0]
