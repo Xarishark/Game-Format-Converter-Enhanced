@@ -39,7 +39,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "Game Format Converter Enhanced"          # this fork's name, so it isn't mistaken for the original; files, menus and the .exe keep the old name
-APP_VER = "2.1.1"
+APP_VER = "2.1.1.1"
 FROZEN = getattr(sys, "frozen", False)          # True when running as the packaged .exe
 HERE = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
 BUNDLE = HERE                                   # where the program's own files are (the same as HERE, except in the AppImage)

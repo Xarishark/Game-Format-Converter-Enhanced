@@ -47,7 +47,17 @@ Everything in this section is by Xarishark and is not in the original project. *
 - **Fixes:** a damaged romfs whose folder or file table loops back on itself no longer makes the program run forever. An empty folder that already has the output's name no longer makes the last step fail on Windows; this also fixes PS3 package and Switch split folder outputs. After a NUP or a game folder, the original Switch game file is never sent to the Recycle Bin, because neither output holds its icon and name data or its ticket.
 - **Updates come from this fork:** the built-in updater checks this repository's releases, not the original's.
 - **A Linux AppImage:** one file with Python, Tk and chdman inside, so it runs on Bazzite, SteamOS and other systems where nothing can be installed. It keeps its settings next to itself and updates itself. See [Linux](#linux-experimental).
-- **Version numbers follow the original's:** this fork's 2.1.1 is the original's 2.1.1 with everything above added. A release of this fork's own between two of the original's gets a fourth number (2.1.1.1), and the original's next version (2.1.2) still counts as newer, so the updater offers it.
+- **Version numbers follow the original's:** the first three numbers are the original's version this fork is based on, and a fourth counts this fork's own releases on top of it: 2.1.1.1 is the original's 2.1.1 plus this fork's first release of its own, then 2.1.1.2 and so on. Once the original's next version is merged in, this fork releases it under the same number (2.1.2), then 2.1.2.1. The updater reads this repository's releases and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2, so every one is offered.
+
+## What's new in 2.1.1.1
+
+This fork's first release of its own on top of 2.1.1 (see [What this fork adds](#what-this-fork-adds) for each part).
+
+- **Console setup:** one card per console that needs keys. Each card has its own *Set up…*, or you drop an emulator you already have onto it; the keys are read once, checked by fingerprint and kept, and the emulator is never run. Dolphin, DolphinTool and RPCS3 are no longer needed for any conversion, and the old key settings are moved over by themselves. **No keys are in the program or this repository.**
+- **PS4 and PS5 fake packages** to a game folder or a ZAR, with no other tool (PS5 needs no keys).
+- **PS3, PS4, PS5 and PS Vita** game folders and dumps to ZAR and back (PS3 experimental), named as decompilation and recompilation projects expect.
+- **PS Vita and PSP packages** unpacked as pkg2zip does: a Vita game to its NoNpDrm folder or a ZAR, its licence found by itself; a PSP game to its `EBOOT.PBP` folder or an ISO.
+- **Fix:** a PS4 game folder (and its patch) is added as one item; its `eboot.bin` is no longer taken for a disc image.
 
 ## What's new in 2.1.1
 
