@@ -597,35 +597,46 @@ def ver_tuple(s):
     return tuple(nums[:3] if len(nums) < 4 or not nums[3] else nums)
 
 
+def app_is_arm64():
+    """True on an ARM64 machine running this program natively (an x64 exe under Windows on ARM's emulation says AMD64, and keeps
+    updating to the x64 build it is)."""
+    return platform.machine().upper() in ("ARM64", "AARCH64", "ARM64E")
+
+
 def app_asset_kind():
-    """Which download of a release fits this install: the Windows exe zip, or the program source (Linux, macOS, Windows-from-source)."""
-    return "win64" if (FROZEN or os.name == "nt") else "appimage" if APPIMAGE else "source"
+    """Which download of a release fits this install: the Windows exe zip (x64 or ARM64), the AppImage (x86_64 or aarch64), or the
+    program source (macOS, a Linux install from source, Windows-from-source)."""
+    if FROZEN or os.name == "nt":
+        return "win-arm64" if app_is_arm64() else "win64"
+    if APPIMAGE:
+        return "appimage-aarch64" if app_is_arm64() else "appimage"
+    return "source"
 
 
 def parse_app_release(data, kind):
     """A GitHub 'latest release' answer -> dict(tag, name, url, size, sha, page, notes, kind). Only trusts github.com/<repo>/.
-    win64: the first 64-hex text in the notes is the zip's SHA-256 (the convention every released updater already reads).
-    source: the SHA-256 is on the line of the notes that names the source zip ('<hash>  Game-Format-Converter-x-source.zip').
-    appimage: the same, on the line that names the AppImage ('<hash>  Game-Format-Converter-Enhanced-x-x86_64.AppImage').
+    Every SHA-256 is read from the line of the notes that names the file ('<hash>  Game-Format-Converter-Enhanced-x-win64.zip').
+    win64 only: without such a line, the first 64-hex text in the notes is the zip's (what releases before 2.1.1.1 read, so the
+    win64 line stays first in the notes). win-arm64 is the ARM64 exe zip; appimage / appimage-aarch64 the x86_64 / aarch64 AppImage.
     A release without a source zip still parses (url is empty): the update can be announced, just not installed by itself."""
-    pat = {"win64": r"(?:CHD-Manager|Game-Format-Converter)-.+-win64\.zip", "appimage": r"Game-Format-Converter-.+-x86_64\.AppImage"}.get(
+    pat = {"win64": r"(?:CHD-Manager|Game-Format-Converter)-.+-win64\.zip", "win-arm64": r"Game-Format-Converter-.+-win-arm64\.zip",
+           "appimage": r"Game-Format-Converter-.+-x86_64\.AppImage", "appimage-aarch64": r"Game-Format-Converter-.+-aarch64\.AppImage"}.get(
         kind, r"(?:CHD-Manager|Game-Format-Converter)-.+-source\.zip")
     asset = next((a for a in data.get("assets", []) if re.fullmatch(pat, a["name"])), None)
     body = data.get("body") or ""
-    if kind == "win64":
-        if not asset:
-            raise RuntimeError("The latest release has no Windows zip.")
+    if kind in ("win64", "win-arm64") and not asset:
+        raise RuntimeError("The latest release has no Windows " + ("ARM64 " if kind == "win-arm64" else "") + "zip.")
+    sha = ""
+    if asset:
+        for line in body.splitlines():
+            if asset["name"] in line:
+                m = re.search(r"\b([0-9a-fA-F]{64})\b", line)
+                if m:
+                    sha = m.group(1)
+                    break
+    if not sha and kind == "win64":
         m = re.search(r"\b([0-9a-fA-F]{64})\b", body)
         sha = m.group(1) if m else ""
-    else:
-        sha = ""
-        if asset:
-            for line in body.splitlines():
-                if asset["name"] in line:
-                    m = re.search(r"\b([0-9a-fA-F]{64})\b", line)
-                    if m:
-                        sha = m.group(1)
-                        break
     if asset and not asset["browser_download_url"].startswith(APP_OWNER_PREFIX):
         raise RuntimeError("Unexpected download address: " + asset["browser_download_url"])
     return {"tag": data["tag_name"], "name": asset["name"] if asset else "", "url": asset["browser_download_url"] if asset else "",
@@ -21374,7 +21385,7 @@ class App:
                    f"Update now? It downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
                    "checks its SHA-256, test-runs the new version, then replaces the program files in this folder and restarts. "
                    f"The old files are kept in a '{SOURCE_BACKUP}' folder. Your settings, keys and chdman are not touched.")
-        elif APPIMAGE and info.get("kind") == "appimage" and info.get("url") and os.access(Path(APPIMAGE).parent, os.W_OK):
+        elif APPIMAGE and info.get("kind", "").startswith("appimage") and info.get("url") and os.access(Path(APPIMAGE).parent, os.W_OK):
             mode = "appimage"
             msg = (f"Game Format Converter Enhanced {new_v} is available (you have {APP_VER}).\n\n{notes}\n\n"
                    f"Update now? It downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
