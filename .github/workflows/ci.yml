@@ -44,9 +44,12 @@ jobs:
       - name: Smoke tests (Linux)
         if: runner.os == 'Linux'
         run: xvfb-run -a python tests/ci_smoke.py
-      - name: Smoke tests
-        if: runner.os != 'Linux'
+      - name: Smoke tests (Windows)
+        if: runner.os == 'Windows'
         run: python tests/ci_smoke.py
+      - name: Smoke tests (macOS, without conversions; see tests/ci_smoke.py)
+        if: runner.os == 'macOS'
+        run: python tests/ci_smoke.py --no-conversions
 
   scripts:
     name: Build scripts

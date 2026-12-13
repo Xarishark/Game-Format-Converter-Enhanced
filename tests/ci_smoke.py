@@ -2,6 +2,7 @@
 
 They use no games, no keys and no network: every input is made here, in a temporary folder.
 Run:  python tests/ci_smoke.py   (from the repository's folder; exits non-zero on the first failure)
+      --no-conversions  only the checks that need no Tk event loop (used on GitHub's macOS machines)
 """
 import hashlib
 import importlib.machinery
@@ -124,8 +125,13 @@ def main():
         tmp = Path(t)
         check_version(m)
         check_updater(m)
-        check_n64(tmp)
-        check_ps4_zar(m, tmp)
+        if "--no-conversions" in sys.argv:
+            # GitHub's macOS machines don't let a background job use the window system: Tk makes its (hidden) window, but
+            # its update() never returns, and the command line keeps one to run its jobs. A Mac with a desktop is not like that.
+            print("skip conversions (--no-conversions: no usable window system here)")
+        else:
+            check_n64(tmp)
+            check_ps4_zar(m, tmp)
     print("all checks passed")
 
 
