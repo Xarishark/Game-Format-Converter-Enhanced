@@ -7678,7 +7678,7 @@ def ps_game_folder_of(path):
 PS4_KEYS = {}                  # the user's own PS4 package keys, filled in by the key store: {'dk3': ..., 'fake': ..., 'debugrif': ...}
 PS4_KEY_NAMES = {"dk3": "PkgDerivedKey3Keyset", "fake": "FakeKeyset", "debugrif": "DebugRifKeyset"}
 PS4_KEY_HELP = ("PS4 packages are opened with keys that Game Format Converter Enhanced doesn't contain and never downloads. Set them up in "
-                "Console setup, PS4 fake packages, with your own shadPS4 0.7.0 or older, or the ShadPs4Plus PkgExtractor (cli: --setup with that "
+                "Console setup, PS4 fake packages, with your own shadPS4 0.7.0 or older, the ShadPs4Plus PkgExtractor or SharpEmu (cli: --setup with that "
                 "program, its folder or its download)")
 PS4_PKG_PATCH_FLAGS = 0x40300000         # the content flags shadPS4's installer takes for a patch (FIRST_PATCH, PATCHGO, SUBSEQUENT/DELTA/CUMULATIVE_PATCH)
 PS4_SECTOR = 0x1000                      # the PFS image's XTS sector
@@ -14297,12 +14297,19 @@ def _dotnet_rsa_keys(d, by_mod):
     return out
 
 
+KYTY_NO_KEYS = ("KytyPS5 contains no package keys. PS5 fake packages need none; for PS4 fake packages use shadPS4 0.7.0 or older, "
+                "the ShadPs4Plus PkgExtractor, or SharpEmu.")
+
+
 def harvest_keys(path, progress=None, stopped=None, log=None):
     """Every known key in the emulator release at path (a folder, a program file, a .zip or .7z, an AppImage on Linux, a .dmg on macOS)
     -> {key name: bytes}. Only keys whose fingerprints match are returned. Nothing is run and nothing is saved here."""
     found = {}
     with EmulatorFiles(path, stopped) as files:
         if not files:
+            src = Path(str(path))
+            if "kyty" in src.name.lower() or (src.is_dir() and any(c.name.lower().startswith("kyty") for c in src.iterdir())):
+                raise UnpackError(KYTY_NO_KEYS)
             raise UnpackError("no program files were found there. Choose the emulator's folder, its program file, or the .zip, .7z, AppImage or "
                               ".dmg it came in")
         for i, f in enumerate(files):
@@ -14478,9 +14485,9 @@ SETUP_ROWS = (                      # one entry per row of the Console setup win
          list=dict(setting="vita_licences", button="Licence list…", describe=licence_list_line, what="licence list",
                    kinds=("Licence lists", "*.tsv *.txt *.zrif *.csv *.rif *.bin"))),
     dict(id="ps4", name="PS4 fake packages", what="PS4 fake packages (fPKG) to a game folder or ZAR",
-         source="your shadPS4 0.7.0 or older, or the ShadPs4Plus PkgExtractor", pick="release",
+         source="your shadPS4 0.7.0 or older, the ShadPs4Plus PkgExtractor, or SharpEmu", pick="release",
          url="https://github.com/shadps4-emu/shadPS4/releases/tag/v.0.7.0", keys=tuple(RSA_KEY_INFO),
-         note="shadPS4 releases newer than 0.7.0 no longer contain these keys."),
+         note="shadPS4 releases newer than 0.7.0 no longer contain these keys, and KytyPS5 has none."),
     dict(id="switch", name="Switch", what="NSP and XCI with a ticket, NUP and game folders", source="your own prod.keys file (or the folder or .zip it is in; you can drop it here)", pick="keys_file",
          url="", keys=()),
 )
@@ -14488,7 +14495,7 @@ SETUP_ROWS = (                      # one entry per row of the Console setup win
 # also: (keys, what to say while they are missing, what to say when they are there): keys for more of the console's conversions;
 # list: a file or folder the row also looks in (only its path is kept, in the setting named), with its own button and a line saying what it holds)
 SETUP_NONE = ("GameCube, Wii U, 3DS, Xbox, Xbox 360, PS1, PS2, PSP discs, PS3 discs and folders, PS4 and PS Vita folders, "
-              "and every other format.")
+              "PS5 folders and fake packages, and every other format.")
 
 
 def setup_row(cid):
@@ -14552,7 +14559,9 @@ def harvest_report(found, source, programs=(), wanted=None):
         hay = (name + " " + " ".join(programs)).lower()
         if "shadps4" in hay:
             why = ("This shadPS4 is newer than 0.7.0 and no longer contains the PS4 package keys. Use shadPS4 0.7.0 or older, "
-                   "or the ShadPs4Plus PkgExtractor.")
+                   "the ShadPs4Plus PkgExtractor, or SharpEmu.")
+        elif "kyty" in hay:
+            why = KYTY_NO_KEYS
         elif "dolphin" in hay:
             why = "No Wii keys were found in this Dolphin. Choose a complete Dolphin release: its folder, Dolphin.exe, or the .zip or .7z it came in."
         elif "rpcs3" in hay or "vita3k" in hay or "ppsspp" in hay:
