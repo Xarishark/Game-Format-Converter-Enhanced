@@ -58,6 +58,8 @@ This fork's first release of its own on top of 2.1.1 (see [What this fork adds](
 - **PS3, PS4, PS5 and PS Vita** game folders and dumps to ZAR and back (PS3 experimental), named as decompilation and recompilation projects expect.
 - **PS Vita and PSP packages** unpacked as pkg2zip does: a Vita game to its NoNpDrm folder or a ZAR, its licence found by itself; a PSP game to its `EBOOT.PBP` folder or an ISO.
 - **Fix:** a PS4 game folder (and its patch) is added as one item; its `eboot.bin` is no longer taken for a disc image.
+- **ARM64 builds:** Windows on ARM (`-win-arm64.zip`) and ARM64 Linux (`-aarch64.AppImage`, experimental). Each copy updates to its own build.
+- **Automatic checks and builds:** every pull request is tested on Windows, Linux and macOS (x64 and ARM64), and releases are built by GitHub Actions. See [How releases are made](#how-releases-are-made).
 
 ## What's new in 2.1.1
 
@@ -163,11 +165,11 @@ How it was checked: CHD, CSO and ZSO were taken from ISO and back to ISO on made
 
 ### Windows
 
-1. Get `Game-Format-Converter-Enhanced-<version>-win64.zip` from the [Releases](../../releases) page and unzip it anywhere.
+1. Get `Game-Format-Converter-Enhanced-<version>-win64.zip` from the [Releases](../../releases) page and unzip it anywhere. On a Windows on ARM PC, get `...-win-arm64.zip` instead (the x64 one also runs there, under Windows' emulation, but slower).
 2. Run **Game Format Converter Enhanced.exe**.
 3. Click **Add Files** or **Add Folder** (or drag them in), check the Action column, and press **Start**.
 
-Windows 10/11, 64-bit. Python is not needed. Settings are saved in `chd_manager_settings.json` next to the exe.
+Windows 10/11, 64-bit (x64), or Windows 11 on ARM. Python is not needed. Settings are saved in `chd_manager_settings.json` next to the exe.
 
 **About warnings:** the exe is not code-signed, so Windows SmartScreen may say "unknown publisher" (choose *More info, then Run anyway*) and some antivirus programs are suspicious of this kind of packaged Python program. If you would rather not run a binary, [run it from source](#run-from-source) or [build it yourself](#build-the-exe).
 
@@ -175,7 +177,7 @@ Windows 10/11, 64-bit. Python is not needed. Settings are saved in `chd_manager_
 
 ### Linux (experimental)
 
-**AppImage (the easy way):** download `Game-Format-Converter-Enhanced-<version>-x86_64.AppImage`, allow it to run (`chmod +x`, or *Properties, Allow executing as program*), and start it. Everything it needs is inside: Python with Tk, chdman (MAME 0.289) and the game list, so nothing has to be installed. That makes it the way to go on image-based systems such as Bazzite and SteamOS, which don't have tkinter or chdman. It needs an x86_64 Linux from 2022 or later (glibc 2.35+) and a desktop session (X11 or Wayland). Settings, keys and the log are kept next to the AppImage file, like the Windows exe, or in `~/.local/share/game-format-converter-enhanced` if that folder can't be written to. The right-click menu points at the AppImage file, so keep it where it is once the menu is added (add the menu again after moving it). It updates itself: the new AppImage is downloaded beside it, checked against its SHA-256, test-run, then put in place under the same name, and the old one is kept as `<name>.previous`. The command line works too: `./Game-Format-Converter-Enhanced-<version>-x86_64.AppImage cli ...` (it needs a desktop session, like the window).
+**AppImage (the easy way):** download `Game-Format-Converter-Enhanced-<version>-x86_64.AppImage` (or `...-aarch64.AppImage` on ARM64 Linux, such as a Raspberry Pi 4 or 5 with a 64-bit system; experimental), allow it to run (`chmod +x`, or *Properties, Allow executing as program*), and start it. Everything it needs is inside: Python with Tk, chdman (MAME 0.289) and the game list, so nothing has to be installed. That makes it the way to go on image-based systems such as Bazzite and SteamOS, which don't have tkinter or chdman. It needs an x86_64 or ARM64 Linux from 2022 or later (glibc 2.35+) and a desktop session (X11 or Wayland). Settings, keys and the log are kept next to the AppImage file, like the Windows exe, or in `~/.local/share/game-format-converter-enhanced` if that folder can't be written to. The right-click menu points at the AppImage file, so keep it where it is once the menu is added (add the menu again after moving it). It updates itself: the new AppImage is downloaded beside it, checked against its SHA-256, test-run, then put in place under the same name, and the old one is kept as `<name>.previous`. The command line works too: `./Game-Format-Converter-Enhanced-<version>-x86_64.AppImage cli ...` (it needs a desktop session, like the window).
 
 **From source:** download `Game-Format-Converter-Enhanced-<version>-source.zip`, unzip it, and run `./chd-manager.sh`. It needs `python3` with tkinter and a `chdman` (for example the `mame-tools` package); if something is missing the launcher says what, why, and the exact command, and asks before running anything. Optional: `tkdnd` for drag and drop, `python3-zstandard` for RVZ, ZSO, ZAR, NUP and the 3DS compressed formats. The Windows-only parts are replaced or switched off (your desktop's trash instead of the Recycle Bin, no chdman updater). Settings, the log and the right-click menu (a KDE Dolphin service menu, GNOME Files scripts and an "Open with" entry, all inside your own `~/.local/share`) work on Linux; see *More, What to install (and why)* in the app.
 
@@ -249,7 +251,7 @@ python CHD_Manager.pyw
 
 ## Build the exe
 
-Needs Python 3 (tested with 3.12) and 7-Zip.
+Needs Python 3 (tested with 3.12 and 3.13) and 7-Zip. The exe is built for the Python that runs the script: an x64 Python makes the x64 build (`-win64.zip`, with MAME's x64 chdman), an ARM64 Python the ARM64 build (`-win-arm64.zip`, with MAME's ARM64 chdman).
 
 ```
 powershell -ExecutionPolicy Bypass -File build.ps1
@@ -259,13 +261,13 @@ This installs PyInstaller and zstandard, downloads the latest official chdman an
 
 ## Build the Linux AppImage
 
-Needs an x86_64 Linux with `podman` or `docker` (Bazzite and SteamOS have podman).
+Needs an x86_64 or ARM64 (aarch64) Linux with `podman` or `docker` (Bazzite and SteamOS have podman). It builds for the machine it runs on: `-x86_64.AppImage` on x86_64, `-aarch64.AppImage` on ARM64.
 
 ```
 ./build-appimage.sh
 ```
 
-The build runs in an Ubuntu 22.04 container, so the AppImage works on Linux from 2022 on. It downloads fixed versions of everything and checks each against a SHA-256 written in the script: MAME's source (chdman is compiled from it, which takes a few minutes the first time), Python 3.14 from [python-build-standalone](https://github.com/astral-sh/python-build-standalone), zstandard, the game list, [appimagetool](https://github.com/AppImage/appimagetool) and the AppImage runtime. Python's Tk bridge is rebuilt against Ubuntu's Tk 8.6, because the Tk that comes with python-build-standalone can only draw old bitmap fonts. The result is `dist/Game-Format-Converter-Enhanced-<version>-x86_64.AppImage`, and the script prints the line to put in the release notes (`<sha256>  <file name>`), which is where the updater reads the checksum from. Downloads and the compiled chdman are kept in `build/appimage-cache` for the next build.
+The build runs in an Ubuntu 22.04 container, so the AppImage works on Linux from 2022 on. It downloads fixed versions of everything and checks each against a SHA-256 written in the script: MAME's source (chdman is compiled from it, which takes a few minutes the first time), Python 3.14 from [python-build-standalone](https://github.com/astral-sh/python-build-standalone), zstandard, the game list, [appimagetool](https://github.com/AppImage/appimagetool) and the AppImage runtime. Python's Tk bridge is rebuilt against Ubuntu's Tk 8.6, because the Tk that comes with python-build-standalone can only draw old bitmap fonts. The result is `dist/Game-Format-Converter-Enhanced-<version>-<x86_64 or aarch64>.AppImage`, and the script prints the line to put in the release notes (`<sha256>  <file name>`), which is where the updater reads the checksum from. Downloads and the compiled chdman are kept in `build/appimage-cache` for the next build.
 
 ## Testing
 
@@ -353,6 +355,13 @@ This fork **follows the original project's version numbers** ([Game Format Conve
 | 2.1.2.1 | This fork's first release of its own on top of 2.1.2 |
 
 Releases are tagged `v` and the version (`v2.1.1.1`). The built-in updater only reads **this repository's** releases, never the original's, and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2 < 2.1.2.1, so every release of this fork is offered to an installed copy. A version written with a fourth number of 0 (2.1.1.0) is the same as 2.1.1. The version you have is shown in the window's title, on the program's version button and on the *About* page of the settings.
+
+## How releases are made
+
+Every release is built by **GitHub Actions** from this repository's code, not on anyone's own computer:
+
+- **Every pull request** is checked on Windows (x64 and ARM64), Linux (x64 and ARM64) and macOS (ARM64): the program must compile and start, an N64 ROM must convert and come back identical, a test PS4 folder must become a ZAR and unpack to identical files, and the updater must pick the right download for each kind of install (`tests/ci_smoke.py`). A pull request can only be merged into `main` once that check, *CI passed*, has succeeded.
+- **A release** starts from a version tag (`v2.1.1.1`) that must match the version in the program. The *Release* workflow runs `build.ps1` on Windows x64 and Windows ARM64 and `build-appimage.sh` on Linux x86_64 and ARM64, has each build convert a test disc with its bundled chdman, and makes a draft release with the description from `docs/releases/<version>.md` and the SHA-256 of every file. It is published by hand after a look, and only then do installed copies see it.
 
 ## Credits and license
 
