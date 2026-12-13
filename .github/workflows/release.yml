@@ -40,6 +40,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { name: x64, os: windows-latest }
@@ -79,6 +80,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { name: x86_64, os: ubuntu-latest }
@@ -100,6 +102,7 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xvfb libxft2 libxss1 >/dev/null
           img=$(ls dist/*-${{ matrix.name }}.AppImage)
+          "$img" --appimage-extract >/dev/null && { ldd squashfs-root/usr/share/*/chdman; ldd squashfs-root/usr/lib/libSDL2-2.0.so.0; } | sed 's/^/needs: /' && rm -rf squashfs-root
           xvfb-run -a "$img" --appimage-extract-and-run --smoke "$RUNNER_TEMP/smoke.json" || true
           python3 .github/check_smoke.py "$RUNNER_TEMP/smoke.json" ${{ needs.check.outputs.version }}
       - uses: actions/upload-artifact@v4
