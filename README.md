@@ -55,6 +55,7 @@ Everything in this section is by Xarishark and is not in the original project. *
 This fork's second release of its own on top of 2.1.1.
 
 - **PS3 games to SquashFS for Batocera:** a PS3 game folder or a decrypted ISO (whole or in pieces) becomes the `.squashfs` image Batocera runs PS3 games from, the same image its wiki makes with `mksquashfs "Game.ps3" "Game.squashfs"` (a folder called `Game.ps3` gives `Game.squashfs`). No Linux or command line needed. A SquashFS goes back to a `Game.ps3` folder or an ISO, and images made by `mksquashfs` are read too. Mounted correctly by the Linux kernel's SquashFS driver in testing; not yet tried in Batocera itself.
+- **Fewer antivirus false alarms on Windows:** the exe's PyInstaller launcher is now compiled from source. The stock one, shared with malware packed by PyInstaller, made 3 of 66 engines on VirusTotal flag 2.1.1.1 as ransomware; a test build scored 1 of 66.
 
 ## What's new in 2.1.1.1
 
