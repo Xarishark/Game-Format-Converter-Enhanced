@@ -9,9 +9,10 @@
           7-Zip (only to unpack MAME's download).  Nothing else is installed except the pip
           packages PyInstaller and zstandard (zstandard is needed for RVZ and ZSO).
 
-  The exe's PyInstaller launcher is compiled from source, not the prebuilt one that malware packed by PyInstaller
-  shares: with the prebuilt launcher a few antivirus engines flagged the exe as ransomware (3 of 66 on VirusTotal,
-  1 with this). It stays a one-file exe because the in-app updater replaces just that file.
+  Antivirus: 2.1.1.1 was flagged as ransomware by 3 of 66 engines on VirusTotal. Two things keep the exe clean (1 of 66
+  in tests): PyInstaller runs with a bare PATH so no stray DLLs from the build machine get packed (see step 4), and
+  its launcher is compiled from source rather than the prebuilt one malware packed by PyInstaller shares. It stays a
+  one-file exe because the in-app updater replaces just that file.
 
   Run from this folder:
       powershell -ExecutionPolicy Bypass -File build.ps1
@@ -102,11 +103,33 @@ if (-not ((Test-Path $gameDb) -and ((Get-FileHash $gameDb -Algorithm SHA256).Has
 }
 
 # ---- 4. exe
+# PyInstaller runs with only Python's and Windows' own folders on PATH. Otherwise it packs whatever DLLs the build machine
+# has lying around: on GitHub's Windows runners an OpenSSL install (found for the program's find_library("libcrypto-3-x64"),
+# which only Linux and macOS use) and, with it, ~45 copies of Windows' own C runtime (ucrtbase.dll, api-ms-win-*.dll).
+# A one-file exe that unpacks those and loads them is what three antivirus engines flagged as ransomware.
 Write-Host "Building the exe..."
-& python -m PyInstaller --noconfirm --clean --onefile --windowed --noupx --name "Game Format Converter Enhanced" `
-    --icon "$root\assets\icon.ico" --add-data "${chdman};." --hidden-import zstandard --hidden-import zstandard.backend_c `
-    --distpath "$root\build\exe" --workpath "$root\build\work" --specpath "$root\build" "$root\CHD_Manager.pyw"
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$root\build\exe\Game Format Converter Enhanced.exe")) { Fail "PyInstaller failed." }
+$pyexe = (& python -c "import sys; print(sys.executable)").Trim()
+$pydirs = (& python -c "import sys, os; print(';'.join(dict.fromkeys(os.path.join(p, s) for p in (sys.prefix, sys.base_prefix) for s in ('', 'Scripts', 'DLLs'))))").Trim()
+$savedPath = $env:PATH
+$env:PATH = "$pydirs;$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem"
+try {
+    & $pyexe -m PyInstaller --noconfirm --clean --onefile --windowed --noupx --name "Game Format Converter Enhanced" `
+        --icon "$root\assets\icon.ico" --add-data "${chdman};." --hidden-import zstandard --hidden-import zstandard.backend_c `
+        --distpath "$root\build\exe" --workpath "$root\build\work" --specpath "$root\build" "$root\CHD_Manager.pyw"
+    $piRc = $LASTEXITCODE
+} finally {
+    $env:PATH = $savedPath
+}
+if ($piRc -ne 0 -or -not (Test-Path "$root\build\exe\Game Format Converter Enhanced.exe")) { Fail "PyInstaller failed." }
+# Check what went in: none of the build machine's stray DLLs.
+$stray = & python -c @'
+import re, sys
+from PyInstaller.archive.readers import CArchiveReader
+names = list(CArchiveReader(sys.argv[1]).toc)
+print(' '.join(n for n in names if re.fullmatch(r'(?i)(api-ms-win-.*|ucrtbase|libcrypto-3-x64|libssl-3-x64)[.]dll', n)))
+'@ "$root\build\exe\Game Format Converter Enhanced.exe"
+if ($LASTEXITCODE -ne 0) { Fail "Could not list what is inside the exe." }
+if ($stray) { Fail "The exe picked up DLLs from the build machine that it must not carry: $($stray -join ', ')" }
 
 # ---- 5. portable folder + zip
 $ver = (Select-String -Path "$root\CHD_Manager.pyw" -Pattern '^APP_VER\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
