@@ -58,6 +58,7 @@ This fork's first release of its own on top of 2.1.1 (see [What this fork adds](
 - **PS3, PS4, PS5 and PS Vita** game folders and dumps to ZAR and back (PS3 experimental), named as decompilation and recompilation projects expect.
 - **PS Vita and PSP packages** unpacked as pkg2zip does: a Vita game to its NoNpDrm folder or a ZAR, its licence found by itself; a PSP game to its `EBOOT.PBP` folder or an ISO.
 - **Fix:** a PS4 game folder (and its patch) is added as one item; its `eboot.bin` is no longer taken for a disc image.
+- **Fix (Linux AppImage):** chdman inside the AppImage no longer needs SDL2 installed on the system. Before, every CHD conversion failed with *code 127* on a Linux without SDL2 (a plain Ubuntu, for one); Bazzite and SteamOS have it, so they weren't affected.
 - **ARM64 builds:** Windows on ARM (`-win-arm64.zip`) and ARM64 Linux (`-aarch64.AppImage`, experimental). Each copy updates to its own build.
 - **Automatic checks and builds:** every pull request is tested on Windows, Linux and macOS (x64 and ARM64), and releases are built by GitHub Actions. See [How releases are made](#how-releases-are-made).
 
