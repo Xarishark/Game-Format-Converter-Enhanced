@@ -144,10 +144,21 @@ rm -rf "$lib/test" "$lib/idlelib" "$lib/ensurepip" "$lib/lib2to3" "$lib/turtlede
 find "$app/usr/python" -name __pycache__ -type d -prune -exec rm -rf {} +
 cp "$root/CHD_Manager.pyw" "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.txt" "$root/README.md" "$cache/gameInfo.db" "$share/"
 cp "$chdman" "$share/chdman"
-# MAME links SDL2 even into its tools, so chdman needs libSDL2, which many systems (a plain Ubuntu, for one) don't have.
-# It is bundled, and chdman is told to look for libraries in the AppImage's usr/lib first.
-cp -L "/usr/lib/$ARCH-linux-gnu/libSDL2-2.0.so.0" "$app/usr/lib/"
-mkdir -p "$app/usr/share/doc/libsdl2-2.0-0" && cp /usr/share/doc/libsdl2-2.0-0/copyright "$app/usr/share/doc/libsdl2-2.0-0/"
+# MAME links SDL2 even into its tools, but chdman only refers to SDL for the clipboard (MAME's osdlib_unix.cpp), which a
+# command-line tool never uses. Rather than need libSDL2 on the system (a plain Ubuntu doesn't have it) or bundle it with
+# the ~25 libraries it pulls in, a stand-in libSDL2-2.0.so.0 with just those functions ("no clipboard") is bundled.
+cat > "$work/sdl_stub.c" <<'STUB'
+#include <stdlib.h>
+int SDL_HasClipboardText(void) { return 0; }
+char *SDL_GetClipboardText(void) { char *s = malloc(1); if (s) s[0] = 0; return s; }
+int SDL_SetClipboardText(const char *text) { (void)text; return -1; }
+const char *SDL_GetError(void) { return "no clipboard in this chdman"; }
+void SDL_free(void *mem) { free(mem); }
+STUB
+gcc -O2 -shared -fPIC -Wl,-soname,libSDL2-2.0.so.0 -o "$app/usr/lib/libSDL2-2.0.so.0" "$work/sdl_stub.c"
+missing=$(nm -D --undefined-only "$share/chdman" | awk '$2 ~ /^SDL_/ {sub(/@.*/, "", $2); print $2}' | while read -r s; do
+    nm -D --defined-only "$app/usr/lib/libSDL2-2.0.so.0" | awk '{print $3}' | grep -qx "$s" || echo "$s"; done)
+[ -z "$missing" ] || { echo "chdman uses SDL functions the stand-in lacks: $missing" >&2; exit 1; }
 patchelf --set-rpath '$ORIGIN/../../lib' "$share/chdman"
 cat > "$app/AppRun" <<EOF
 #!/bin/sh
