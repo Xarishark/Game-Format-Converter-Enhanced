@@ -4,9 +4,14 @@
                              or dist\Game-Format-Converter-Enhanced-<version>-win-arm64.zip   (ARM64)
   and the source zip:           dist\Game-Format-Converter-Enhanced-<version>-source.zip   (CHD_Manager.pyw + chd-manager.sh + licenses + README)
 
-  Needs:  Python 3 with tkinter (tested with 3.12; the python.org install has it) and
+  Needs:  Python 3 with tkinter (tested with 3.12; the python.org install has it),
+          Visual Studio or its Build Tools with the C++ workload (PyInstaller's launcher is compiled here), and
           7-Zip (only to unpack MAME's download).  Nothing else is installed except the pip
           packages PyInstaller and zstandard (zstandard is needed for RVZ and ZSO).
+
+  The exe's PyInstaller launcher is compiled from source, not the prebuilt one that malware packed by PyInstaller
+  shares: with the prebuilt launcher a few antivirus engines flagged the exe as ransomware (3 of 66 on VirusTotal,
+  1 with this). It stays a one-file exe because the in-app updater replaces just that file.
 
   Run from this folder:
       powershell -ExecutionPolicy Bypass -File build.ps1
@@ -32,10 +37,16 @@ Write-Host "Building for $pyarch ($zipTag)"
 & python -c "import tkinter" 2>$null
 if ($LASTEXITCODE -ne 0) { Fail "This Python has no tkinter. Reinstall Python from python.org with the 'tcl/tk' option ticked." }
 
-# ---- 2. PyInstaller and zstandard
-Write-Host "Installing/updating PyInstaller and zstandard (pip)..."
-& python -m pip install --quiet --upgrade pyinstaller zstandard
-if ($LASTEXITCODE -ne 0) { Fail "Could not install PyInstaller and zstandard." }
+# ---- 2. PyInstaller (its launcher compiled from source) and zstandard
+Write-Host "Installing/updating zstandard (pip)..."
+& python -m pip install --quiet --upgrade zstandard
+if ($LASTEXITCODE -ne 0) { Fail "Could not install zstandard." }
+Write-Host "Installing PyInstaller from source and compiling its launcher (a few minutes)..."
+$env:PYINSTALLER_COMPILE_BOOTLOADER = "1"
+& python -m pip install --quiet --upgrade --force-reinstall --no-cache-dir --no-binary pyinstaller pyinstaller
+$pipRc = $LASTEXITCODE
+Remove-Item Env:PYINSTALLER_COMPILE_BOOTLOADER
+if ($pipRc -ne 0) { Fail "Could not build PyInstaller from source. It needs Visual Studio or its Build Tools with the C++ workload." }
 
 # ---- 3. chdman
 New-Item -ItemType Directory -Force "$root\build" | Out-Null
@@ -92,7 +103,7 @@ if (-not ((Test-Path $gameDb) -and ((Get-FileHash $gameDb -Algorithm SHA256).Has
 
 # ---- 4. exe
 Write-Host "Building the exe..."
-& python -m PyInstaller --noconfirm --clean --onefile --windowed --name "Game Format Converter Enhanced" `
+& python -m PyInstaller --noconfirm --clean --onefile --windowed --noupx --name "Game Format Converter Enhanced" `
     --icon "$root\assets\icon.ico" --add-data "${chdman};." --hidden-import zstandard --hidden-import zstandard.backend_c `
     --distpath "$root\build\exe" --workpath "$root\build\work" --specpath "$root\build" "$root\CHD_Manager.pyw"
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$root\build\exe\Game Format Converter Enhanced.exe")) { Fail "PyInstaller failed." }

@@ -264,13 +264,13 @@ python CHD_Manager.pyw
 
 ## Build the exe
 
-Needs Python 3 (tested with 3.12 and 3.13) and 7-Zip. The exe is built for the Python that runs the script: an x64 Python makes the x64 build (`-win64.zip`, with MAME's x64 chdman), an ARM64 Python the ARM64 build (`-win-arm64.zip`, with MAME's ARM64 chdman).
+Needs Python 3 (tested with 3.12 and 3.13), 7-Zip, and Visual Studio or its Build Tools with the C++ workload. The exe is built for the Python that runs the script: an x64 Python makes the x64 build (`-win64.zip`, with MAME's x64 chdman), an ARM64 Python the ARM64 build (`-win-arm64.zip`, with MAME's ARM64 chdman).
 
 ```
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-This installs PyInstaller and zstandard, downloads the latest official chdman and the game list (checking the SHA-256 of both), builds `Game Format Converter Enhanced.exe`, and writes the portable folder, the Windows zip and the source zip to `dist/`. Use `-ChdmanPath` to supply your own chdman.
+This installs zstandard and PyInstaller, compiling PyInstaller's launcher from source (the prebuilt launcher is shared with malware packed by PyInstaller, and a few antivirus engines flagged the exe for it), downloads the latest official chdman and the game list (checking the SHA-256 of both), builds `Game Format Converter Enhanced.exe`, and writes the portable folder, the Windows zip and the source zip to `dist/`. Use `-ChdmanPath` to supply your own chdman.
 
 ## Build the Linux AppImage
 
