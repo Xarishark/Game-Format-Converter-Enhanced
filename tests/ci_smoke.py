@@ -8,6 +8,7 @@ import importlib.machinery
 import importlib.util
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,12 +26,21 @@ def load_program():
     return mod
 
 
-def cli(*args):
-    r = subprocess.run([sys.executable, str(PROGRAM), "cli", *map(str, args)], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=600)
-    out = (r.stdout or "") + (r.stderr or "")
-    if r.returncode != 0:
-        raise AssertionError(f"cli {' '.join(map(str, args))} exited {r.returncode}:\n{out}")
+def cli(*args, timeout=180):
+    cmd = [sys.executable, "-X", "faulthandler", str(PROGRAM), "cli", *map(str, args)]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":                 # faulthandler prints every thread's stack on SIGABRT: where it hung
+            proc.send_signal(signal.SIGABRT)
+        else:
+            proc.kill()
+        stdout, stderr = proc.communicate(timeout=60)
+        raise AssertionError(f"cli {' '.join(map(str, args))} hung for {timeout} s:\n{stdout}\n{stderr}") from None
+    out = (stdout or "") + (stderr or "")
+    if proc.returncode != 0:
+        raise AssertionError(f"cli {' '.join(map(str, args))} exited {proc.returncode}:\n{out}")
     return out
 
 
