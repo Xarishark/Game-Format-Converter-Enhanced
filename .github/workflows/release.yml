@@ -1,0 +1,147 @@
+# Builds every download and makes a DRAFT release from a version tag (v2.1.1.1). Nothing is published by itself:
+# look the draft over on GitHub and press Publish. Installed copies only see published releases.
+#
+#   1. Set APP_VER in CHD_Manager.pyw and write docs/releases/<version>.md (the release's description).
+#   2. Merge to main, then:  git tag v<version> && git push origin v<version>
+#
+# Run by hand (Actions, Release, Run workflow) it only builds, and keeps the files as the run's artifacts: a test build.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Version and notes
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: v
+        name: Tag matches APP_VER, release notes exist
+        run: |
+          ver=$(sed -n 's/^APP_VER = "\([^"]*\)".*/\1/p' CHD_Manager.pyw | tr -d '\r')
+          [ -n "$ver" ] || { echo "::error::APP_VER not found in CHD_Manager.pyw"; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$ver" ] || { echo "::error::The tag $GITHUB_REF_NAME doesn't match APP_VER $ver"; exit 1; }
+            [ -s "docs/releases/$ver.md" ] || { echo "::error::docs/releases/$ver.md (the release's description) is missing"; exit 1; }
+          fi
+
+  windows:
+    name: Windows ${{ matrix.name }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - { name: x64, os: windows-latest }
+          - { name: ARM64, os: windows-11-arm }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Build (build.ps1)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
+      - name: Test the built exe (its own self-check, an ISO to CHD with the bundled chdman, verified)
+        shell: powershell
+        run: |
+          $exe = "dist\Game Format Converter Enhanced\Game Format Converter Enhanced.exe"
+          $report = "$env:RUNNER_TEMP\smoke.json"
+          Start-Process -FilePath $exe -ArgumentList "--smoke", "`"$report`"" -Wait
+          python .github/check_smoke.py $report ${{ needs.check.outputs.version }}
+      - name: Keep the zips (the source zip from x64 only)
+        shell: bash
+        run: |
+          mkdir out
+          cp dist/*-win64.zip dist/*-win-arm64.zip out/ 2>/dev/null || true
+          [ "${{ matrix.name }}" = x64 ] && cp dist/*-source.zip out/
+          ls -l out
+          [ -n "$(ls out/*win*.zip)" ]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  appimage:
+    name: AppImage ${{ matrix.name }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      matrix:
+        include:
+          - { name: x86_64, os: ubuntu-latest }
+          - { name: aarch64, os: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v5
+      - name: Downloads and chdman from earlier builds
+        uses: actions/cache@v4
+        with:
+          path: build/appimage-cache
+          key: appimage-${{ matrix.name }}-${{ hashFiles('build-appimage.sh') }}
+          restore-keys: appimage-${{ matrix.name }}-
+      - name: Build (build-appimage.sh, in Ubuntu 22.04)
+        run: ./build-appimage.sh
+      - name: Let the cache be saved
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" build dist || true
+      - name: Test the AppImage (its own self-check, an ISO to CHD with the bundled chdman, verified)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xvfb libxft2 libxss1 >/dev/null
+          img=$(ls dist/*-${{ matrix.name }}.AppImage)
+          xvfb-run -a "$img" --appimage-extract-and-run --smoke "$RUNNER_TEMP/smoke.json" || true
+          python3 .github/check_smoke.py "$RUNNER_TEMP/smoke.json" ${{ needs.check.outputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage-${{ matrix.name }}
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: [check, windows, appimage]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Notes with checksums
+        run: |
+          ver=${{ needs.check.outputs.version }}
+          cp "docs/releases/$ver.md" notes.md
+          {
+            echo
+            echo "## Checksums (SHA-256)"
+            echo "The built-in updater checks every download against these lines."
+            echo
+            echo '```'
+            # the win64 line first: releases before 2.1.1.1 take the first checksum in the notes as the Windows zip's
+            for f in win64.zip win-arm64.zip x86_64.AppImage aarch64.AppImage source.zip; do
+              (cd files && sha256sum "Game-Format-Converter-Enhanced-$ver-$f")
+            done
+            echo '```'
+          } >> notes.md
+          cat notes.md
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver=${{ needs.check.outputs.version }}
+          gh release create "v$ver" --draft --verify-tag --title "Game Format Converter Enhanced $ver" \
+            --notes-file notes.md files/*

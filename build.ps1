@@ -1,6 +1,7 @@
 <#
   Builds the portable release:  dist\Game Format Converter Enhanced\  (Game Format Converter Enhanced.exe + chdman.exe + gameInfo.db + licenses)
-  a zip of it:                  dist\Game-Format-Converter-Enhanced-<version>-win64.zip
+  a zip of it:                  dist\Game-Format-Converter-Enhanced-<version>-win64.zip       (x64)
+                             or dist\Game-Format-Converter-Enhanced-<version>-win-arm64.zip   (ARM64)
   and the source zip:           dist\Game-Format-Converter-Enhanced-<version>-source.zip   (CHD_Manager.pyw + chd-manager.sh + licenses + README)
 
   Needs:  Python 3 with tkinter (tested with 3.12; the python.org install has it) and
@@ -24,6 +25,10 @@ function Fail($msg) { Write-Host "`nERROR: $msg" -ForegroundColor Red; exit 1 }
 # ---- 1. Python
 try { $pyver = & python --version 2>&1 } catch { Fail "Python was not found. Install Python 3 from python.org (tick 'Add python.exe to PATH')." }
 Write-Host "Using $pyver"
+# The exe is built for the Python that builds it: an x64 Python makes the x64 release, an ARM64 Python the ARM64 one.
+$pyarch = (& python -c "import platform; print(platform.machine())").Trim().ToUpper()
+if ($pyarch -eq 'ARM64') { $zipTag = 'win-arm64'; $mameArch = 'arm64' } else { $zipTag = 'win64'; $mameArch = '(x64|64bit)' }
+Write-Host "Building for $pyarch ($zipTag)"
 & python -c "import tkinter" 2>$null
 if ($LASTEXITCODE -ne 0) { Fail "This Python has no tkinter. Reinstall Python from python.org with the 'tcl/tk' option ticked." }
 
@@ -42,7 +47,7 @@ if ($ChdmanPath) {
 } else {
     Write-Host "Looking up the latest MAME release on GitHub..."
     $rel = Invoke-RestMethod "https://api.github.com/repos/mamedev/mame/releases/latest" -Headers @{ 'User-Agent' = 'Game-Format-Converter-build' }
-    $asset = $rel.assets | Where-Object { $_.name -match '^mame\d+b_(x64|64bit)\.exe$' } | Select-Object -First 1
+    $asset = $rel.assets | Where-Object { $_.name -match "^mame\d+b_$mameArch\.exe$" } | Select-Object -First 1
     $sumsAsset = $rel.assets | Where-Object { $_.name -eq 'SHA256SUMS' } | Select-Object -First 1
     if (-not $asset -or -not $sumsAsset) { Fail "Could not find the Windows download or SHA256SUMS in release $($rel.tag_name). MAME may have renamed it; download chdman by hand and use -ChdmanPath." }
     foreach ($u in @($asset.browser_download_url, $sumsAsset.browser_download_url)) {
@@ -101,7 +106,7 @@ Copy-Item "$root\build\exe\Game Format Converter Enhanced.exe" $out
 Copy-Item $chdman "$out\chdman.exe"
 Copy-Item $gameDb "$out\gameInfo.db"
 Copy-Item "$root\LICENSE", "$root\THIRD_PARTY_NOTICES.txt", "$root\README.md", "$root\chdm.cmd" $out
-$zip = "$root\dist\Game-Format-Converter-Enhanced-$ver-win64.zip"
+$zip = "$root\dist\Game-Format-Converter-Enhanced-$ver-$zipTag.zip"
 Compress-Archive -Path $out -DestinationPath $zip -Force
 
 # ---- 6. source zip (Linux/macOS, and anyone who would rather not run the exe). Python's zipfile is used because
