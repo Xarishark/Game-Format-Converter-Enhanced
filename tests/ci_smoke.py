@@ -101,6 +101,49 @@ def check_ps4_zar(m, tmp):
     print("ok  PS4 folder -> ZAR -> folder, every file identical")
 
 
+def make_ps3_folder(m, game):
+    (game / "PS3_GAME" / "USRDIR" / "many").mkdir(parents=True)
+    (game / "PS3_GAME" / "PARAM.SFO").write_bytes(m.build_sfo([
+        ("CATEGORY", "DG", 4), ("TITLE", "CI PS3 Game", 128), ("TITLE_ID", "BLUS99999", 16)]))
+    (game / "PS3_DISC.SFB").write_bytes(b".SFB" + bytes(60))
+    (game / "PS3_GAME" / "USRDIR" / "EBOOT.BIN").write_bytes(b"SCE\0" + os.urandom(400_000))
+    (game / "PS3_GAME" / "USRDIR" / "zeros.bin").write_bytes(bytes(600_000))           # whole blocks of zeros are stored as holes
+    (game / "PS3_GAME" / "USRDIR" / "text.txt").write_bytes(b"hello " * 50_000)
+    (game / "PS3_GAME" / "USRDIR" / "empty.bin").write_bytes(b"")
+    (game / "PS3_GAME" / "TROPDIR").mkdir()
+    for i in range(300):                                                                 # more than one directory header and metadata block
+        (game / "PS3_GAME" / "USRDIR" / "many" / f"file{i:03d}.dat").write_bytes(os.urandom(i * 37))
+
+
+def check_squashfs_module(m, tmp):
+    game = tmp / "sqfs" / "Module.ps3"
+    make_ps3_folder(m, game)
+    ents, read, close = m.ps3_folder_source(game)
+    img = tmp / "sqfs" / "module.squashfs"
+    m.write_squashfs(img, ents, read)
+    e2, r2, c2 = m.squashfs_source(img)
+    try:
+        assert m.entries_match((ents, read), (e2, r2)), "the SquashFS image didn't read back the same as the folder"
+    finally:
+        c2()
+    assert img.read_bytes()[:4] == b"hsqs" and img.stat().st_size % 4096 == 0, "not a SquashFS image padded to 4 KiB"
+    print("ok  SquashFS written and read back, every file identical")
+
+
+def check_ps3_squashfs(m, tmp):
+    game = tmp / "ps3" / "CI Test.ps3"
+    make_ps3_folder(m, game)
+    listing = cli(game, "--list")
+    assert "PS3" in listing and "squashfs" in listing, f"the PS3 folder wasn't offered SquashFS:\n{listing}"
+    cli(game, "--to", "squashfs", "-o", tmp / "ps3" / "sq")
+    img = tmp / "ps3" / "sq" / "CI Test.squashfs"
+    assert img.is_file(), f"no 'CI Test.squashfs' in {list((tmp / 'ps3' / 'sq').iterdir())}"
+    cli(img, "--to", "folder", "-o", tmp / "ps3" / "back")
+    back = tmp / "ps3" / "back" / "CI Test.ps3"
+    assert tree(back) == tree(game), "the SquashFS didn't unpack to the same files"
+    print("ok  PS3 folder -> SquashFS -> folder, every file identical")
+
+
 def check_updater(m):
     v = m.APP_VER
     kinds = {"win64": "win64.zip", "win-arm64": "win-arm64.zip", "appimage": "x86_64.AppImage",
@@ -125,6 +168,7 @@ def main():
         tmp = Path(t)
         check_version(m)
         check_updater(m)
+        check_squashfs_module(m, tmp)
         if "--no-conversions" in sys.argv:
             # GitHub's macOS machines don't let a background job use the window system: Tk makes its (hidden) window, but
             # its update() never returns, and the command line keeps one to run its jobs. A Mac with a desktop is not like that.
@@ -132,6 +176,7 @@ def main():
         else:
             check_n64(tmp)
             check_ps4_zar(m, tmp)
+            check_ps3_squashfs(m, tmp)
     print("all checks passed")
 
 
