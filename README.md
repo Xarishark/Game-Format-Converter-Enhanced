@@ -55,7 +55,7 @@ Everything in this section is by Xarishark and is not in the original project. *
 This fork's second release of its own on top of 2.1.1.
 
 - **PS3 games to SquashFS for Batocera:** a PS3 game folder or a decrypted ISO (whole or in pieces) becomes the `.squashfs` image Batocera runs PS3 games from, the same image its wiki makes with `mksquashfs "Game.ps3" "Game.squashfs"` (a folder called `Game.ps3` gives `Game.squashfs`). No Linux or command line needed. A SquashFS goes back to a `Game.ps3` folder or an ISO, and images made by `mksquashfs` are read too. Mounted correctly by the Linux kernel's SquashFS driver in testing; not yet tried in Batocera itself.
-- **Fewer antivirus false alarms on Windows:** 3 of 66 engines on VirusTotal flagged 2.1.1.1 as ransomware. The exe no longer carries about 45 DLLs it never needed (picked up from GitHub's build machine), and PyInstaller's launcher is compiled from source; a test build scored 1 of 66.
+- **The Windows exe is 3 MB smaller:** it no longer carries about 45 DLLs it never used, picked up from the build machine.
 
 ## What's new in 2.1.1.1
 
@@ -265,13 +265,13 @@ python CHD_Manager.pyw
 
 ## Build the exe
 
-Needs Python 3 (tested with 3.12 and 3.13), 7-Zip, and Visual Studio or its Build Tools with the C++ workload. The exe is built for the Python that runs the script: an x64 Python makes the x64 build (`-win64.zip`, with MAME's x64 chdman), an ARM64 Python the ARM64 build (`-win-arm64.zip`, with MAME's ARM64 chdman).
+Needs Python 3 (tested with 3.12 and 3.13) and 7-Zip. The exe is built for the Python that runs the script: an x64 Python makes the x64 build (`-win64.zip`, with MAME's x64 chdman), an ARM64 Python the ARM64 build (`-win-arm64.zip`, with MAME's ARM64 chdman).
 
 ```
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-This installs zstandard and PyInstaller, compiling PyInstaller's launcher from source (the prebuilt launcher is shared with malware packed by PyInstaller), downloads the latest official chdman and the game list (checking the SHA-256 of both), builds `Game Format Converter Enhanced.exe` with only Python's and Windows' own folders on `PATH` (so no stray DLLs from the build machine get packed in; the build stops if any does), and writes the portable folder, the Windows zip and the source zip to `dist/`. Use `-ChdmanPath` to supply your own chdman.
+This installs PyInstaller and zstandard, downloads the latest official chdman and the game list (checking the SHA-256 of both), builds `Game Format Converter Enhanced.exe` with only Python's and Windows' own folders on `PATH` (so no stray DLLs from the build machine get packed in; the build stops if any does), and writes the portable folder, the Windows zip and the source zip to `dist/`. Use `-ChdmanPath` to supply your own chdman.
 
 ## Build the Linux AppImage
 
