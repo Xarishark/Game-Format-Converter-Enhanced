@@ -1,0 +1,75 @@
+# Checks every pull request (and main after each merge) on Windows, Linux and macOS, x64 and ARM64.
+# "CI passed" is the one check that branch protection requires before a pull request can be merged.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x64, os: windows-latest }
+          - { name: Windows ARM64, os: windows-11-arm }
+          - { name: Linux x64, os: ubuntu-latest }
+          - { name: Linux ARM64, os: ubuntu-24.04-arm }
+          - { name: macOS ARM64, os: macos-latest }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install zstandard
+        run: python -m pip install --quiet --disable-pip-version-check zstandard
+      - name: Compile
+        run: python -m py_compile CHD_Manager.pyw tests/ci_smoke.py
+      - name: Tk and a virtual display (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xvfb tk8.6 >/dev/null
+      - name: Smoke tests (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python tests/ci_smoke.py
+      - name: Smoke tests
+        if: runner.os != 'Linux'
+        run: python tests/ci_smoke.py
+
+  scripts:
+    name: Build scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell scripts parse
+        run: sh -n build-appimage.sh && sh -n chd-manager.sh
+      - name: build.ps1 parses
+        shell: pwsh
+        run: |
+          $t = $null; $e = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/build.ps1", [ref]$t, [ref]$e)
+          if ($e.Count) { $e | ForEach-Object { Write-Host "::error::$($_.Message) (line $($_.Extent.StartLineNumber))" }; exit 1 }
+
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [test, scripts]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job succeeded
+        run: |
+          echo "test: ${{ needs.test.result }}, scripts: ${{ needs.scripts.result }}"
+          [ "${{ needs.test.result }}" = success ] && [ "${{ needs.scripts.result }}" = success ]
