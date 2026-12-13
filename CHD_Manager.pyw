@@ -39,7 +39,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "Game Format Converter Enhanced"          # this fork's name, so it isn't mistaken for the original; files, menus and the .exe keep the old name
-APP_VER = "2.1.1"
+APP_VER = "2.1.1.1"
 FROZEN = getattr(sys, "frozen", False)          # True when running as the packaged .exe
 HERE = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
 BUNDLE = HERE                                   # where the program's own files are (the same as HERE, except in the AppImage)
@@ -2104,29 +2104,94 @@ def _bcrypt():
     return _BC
 
 
+_SSL = None
+
+
+def _libcrypto():
+    """The system's OpenSSL (libcrypto) through ctypes, loaded once, with the few functions AES needs described to ctypes; None when there is none.
+    Linux and macOS have it; on Windows the other two ways (the 'cryptography' package, bcrypt) come first, so it is hardly ever needed there."""
+    global _SSL
+    if _SSL is None:
+        import ctypes.util
+        name = ctypes.util.find_library("crypto") or ctypes.util.find_library("libcrypto-3-x64") or ctypes.util.find_library("libcrypto-3")
+        if not name:
+            _SSL = False
+            return None
+        try:
+            lib = ctypes.CDLL(name)
+            V, I, P = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
+            lib.EVP_CIPHER_CTX_new.restype = V
+            lib.EVP_CIPHER_CTX_new.argtypes = []
+            lib.EVP_CIPHER_CTX_free.argtypes = [V]
+            lib.EVP_aes_128_cbc.restype = V
+            lib.EVP_aes_128_cbc.argtypes = []
+            lib.EVP_CipherInit_ex.argtypes = [V, V, V, P, P, I]
+            lib.EVP_CIPHER_CTX_set_padding.argtypes = [V, I]
+            lib.EVP_CipherUpdate.argtypes = [V, P, ctypes.POINTER(I), P, I]
+            _SSL = lib
+        except (OSError, AttributeError):
+            _SSL = False
+    return _SSL or None
+
+
 class AesCbc:
-    """AES-128 in CBC mode through Windows' own crypto library (no extra package needed)."""
+    """AES-128 in CBC mode (no padding; the data is a whole number of 16-byte blocks), made with what this computer already has, in the same order as
+    aes_ecb: the 'cryptography' package if it is installed, then Windows' own crypto library (bcrypt), then the system's OpenSSL (Linux and macOS
+    always have one). Nothing is bundled. Every way gives the same bytes; each crypt() call starts afresh from the iv it is given, so one AesCbc can
+    be used from several threads at once."""
 
     def __init__(self, key):
-        dll = _bcrypt()
-        self.dll = dll
-        alg = ctypes.c_void_p()
-        if dll.BCryptOpenAlgorithmProvider(ctypes.byref(alg), "AES", None, 0):
-            raise UnpackError("Windows' AES library isn't available")
-        mode = ctypes.create_unicode_buffer("ChainingModeCBC")
-        dll.BCryptSetProperty(alg, "ChainingMode", ctypes.cast(mode, ctypes.c_void_p), ctypes.sizeof(mode), 0)
-        self.key = ctypes.c_void_p()
-        dll.BCryptGenerateSymmetricKey(alg, ctypes.byref(self.key), None, 0, bytes(key), 16, 0)
+        self.raw = bytes(key)
+        self.kind = None
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            self._c = (Cipher, algorithms.AES(self.raw), modes.CBC)
+            self.kind = "cryptography"
+            return
+        except Exception:  # noqa: BLE001  (not installed, or too old)
+            pass
+        if os.name == "nt":
+            dll = _bcrypt()
+            self.dll = dll
+            alg = ctypes.c_void_p()
+            if dll.BCryptOpenAlgorithmProvider(ctypes.byref(alg), "AES", None, 0):
+                raise UnpackError("Windows' AES library isn't available")
+            mode = ctypes.create_unicode_buffer("ChainingModeCBC")
+            dll.BCryptSetProperty(alg, "ChainingMode", ctypes.cast(mode, ctypes.c_void_p), ctypes.sizeof(mode), 0)
+            self.key = ctypes.c_void_p()
+            dll.BCryptGenerateSymmetricKey(alg, ctypes.byref(self.key), None, 0, self.raw, 16, 0)
+            self.kind = "bcrypt"
+            return
+        if not _libcrypto():
+            raise UnpackError("this computer has no AES library the program can use (on Linux install OpenSSL, or Python's 'cryptography' package)")
+        self.kind = "openssl"
 
     def crypt(self, data, iv=bytes(16), decrypt=False):
         n = len(data)
-        out = ctypes.create_string_buffer(n)
-        res = ctypes.c_ulong()
-        ivb = ctypes.create_string_buffer(bytes(iv), 16)
-        fn = self.dll.BCryptDecrypt if decrypt else self.dll.BCryptEncrypt
-        if fn(self.key, bytes(data), n, None, ivb, 16, out, n, ctypes.byref(res), 0):
-            raise UnpackError("AES failed")
-        return out.raw
+        if self.kind == "cryptography":
+            Cipher, alg, cbc = self._c
+            c = Cipher(alg, cbc(bytes(iv)))
+            return (c.decryptor() if decrypt else c.encryptor()).update(bytes(data))
+        if self.kind == "bcrypt":
+            out = ctypes.create_string_buffer(n)
+            res = ctypes.c_ulong()
+            ivb = ctypes.create_string_buffer(bytes(iv), 16)
+            fn = self.dll.BCryptDecrypt if decrypt else self.dll.BCryptEncrypt
+            if fn(self.key, bytes(data), n, None, ivb, 16, out, n, ctypes.byref(res), 0):
+                raise UnpackError("AES failed")
+            return out.raw
+        lib = _libcrypto()
+        ctx = lib.EVP_CIPHER_CTX_new()
+        try:
+            out, got = ctypes.create_string_buffer(n + 16), ctypes.c_int(0)
+            if not lib.EVP_CipherInit_ex(ctx, lib.EVP_aes_128_cbc(), None, self.raw, bytes(iv), 0 if decrypt else 1):
+                raise UnpackError("AES failed (the system's OpenSSL)")
+            lib.EVP_CIPHER_CTX_set_padding(ctx, 0)              # the data is whole blocks: no padding is added or taken off
+            if not lib.EVP_CipherUpdate(ctx, out, ctypes.byref(got), bytes(data), n):
+                raise UnpackError("AES failed (the system's OpenSSL)")
+            return out.raw[:got.value]
+        finally:
+            lib.EVP_CIPHER_CTX_free(ctx)
 
 
 # ---- the lagged-Fibonacci generator that fills the unused parts of GameCube and Wii discs
@@ -2772,7 +2837,6 @@ class KeyNeeded(UnpackError):
 
 
 WII_KEYS = [None, None]                  # the Wii common key and the Korean one, only ever from the user's own files
-WII_TOOL = [""]                          # the user's DolphinTool.exe, when there is one
 WII_SCRUB = [True]
 KEYS_DIR = HERE / "keys"
 KEYS_README = """Put your own Wii keys in this folder. Game Format Converter Enhanced doesn't contain them and never downloads them.
@@ -2784,10 +2848,14 @@ characters (16 bytes), for example one line:
     korean: <32 hex characters>   (only for Korean discs)
 
 A line with no label is taken as the common key. A file of exactly 16 raw bytes also works (a name containing
-"korea" makes it the Korean key). You can instead paste the key into Settings, Formats.
+"korea" makes it the Korean key). The easier way is Console setup: choose your own Dolphin there and the keys are
+taken from it.
+
+gfce_keys.json in this folder holds the keys the program took from your own emulator (Dolphin, RPCS3, Vita3K, shadPS4),
+each checked against its fingerprint before it is used. It is yours: don't share it.
 
 The key is only needed to write RVZ, WIA or WBFS from a Wii disc. Reading every format, and everything for GameCube and
-Wii U discs, works without it. If Dolphin is on this PC, its DolphinTool.exe can do the RVZ and WIA conversions instead.
+Wii U discs, works without it.
 """
 
 
@@ -2807,8 +2875,8 @@ def parse_wii_keys(data, name=""):
     return out
 
 
-def load_wii_keys(pasted_common="", pasted_korean=""):
-    """Read the keys folder, then whatever was pasted into Settings; sets WII_KEYS."""
+def load_wii_keys():
+    """Read the keys folder, then the key store (keys taken from the user's own Dolphin); sets WII_KEYS."""
     keys = [None, None]
     try:
         for f in sorted(KEYS_DIR.iterdir()):
@@ -2817,9 +2885,8 @@ def load_wii_keys(pasted_common="", pasted_korean=""):
                     keys[i] = keys[i] or k
     except OSError:
         pass
-    for i, text in enumerate((pasted_common, pasted_korean)):
-        if not keys[i] and text:
-            keys[i] = parse_wii_keys(text.encode("ascii", "ignore"))[0]
+    for i, name in enumerate(("wii_common", "wii_korean")):        # last, the key store (keys taken from the user's own Dolphin)
+        keys[i] = keys[i] or stored_key(name)
     WII_KEYS[:] = keys
 
 
@@ -2832,55 +2899,9 @@ def ensure_keys_dir():
         pass
 
 
-def find_dolphintool(configured=""):
-    """The user's DolphinTool.exe: the path set in Settings, next to this program, on the PATH, or in a folder named Dolphin*
-    directly inside the usual program folders. Nothing else is searched."""
-    cands = [Path(configured)] if configured else []
-    cands += [HERE / "DolphinTool.exe", HERE / "Dolphin" / "DolphinTool.exe", HERE / "Dolphin-x64" / "DolphinTool.exe"]
-    w = shutil.which("DolphinTool.exe") or shutil.which("dolphin-tool") or shutil.which("dolphin-emu-tool") or shutil.which("DolphinTool")
-    if w:
-        cands.append(Path(w))
-    if os.name != "nt":                                   # where Linux packages put it (Debian and Ubuntu use /usr/games)
-        cands += [HERE / "dolphin-tool", Path("/usr/games/dolphin-tool"), Path("/usr/bin/dolphin-tool"), Path("/usr/local/bin/dolphin-tool"),
-                  Path("/usr/games/dolphin-emu-tool"), Path("/usr/bin/dolphin-emu-tool")]
-    for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
-        root = os.environ.get(env)
-        base = Path(root) / ("Programs" if env == "LOCALAPPDATA" else "") if root else None
-        try:
-            if base and base.is_dir():
-                cands += [d / "DolphinTool.exe" for d in sorted(base.iterdir()) if d.name.lower().startswith("dolphin")]
-        except OSError:
-            pass
-    for c in cands:
-        if os.name != "nt" and c.suffix.lower() == ".exe":
-            continue                                      # a Windows program can't work on Linux paths (WSL finds them through the Windows PATH)
-        try:
-            if c.is_file():
-                return str(c)
-        except OSError:
-            pass
-    return ""
-
-
-def dolphin_tool_beside(p):
-    """The dolphin-tool for a file the user picked (the tool itself, or Dolphin's own program with the tool next to it) -> Path, or None."""
-    p = Path(p)
-    low = p.name.lower()
-    nt = os.name == "nt"
-    tools = ("DolphinTool.exe",) if nt else ("dolphin-tool", "dolphin-emu-tool", "DolphinTool")
-    guis = ("dolphin.exe",) if nt else ("dolphin-emu", "dolphin-emu-qt", "dolphin-emu-nogui", "dolphin")
-    if low in [t.lower() for t in tools]:
-        return p if p.is_file() else None
-    if low in guis:
-        for t in tools:
-            if p.with_name(t).is_file():
-                return p.with_name(t)
-    return None
-
-
 def wii_can(what):
     """Whether a conversion that needs the Wii key can be done on this PC: 'rvz' (RVZ and WIA) or 'wbfs'."""
-    return bool(WII_KEYS[0] or WII_TOOL[0]) or (what == "wbfs" and not WII_SCRUB[0])
+    return bool(WII_KEYS[0]) or (what == "wbfs" and not WII_SCRUB[0])
 
 
 def wii_partitions(disc):
@@ -2903,7 +2924,7 @@ def wii_partitions(disc):
                     continue
                 ckey = WII_KEYS[h[0x1F1]]
                 if not ckey:
-                    raise KeyNeeded("this Wii disc needs your Wii key: put it in the keys folder or paste it into Settings")
+                    raise KeyNeeded("this Wii disc needs the Wii key, which isn't set up yet (Console setup, Wii: choose your Dolphin)")
                 key = AesCbc(ckey).crypt(h[0x1BF:0x1CF], h[0x1DC:0x1E4] + bytes(8), decrypt=True)
                 first = disc.read(poff + doff, 0x420)
                 plain = AesCbc(key).crypt(first[0x400:0x420], first[0x3D0:0x3E0], decrypt=True)
@@ -3894,7 +3915,7 @@ def find_base_pbp(saved=""):
     return None
 
 
-PATH_SETTINGS = ("chdman", "base_pbp", "art_dir", "out_dir", "dolphintool", "rpcs3", "last_dir")
+PATH_SETTINGS = ("chdman", "base_pbp", "art_dir", "out_dir", "last_dir")
 
 
 def relocate_settings(settings, here=None):
@@ -3915,12 +3936,47 @@ def relocate_settings(settings, here=None):
                 new = here / Path(v).relative_to(old)
             except ValueError:
                 pass
-        if new is None and k in ("chdman", "base_pbp", "dolphintool") and not Path(v).exists():
+        if new is None and k in ("chdman", "base_pbp") and not Path(v).exists():
             new = here / Path(v).name
         if new is not None and norm(new) != norm(v) and new.exists():
             settings[k] = str(new)
             changed.append(k)
     return changed
+
+
+OLD_KEY_SETTINGS = ("wii_common_key", "wii_korean_key", "pkg_key", "dolphintool", "rpcs3", "wii_warn_off")
+
+
+def migrate_key_settings(settings):
+    """Settings from before Console setup held keys pasted into Settings and the paths of the user's Dolphin and RPCS3. Once: the pasted keys
+    go into the key store (only those that pass their fingerprint check), and the old settings are dropped (settings is changed in place).
+    -> (the folders of that Dolphin and RPCS3 that still exist, to be searched for their keys once; what was done, in words)"""
+    if not any(k in settings for k in OLD_KEY_SETTINGS):
+        return [], []
+    found, folders, said = {}, [], []
+    for k, name in (("wii_common_key", "wii_common"), ("wii_korean_key", "wii_korean")):
+        v = str(settings.get(k) or "").strip()
+        key = parse_wii_keys(v.encode("ascii", "ignore"))[0] if v else None
+        if key and key_ok(name, key):
+            found[name] = key
+    key = parse_hex_key(str(settings.get("pkg_key") or ""))
+    if key and key_ok("ps3_pkg", key):
+        found["ps3_pkg"] = key
+    if found:
+        info = {k: v[1] for k, v in KEY_INFO.items()}
+        said.append("The keys pasted into the old Settings were moved to Console setup: " + ", ".join(info[k] for k in save_keys(found, "your earlier settings")) + ".")
+    for k in ("dolphintool", "rpcs3"):
+        v = str(settings.get(k) or "").strip()
+        try:
+            if v and Path(v).is_file():
+                folders.append(str(Path(v).parent))
+        except OSError:
+            pass
+    if settings.get("wii_warn_off"):
+        settings["setup_help_off"] = True                 # "don't show the Wii warning again" carries over to the Console setup window
+    for k in OLD_KEY_SETTINGS:
+        settings.pop(k, None)
+    return folders, said
 
 
 def download_base_pbp(dest_dir):
@@ -4375,8 +4431,15 @@ TARGET_LABELS = {"chd": "→ CHD", "cue": "→ CUE/BIN", "cue_split": "→ CUE/B
 PSP_DROP = [False]          # the setting that leaves the firmware UPDATE folder out of PSP images (it makes the result differ from the original)
 
 
+# A ZAR is read by a different emulator for each console, so its label says which one.
+ZAR_LABELS = {"PS4": "→ ZAR (PS4 game folder)", "PS5": "→ ZAR (PS5 game folder, for KytyPS5 and SharpEmu)", "PS Vita": "→ ZAR (PS Vita dump, its folder's files at the top)",
+              "PS3": "→ ZAR (PS3, experimental: RPCS3 test builds only, PR 19437)"}
+
+
 def job_target_label(job, key):
     """target_label for one row: a PSP image made while the 'leave out the firmware update' option is on is not an exact copy, and the label must not say it is."""
+    if key == "zar" and job.platform in ZAR_LABELS:
+        return ZAR_LABELS[job.platform] + f"  ({TARGET_NOTE['zar']})"
     text = target_label(key)
     if (PSP_DROP[0] and job.platform == "PSP" and job.path.suffix.lower() == ".iso" and job.container != "disc"
             and key.partition("_d")[0] in ("chd", "cso", "cso2", "zso")):
@@ -4498,6 +4561,12 @@ class Job:
         self.pkgs = []                 # a PS3 package (container 'ps3pkg'): its header info, with the game's other packages (updates) added to it
         self.split_stem = ""           # a PS3 image kept in pieces (container 'ps3parts'): its name without '.iso' and the piece number
         self.ps3_info = {}             # its game ID, title, region and whether its protected parts are still encrypted
+        self.ps4 = {}                  # a PS4 game folder (container 'ps4folder'): ps4_folder_info's findings
+        self.ps5 = {}                  # a PS5 game folder or package (container 'ps5folder' or 'ps5pkg', or a 'pszar' made from one)
+        self.vita = {}                 # a PS Vita dump (container 'vitazip' or 'vitafolder', or a 'pszar' made from one): vita_info's findings
+        self.psn, self.psp = {}, {}    # a PSP or PS Vita package (container 'psppkg' or 'vitapkg'): psn_pkg_header's findings; a PSP one's psp_pkg_info
+        self.licence = (None, "")      # a PS Vita package's licence (bytes) and where it was found, as last looked up
+        self.no_target = ""            # recognised, but there is nothing it can become yet: why, in words (said when it is added; it isn't listed)
         self.warn = ""                 # something to tell the person when the item is added (it still works as far as it can)
         self.note = ""                 # something to tell the person when it is finished
         self.size = 0
@@ -4533,7 +4602,7 @@ class Job:
                 return sum(chd_logical_size(c) or c.stat().st_size * 3 for c in self.m3u_chds)
             if self.container == "cso":
                 return read_cso_header(p)[0]
-            if self.container in ("psnfolder", "swfolder", "nup"):
+            if self.container in ("psnfolder", "swfolder", "nup", "pszar", "ps4pkg", "vitazip", "vitafolder", "vitapkg", "psppkg", "ps5pkg", "ps5folder"):
                 return self.zar_raw
             if self.container in ("z3ds", "cia3ds"):
                 return self.z3_raw
@@ -4568,8 +4637,61 @@ class Job:
             return next((k for k in ("cue_split", "cue", "gdi", "iso", "auto") if k in t), "verify")
         return t[0] if t else "chd"
 
+    def _analyze_ps_zar(self, z, ents):
+        """A ZAR that isn't an Xbox 360 game: a PS4 game (eboot.bin and sce_sys/param.sfo at its top, as shadPS4 reads it) or a PS3 disc
+        (PS3_DISC.SFB and PS3_GAME, or a disc.iso, as RPCS3's test builds read it). Its files can come back out as a game folder."""
+        files = {tuple(x.upper() for x in pp): (o, s) for pp, f, o, s in ents if f}
+
+        def sfo(*name):
+            o, s = files.get(name, (None, 0))
+            try:
+                return read_sfo(b"".join(z.read(o, s))) if o is not None and s < 1 << 20 else {}
+            except UnpackError:
+                return {}
+        self.size, self.src_files = self.path.stat().st_size, [self.path]
+        self.zar_raw = sum(s for o, s in files.values())
+        self.types, self.auto_type = ["MODE1"], "DVD"
+        v = vita_info(ents, z.read)
+        if v is not None:                           # a PS Vita dump (it has eboot.bin and sce_sys/param.sfo too, so it is told apart first)
+            self.vita, self.container, self.platform = v, "pszar", "PS Vita"
+            self.reason = vita_reason(v, "ZAR")
+            return
+        o, s = files.get((b"SCE_SYS", b"PARAM.JSON"), (None, 0))
+        n = ps5_param(b"".join(z.read(o, s))) if o is not None and s <= 4 << 20 else None
+        if n and ((b"EBOOT.BIN",) in files or n["kind"].startswith("DLC")):    # a PS5 game or its extra content (sce_sys/param.json, which no PS4 game has)
+            self.ps5, self.container, self.platform = n, "pszar", "PS5"
+            self.reason = ps5_reason(n, "ZAR (for KytyPS5 and SharpEmu)")
+            return
+        if (b"EBOOT.BIN",) in files and (b"SCE_SYS", b"PARAM.SFO") in files:
+            d = sfo(b"SCE_SYS", b"PARAM.SFO")
+            cid = str(d.get("CONTENT_ID", "")).strip()
+            self.ps4 = {"id": str(d.get("TITLE_ID", "")).strip().upper(), "title": str(d.get("TITLE", "")).strip(), "content_id": cid,
+                        "version": str(d.get("APP_VER", "")).strip(), "kind": PS4_KINDS.get(str(d.get("CATEGORY", "")).strip().lower(), "game"),
+                        "region": PS4_REGIONS.get(cid[:2].upper(), "")}
+            self.container, self.platform = "pszar", "PS4"
+            self.reason = f"PS4 ZAR (for shadPS4), {self.ps4['kind']}: " + (self.ps4["title"] or "title unknown") + (f" ({self.ps4['id']})" if self.ps4["id"] else "")
+            return
+        if (b"PS3_GAME", b"PARAM.SFO") in files:
+            self.ps3_info = dict(ps3_sfo_info(sfo(b"PS3_GAME", b"PARAM.SFO")), encrypted=False)
+            self.container, self.platform = "pszar", "PS3"
+            self.reason = "PS3 ZAR (RPCS3 test builds): " + (self.ps3_info.get("title") or "title unknown")
+            return
+        if (b"DISC.ISO",) in files:
+            self.container, self.platform = "pszar", "PS3"
+            self.reason = "PS3 ZAR holding a disc image (disc.iso), for RPCS3 test builds"
+            self.no_target = "Game Format Converter Enhanced can't take the disc image back out of such a ZAR yet, so it was left out of the list"
+            return
+        raise ValueError("this ZAR doesn't look like an Xbox 360, PS5, PS4 or PS3 game (there is no default.xex, eboot.bin with sce_sys/param.json "
+                         "or sce_sys/param.sfo, or PS3_GAME/PARAM.SFO at its top level)")
+
     def available_targets(self):
         """[(key, label)] of everything this item can safely become. Nothing is offered that is known not to work."""
+        if self.container in VITA_TARGETS:          # a PS Vita dump: a ZAR of it; a zip also the folder it holds
+            return [(k, job_target_label(self, k)) for k in VITA_TARGETS[self.container]]
+        if self.container in PSN_PKG_TARGETS:       # a PSP or PS Vita package: what pkg2zip makes of it
+            return psn_pkg_targets(self)
+        if self.container == "pszar":               # a PS4, PS3 or PS Vita ZAR: its files, back out as the game folder they came from
+            return [] if self.no_target else [("folder", "→ Game folder (loose files)")]
         if self.container == "zar":                 # Xbox 360: the files become a disc image, or a CHD of one
             return [(k, target_label(k)) for k in ("chd", "iso", "folder")]
         if self.container == "z3ds":                # a 3DS file: compressed for Azahar, or back to the plain file
@@ -4604,12 +4726,20 @@ class Job:
         if self.platform == "Xbox" and self.path.suffix.lower() == ".iso" and self.container != "disc":
             # an original Xbox disc image: a CHD of it, its files, or (for a full dump) a trimmed ISO that holds just the game
             return [(k, target_label(k)) for k in ("chd",) + (("xiso",) if self.xiso_base else ()) + ("folder",)]
-        if self.container == "ps3folder":           # a PS3 game folder: a disc image of it (RPCS3 loads those), or a CHD of one
-            return [(k, target_label(k)) for k in ("iso", "chd")]
+        if self.container == "ps3folder":           # a PS3 game folder: a disc image of it (RPCS3 loads those), a CHD of one, or (experimental) a ZAR
+            return [(k, job_target_label(self, k)) for k in ("iso", "chd") + (("zar",) if self.ps3_info.get("sfb") else ())]
         if self.container == "psnfolder":           # a PSN game folder: a package of it that RPCS3 can install
             return [("pkg", target_label("pkg"))]
         if self.container == "ps3pkg":              # PS3 packages: the game's files, with its updates merged in
             return [("folder", target_label("folder"))]
+        if self.container == "ps4folder":           # a PS4 game folder: a ZAR of it, which shadPS4 0.17 and later runs as it is
+            return [(k, job_target_label(self, k)) for k in PS4_FOLDER_TARGETS]
+        if self.container == "ps4pkg":              # a PS4 package: the game folder shadPS4's installer would make, or a ZAR of it, made straight from the package
+            return [] if self.no_target else [(k, job_target_label(self, k)) for k in ("folder", "zar")]
+        if self.container == "ps5pkg":              # a PS5 fake package: the game folder SharpEmu's installer would make, or a ZAR of it, made straight from the package
+            return [] if self.no_target else [(k, job_target_label(self, k)) for k in ("folder", "zar")]
+        if self.container == "ps5folder":           # a PS5 game folder: a ZAR of it, which KytyPS5 and SharpEmu run as it is
+            return [("zar", job_target_label(self, "zar"))]
         if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it (experimental)
             return [(k, target_label(k)) for k in ("nup", "nup_raw")]
         if self.container == "nup":                 # a NUP: the folder it holds; with extra content added to the item, a new NUP that has it too
@@ -4715,6 +4845,12 @@ class Job:
             return self.nds.get("code", "")
         if self.ps3_info:
             return self.ps3_info.get("id", "")
+        if self.ps4:
+            return self.ps4.get("id", "")
+        if self.ps5:
+            return self.ps5.get("id", "")
+        if self.vita:
+            return self.vita.get("id", "")
         if self.pkgs:
             return self.pkgs[0]["title_id"]
         if self.container == "disc":
@@ -4760,6 +4896,8 @@ class Job:
                 self.warn = ("this PS3 disc image is still encrypted, so its files can't be unpacked until it has been decrypted with your own "
                              "disc key. It can still be joined into one ISO, or become a CHD, which store it exactly as it is")
             return
+        if (p.is_dir() or ext == ".zip") and vita_analyze(self):     # a PS Vita dump, zipped or as a folder: one game, patch or set of DLC
+            return
         if ext in (".nsp", ".xci") and not p.is_dir():
             info = nsp_info(p, SWITCH_KEYS[0])
             self.container, self.platform, self.types = "swxci" if ext == ".xci" else "swnsp", "Switch", ["MODE1"]
@@ -4771,8 +4909,57 @@ class Job:
                 self.warn = sw_fw_message("it", info["key_idx"], sw_level(SWITCH_KEYS[0]))
             elif info["ticketed"] and not SWITCH_KEYS[0]:
                 self.warn = ("it needs your own keys to be converted to an XCI, and none are set up yet "
-                             "(Settings, Formats, Nintendo Switch: choose your prod.keys file or paste it in)")
+                             "(Console setup, Switch: choose your prod.keys file)")
             return
+        if ext == ".pkg" and not p.is_dir() and pkg_console(p) in ("PS5", "PS5 part"):     # a PS5 package (one file, or a set of pieces): a fake one unpacks without keys
+            n = self.ps5 = ps5_pkg_info(p)
+            self.container, self.platform, self.types = "ps5pkg", "PS5", ["MODE1"]
+            self.path = self.home = n["pieces"][0]                  # a set of pieces is one item, whichever piece was added
+            self.size, self.src_files = n["size"], n["pieces"]
+            self.zar_raw = n["size"]                                # until the package is opened: about its own size (its files are stored compressed)
+            self.auto_type = "DVD"
+            pieces = f" in {len(n['pieces'])} pieces" if len(n["pieces"]) > 1 else ""
+            self.reason = ps5_reason(n, "package" + pieces)
+            if n["retail"]:
+                self.no_target = "It can't be unpacked: " + PS5_RETAIL + ". Nothing in it was changed"
+                return
+            try:
+                pk = Ps5Pkg(p)                                       # opened now, so a package that can't be unpacked is said at once
+            except UnpackError as e:
+                self.no_target = f"It can't be unpacked: {e}. Nothing in it was changed"
+            else:
+                self.zar_raw = pk.total + sum(size for _p, _o, size in pk.sys)
+                if pk.locked:
+                    self.warn = ("it is extra content that only grants the content (a key-only package: its file system is locked to the console and "
+                                 "holds no game files), so only its sce_sys files (param.json, the icon) come out")
+                pk.close()
+            return
+        if ext == ".pkg" and not p.is_dir() and pkg_console(p) == "PS4":   # a PS4 package: the game folder as shadPS4's installer writes it, or a ZAR of that
+            n = self.ps4 = ps4_pkg_info(p)
+            self.container, self.platform, self.types = "ps4pkg", "PS4", ["MODE1"]
+            self.size, self.src_files = n["size"], [p]
+            self.zar_raw = n["size"]                             # until the package is opened: about its own size (its files are stored compressed)
+            self.auto_type = "DVD"
+            self.reason = (f"PS4 package, {n['kind']}: " + (n["title"] or "title unknown")
+                           + f" ({', '.join(x for x in (n['id'], n['version'] and 'version ' + n['version'], n['region']) if x)})")
+            if n["retail"]:
+                self.no_target = "It can't be unpacked: " + PS4_RETAIL + ". Nothing in it was changed"
+                return
+            try:
+                pk = Ps4Pkg(p)                                   # with the keys set up: opened now, so a package that can't be unpacked is said at once
+            except Ps4KeyNeeded:
+                self.warn = "it needs your own PS4 package keys to be unpacked, and they aren't set up yet. " + PS4_KEY_HELP
+            except UnpackError as e:
+                if PS4_RETAIL in str(e):
+                    self.no_target = "It can't be unpacked: " + PS4_RETAIL + ". Nothing in it was changed"
+                else:
+                    self.warn = f"it can't be unpacked: {e}"
+            else:
+                self.zar_raw = pk.total + sum(e[6] for e in pk.ents)
+                pk.close()
+            return
+        if ext == ".pkg" and not p.is_dir() and psn_pkg_kind(p):     # a PSP or PS Vita package
+            return psn_pkg_analyze(self)
         if ext == ".pkg" and not p.is_dir():
             info = pkg_info(p)
             self.container, self.platform, self.types = "ps3pkg", "PS3", ["MODE1"]
@@ -4780,9 +4967,9 @@ class Job:
             self.size, self.src_files = info["size"], [p]
             self.auto_type = "DVD"
             self.reason = "PS3 update package" if info["patch"] else "PS3 DLC package" if info["dlc"] else "PS3 game package"
-            if not RPCS3[0] and not PKG_KEY[0]:
-                self.warn = ("it needs your own RPCS3 or your own package key to be unpacked, and neither is set up yet "
-                             "(Settings, Formats, PlayStation 3: show it where rpcs3.exe is, or give it your key)")
+            if not PKG_KEY[0]:
+                self.warn = ("it needs the PS3 package key to be unpacked, and it isn't set up yet "
+                             "(Console setup, PS3 packages: choose your RPCS3)")
             return
         if p.is_dir() and nup_bundle(p) is not None:           # a decrypted Switch game (exefs/romfs, with its updates and extra content): can become a NUP
             pkgs = nup_bundle(p)
@@ -4913,6 +5100,26 @@ class Job:
             self.auto_type = "DVD"
             self.reason = self.nup_reason = f"NUP file ({', '.join(NUP_KINDS.get(x['kind'], 'package') for x in pk)}; {len(nfiles)} files)"
             return
+        if p.is_dir() and ps5_folder_info(p) is not None:     # a PS5 game folder (sce_sys/param.json, eboot.bin): one game, never a disc
+            n = self.ps5 = ps5_folder_info(p)
+            self.container, self.platform, self.types = "ps5folder", "PS5", ["MODE1"]
+            self.zar_raw = sum(sz for _pp, _fp, sz in nup_tree(p))
+            self.size, self.src_files = self.zar_raw, [p]
+            self.auto_type = "DVD"
+            self.reason = ps5_reason(n, "game folder")
+            return
+        if p.is_dir() and ps4_folder_info(p) is not None:     # a PS4 game folder as shadPS4 runs it (sce_sys/param.sfo, eboot.bin): one game, never a disc
+            n = self.ps4 = ps4_folder_info(p)
+            self.container, self.platform, self.types = "ps4folder", "PS4", ["MODE1"]
+            self.zar_raw = sum(sz for _pp, _fp, sz in nup_tree(p))
+            self.size, self.src_files = self.zar_raw, [p]
+            self.auto_type = "DVD"
+            self.reason = (f"PS4 game folder, {n['kind']}: " + (n["title"] or "title unknown (no readable sce_sys/param.sfo)")
+                           + f" ({', '.join(x for x in (n['id'], n['version'] and 'version ' + n['version'], n['region']) if x)})")
+            if not PS4_FOLDER_TARGETS:
+                self.no_target = ("Game Format Converter Enhanced can't convert PS4 games yet, so it was left out of the list. shadPS4 runs the folder "
+                                  "as it is, and nothing in it was changed")
+            return
         if p.is_dir() and psn_folder_info(p) is not None:     # a PSN game as RPCS3 keeps it (PARAM.SFO and USRDIR): can become a package for RPCS3
             ents = ps3_folder_source(p, True)[0]
             self.container, self.platform, self.types = "psnfolder", "PS3", ["MODE1"]
@@ -4921,14 +5128,14 @@ class Job:
             self.size, self.src_files = self.zar_raw, [p]
             self.auto_type, self.reason = "DVD", "PS3 game folder from the PlayStation Store"
             if not PKG_KEY[0]:
-                self.warn = ("making a package from it needs your own package key, and none is set up yet (Settings, Formats, PlayStation 3: give it your key)")
+                self.warn = ("making a package from it needs the PS3 package key, and it isn't set up yet (Console setup, PS3 packages: choose your RPCS3)")
             return
         if p.is_dir():
             info = ps3_folder_info(p)
             if info is not None:                    # a PS3 game folder (PS3_GAME with a PARAM.SFO)
                 ents = ps3_folder_source(p)[0]
                 self.container, self.platform, self.types = "ps3folder", "PS3", ["MODE1"]
-                self.ps3, self.ps3_info = True, dict(info, encrypted=False)
+                self.ps3, self.ps3_info = True, dict(info, encrypted=False, sfb=_child(p, "PS3_DISC.SFB") is not None)   # RPCS3 knows a disc ZAR by its PS3_DISC.SFB
                 self.zar_raw = sum(sz for _p, f, _o, sz in ents if f)
                 self.size, self.src_files = self.zar_raw, [p]
                 self.auto_type, self.reason = "DVD", "PS3 game folder"
@@ -4991,10 +5198,11 @@ class Job:
             z = ZarArchive(p)
             try:
                 ents = list(z.entries())
+                if not any(len(pp) == 1 and pp[0].lower() == b"default.xex" and f for pp, f, _o, _s in ents):
+                    self._analyze_ps_zar(z, ents)
+                    return
             finally:
                 z.close()
-            if not any(len(pp) == 1 and pp[0].lower() == b"default.xex" and f for pp, f, _o, _s in ents):
-                raise ValueError("this ZAR doesn't look like an Xbox 360 game (there is no default.xex at its top level)")
             self.container, self.platform, self.types = "zar", "Xbox 360", ["MODE1"]
             self.size, self.src_files = p.stat().st_size, [p]
             self.zar_raw = sum(sz for _p, f, _o, sz in ents if f)
@@ -7038,6 +7246,276 @@ def entries_match(a, b, progress=lambda x: None, stopped=lambda: False):
     return True
 
 
+# --------------------------------------------------------------------------- PlayStation Vita: decrypted game dumps (folders and zips)
+# A Vita game dump is a folder named after its title ID (PCSE00240) holding eboot.bin (the game's program, a SELF), sce_module and
+# sce_sys/param.sfo (the PSF format of a PS3's PARAM.SFO, with PSP2_* keys; CATEGORY gd a game, gp its patch, ac extra content).
+# Dumps are shared as one zip per folder (PCSE00240.zip, PCSE00240_patch.zip, PCSE00240_addc.zip), or kept loose as Vita3K and the
+# console do (app/TITLEID, patch/TITLEID, addcont/TITLEID/<one folder per DLC>). A dump made with Vitamin or MaiDump (mai_moe) is
+# decrypted: its eboot.bin is a SELF whose segments are plain. A NoNpDrm dump keeps Sony's encryption (an encrypted eboot.bin, a
+# sce_pfs folder) and only runs with its license (sce_sys/package/work.bin, or a zRIF in Vita3K); it is said so, and stored as it is.
+# A dump can become a ZAR, and a zip the folder it holds. No Vita emulator or decompilation tool reads a ZAR yet (Vita3K installs
+# .zip/.vpk/.pkg or takes a folder), so a ZAR follows the PS4 convention: the dump folder's contents at the archive's top, named
+# TITLEID.zar, TITLEID-UPDATE.zar, TITLEID-DLC-<label>.zar or, for several DLC, TITLEID-DLC.zar. It comes back out as that folder.
+VITA_TARGETS = {"vitazip": ("zar", "folder"), "vitafolder": ("zar",)}
+VITA_KINDS = {"gd": "game", "gp": "patch", "ac": "DLC"}
+VITA_REGIONS = {"UP": "USA", "EP": "Europe", "JP": "Japan", "HP": "Asia", "KP": "Korea"}       # the first letters of its CONTENT_ID
+VITA_DIR = re.compile(r"[A-Z]{4}[0-9]{5}(?:[-_ ].*)?", re.I)      # how a dump's folder is named: PCSE00240, PCSE00240_patch, PCSE00240_addc
+
+
+def vita_sfo(sfo):
+    """True when a param.sfo is a PS Vita one: a game or patch has PSP2_* keys; extra content has none, only CATEGORY ac and a title ID."""
+    if any(str(k).startswith("PSP2") for k in sfo):
+        return True
+    gid = str(sfo.get("TITLE_ID", "")).strip().upper()
+    return (str(sfo.get("CATEGORY", "")).strip() == "ac" and sfo.get("FORMAT") != "obs" and re.fullmatch(r"[A-Z]{4}[0-9]{5}", gid) is not None
+            and not re.fullmatch(r"(CUSA|PLAS|PCAS|PCJS|PLJS|PLJM|PCKS|PCXS)[0-9]{5}", gid))      # not a PS4 game's
+
+
+def vita_self_plain(head):
+    """The start of a Vita SELF (eboot.bin) -> True when its segments are stored plain (a decrypted dump), False when they are
+    encrypted, None when it can't be told. The header is vita-toolchain's SCE_header; each segment_info says 1 = encrypted, 2 = plain."""
+    try:
+        if head[:4] == b"\x7fELF":
+            return True
+        if head[:4] != b"SCE\0":
+            return None
+        elf_off, sec_off = struct.unpack_from("<Q", head, 64)[0], struct.unpack_from("<Q", head, 88)[0]
+        if head[elf_off:elf_off + 4] != b"\x7fELF":
+            return None
+        n = struct.unpack_from("<H", head, elf_off + 44)[0]
+        enc = [struct.unpack_from("<Q", head, sec_off + 32 * i + 24)[0] for i in range(n)]
+        return all(e == 2 for e in enc) if enc and all(e in (1, 2) for e in enc) else None
+    except struct.error:
+        return None
+
+
+def vita_info(ents, read):
+    """The files of a dump [(path parts as bytes, is_file, src, size)], relative to its folder -> {'id', 'title', 'kind' (game, patch,
+    DLC), 'version', 'content_id', 'region', 'dlcs' [(folder, content ID, title)], 'decrypted', 'why' (what looks encrypted), 'maidump',
+    'license'}, or None when it isn't a PS Vita dump. A folder of several DLC (addcont/TITLEID) is one dump of kind DLC."""
+    files = {tuple(_upper(x) for x in pp): (src, size) for pp, f, src, size in ents if f}
+    dirs = set()
+    for pp, f, _s, _n in ents:
+        up = tuple(_upper(x) for x in pp)
+        dirs.update(up[:i] for i in range(1, len(up) + (0 if f else 1)))
+
+    def sfo_at(*where):
+        src, size = files.get(where + (b"SCE_SYS", b"PARAM.SFO"), (None, 0))
+        if src is None or size > 1 << 20:
+            return {}
+        try:
+            d = read_sfo(b"".join(read(src, size)))
+        except (UnpackError, OSError, ValueError):
+            return {}
+        return d if vita_sfo(d) else {}
+
+    def text(v):
+        return " ".join(str(v).split())                 # DLC titles hold a line break ('GRAVITY RUSH™\nSpy Pack')
+
+    top = sfo_at()
+    dlcs = []
+    if top:
+        if str(top.get("CATEGORY", "")).strip() == "ac":
+            dlcs = [(b"", str(top.get("CONTENT_ID", "")).strip(), text(top.get("TITLE", "")))]
+    else:
+        for d in sorted(x for x in dirs if len(x) == 1):
+            s = sfo_at(*d)
+            if s and str(s.get("CATEGORY", "")).strip() == "ac":
+                dlcs.append((d[0], str(s.get("CONTENT_ID", "")).strip(), text(s.get("TITLE", ""))))
+                top = top or s
+        if not dlcs:
+            return None
+    cid = str(top.get("CONTENT_ID", "")).strip()
+    kind = "DLC" if dlcs else VITA_KINDS.get(str(top.get("CATEGORY", "")).strip(), "game")
+    why = []
+    if any(b"SCE_PFS" in d for d in dirs):
+        why.append("a sce_pfs folder")
+    eb = files.get((b"EBOOT.BIN",))
+    if eb is not None:
+        try:
+            head = b"".join(read(eb[0], min(eb[1], 1 << 16)))
+        except (UnpackError, OSError, ValueError):
+            head = b""
+        if vita_self_plain(head) is False:
+            why.append("an encrypted eboot.bin")
+    title = text(top.get("TITLE", ""))
+    if len(dlcs) > 1:                                   # several DLC: the words their titles share ('Muramasa' of 'Muramasa Pack1', 'Muramasa Pack2')
+        same = []
+        for w in zip(*[t.split() for _d, _c, t in dlcs]):
+            if len(set(w)) != 1:
+                break
+            same.append(w[0])
+        title = " ".join(same) or title
+    return {"id": str(top.get("TITLE_ID", "")).strip().upper(), "title": title, "kind": kind,
+            "version": str(top.get("APP_VER", "") or top.get("VERSION", "")).strip(), "content_id": cid, "region": VITA_REGIONS.get(cid[:2].upper(), ""),
+            "dlcs": dlcs, "decrypted": not why, "why": " and ".join(why), "maidump": (b"MAI_MOE",) in dirs,
+            "license": (b"SCE_SYS", b"PACKAGE", b"WORK.BIN") in files}
+
+
+def vita_zip_source(path):
+    """(entries, read, close) for the dump inside a zip, relative to its folder (the folder the zip holds, and any folders around it
+    that hold nothing else, such as app/, are left out), or None when the zip holds no param.sfo or can't be read without a password."""
+    import zipfile
+    try:
+        z = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError):
+        return None
+    infos = z.infolist()
+    if not any(i.filename.lower().endswith("sce_sys/param.sfo") for i in infos) or any(i.flag_bits & 1 for i in infos):
+        z.close()
+        return None
+    raw = []
+    for i in infos:
+        parts = tuple(x for x in i.filename.replace("\\", "/").split("/") if x not in ("", "."))
+        if not parts:
+            continue
+        if ".." in parts or ":" in parts[0]:
+            z.close()
+            return None
+        raw.append((parts, not i.is_dir(), i))
+    prefix = ()
+    while True:                                         # a folder that holds everything and isn't the dump itself (PCSE00240/, app/): look inside it
+        here = [(p[len(prefix):], f) for p, f, _i in raw if len(p) > len(prefix)]
+        if any(len(r) >= 2 and r[0].upper() == "SCE_SYS" and r[1].upper() == "PARAM.SFO" for r, _f in here):
+            break
+        tops = {r[0] for r, _f in here}
+        if len(tops) != 1 or any(len(r) == 1 and f for r, f in here):
+            break
+        prefix += (next(iter(tops)),)
+    ents, seen = [], set()
+    try:
+        for p, f, i in raw:
+            rel = p[len(prefix):]
+            if not rel:
+                continue
+            for k in range(1, len(rel) + (0 if f else 1)):  # every folder, even one the zip only implies
+                d = rel[:k]
+                if d not in seen:
+                    seen.add(d)
+                    ents.append((tuple(x.encode("utf-8") for x in d), False, None, 0))
+            if f:
+                ents.append((tuple(x.encode("utf-8") for x in rel), True, i, i.file_size))
+    except UnicodeEncodeError:
+        z.close()
+        return None
+
+    def read(info, size, chunk=1 << 20):
+        try:
+            with z.open(info) as g:
+                while size > 0:
+                    b = g.read(min(chunk, size))
+                    if not b:
+                        raise UnpackError(f"{info.filename} in the zip is shorter than the zip says")
+                    size -= len(b)
+                    yield b
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as e:
+            raise UnpackError(f"{info.filename} in the zip can't be read ({e})") from None
+    return ents, read, z.close
+
+
+def vita_zip_info(path):
+    """A zip holding one PS Vita dump -> vita_info's findings, else None."""
+    src = vita_zip_source(path)
+    if src is None:
+        return None
+    ents, read, close = src
+    try:
+        return vita_info(ents, read)
+    finally:
+        close()
+
+
+def vita_folder_info(path):
+    """A PS Vita dump kept as a folder (sce_sys/param.sfo at its top, or an addcont/TITLEID folder of DLC folders) -> vita_info's
+    findings, else None. The whole folder is only walked once a Vita param.sfo has been found."""
+    p = Path(path)
+
+    def has_sfo(d):
+        s = _child(d, "SCE_SYS")
+        f = _child(s, "PARAM.SFO") if s is not None and s.is_dir() else None
+        if f is None or not f.is_file():
+            return False
+        try:
+            return vita_sfo(read_sfo(f.read_bytes()[:1 << 20]))
+        except OSError:
+            return False
+    try:
+        if not has_sfo(p) and not any(e.is_dir() and has_sfo(e.path) for e in os.scandir(p)):
+            return None
+        ents, read, close = ps3_folder_source(p, True)
+    except (UnpackError, OSError):
+        return None
+    try:
+        return vita_info(ents, read)
+    finally:
+        close()
+
+
+def vita_stem(info, fallback):
+    """The name of a dump's ZAR (or of the folder unpacked from its zip): TITLEID for the game, TITLEID-UPDATE for its patch,
+    TITLEID-DLC-<label> for one DLC (the end of its content ID), TITLEID-DLC for several."""
+    gid = info.get("id") or fallback
+    if info.get("kind") == "patch":
+        return f"{gid}-UPDATE"
+    if info.get("kind") == "DLC":
+        if len(info.get("dlcs", ())) != 1:
+            return f"{gid}-DLC"
+        label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", info["dlcs"][0][1].rpartition("-")[2]).strip(" .")
+        return f"{gid}-DLC-{label or fallback}"
+    return gid
+
+
+def vita_reason(info, what):
+    """One line about a dump, for the list: 'PS Vita game (zip): Muramasa Rebirth (PCSE00240, version 01.00, USA), decrypted'."""
+    n = len(info["dlcs"])
+    tags = [x for x in (info["id"], info["version"] and "version " + info["version"], info["region"]) if x]
+    return (f"PS Vita {f'{n} DLC' if n > 1 else info['kind']} ({what}): " + (info["title"] or "title unknown") + (f" ({', '.join(tags)})" if tags else "")
+            + (", decrypted" + (" (MaiDump)" if info["maidump"] else "") if info["decrypted"] else ", looks encrypted"))
+
+
+def vita_warning(info):
+    """What to tell the person about an encrypted-looking dump, or ''."""
+    if info["decrypted"]:
+        return ""
+    return (f"this PS Vita dump looks encrypted (it has {info['why']}), as a NoNpDrm dump is. Decompilation tools and a plain Vita3K folder need "
+            "decrypted files, and an encrypted dump only runs with its license (sce_sys/package/work.bin, or a zRIF in Vita3K). "
+            "It can still become a ZAR or a folder, exactly as it is: nothing here decrypts it")
+
+
+def vita_job_source(path, container):
+    """(entries, read, close) for a dump's files, relative to its folder: from the zip, or from the folder on disk."""
+    if container == "vitazip":
+        src = vita_zip_source(path)
+        if src is None:
+            raise UnpackError("the zip no longer holds a PS Vita dump")
+        return src
+    return ps3_folder_source(path, True)
+
+
+def vita_analyze(job):
+    """Job._analyze for a PS Vita dump (a zip or a folder): fills the job in and returns True, or returns False when it isn't one."""
+    p = job.path
+    if p.is_dir():
+        info, container, what = vita_folder_info(p), "vitafolder", "folder"
+    elif p.suffix.lower() == ".zip":
+        info, container, what = vita_zip_info(p), "vitazip", "zip"
+        if info is None:
+            raise ValueError("this zip doesn't hold a PS Vita game dump (a folder with sce_sys/param.sfo), and it isn't unpacked here")
+    else:
+        return False
+    if info is None:
+        return False
+    ents, _read, close = vita_job_source(p, container)
+    close()
+    job.vita = info
+    job.zar_raw = sum(sz for _p, f, _s, sz in ents if f)
+    job.container, job.platform, job.types = container, "PS Vita", ["MODE1"]
+    job.size, job.src_files = (p.stat().st_size if container == "vitazip" else job.zar_raw), [p]
+    job.auto_type, job.reason = "DVD", vita_reason(info, what)
+    job.warn = vita_warning(info)
+    return True
+
+
 # --------------------------------------------------------------------------- PlayStation 3: game folders and disc images
 # A PS3 disc image (what ISO tools such as makeps3iso write, and what RPCS3 loads when it is decrypted) is an ISO 9660 volume with a Joliet
 # name table (volume 'PS3VOLUME') in 2048-byte sectors, plus a small header in sector 0: a region table (which sectors are encrypted),
@@ -7116,6 +7594,2077 @@ def psn_folder_info(path):
     if str(sfo.get("CATEGORY", "")) == "DG" or not re.fullmatch(r"[A-Z]{4}[0-9]{5}", info["id"]):
         return None
     return info
+
+
+# --------------------------------------------------------------------------- PlayStation 4: game folders (as shadPS4 runs them)
+# A PS4 game dumped for shadPS4 is a folder named after its game ID (CUSA12345), with its patch beside it in a second folder
+# (CUSA12345-patch, or -UPDATE) and extra content in a third. Each holds eboot.bin (the game's program, not a disc track), sce_module
+# and sce_sys/param.sfo, which is the same SFO format as a PS3's PARAM.SFO: its CATEGORY says what the folder is (gd a game, gp a patch,
+# ac extra content). Such a folder is one game, never a disc image. It can become a ZAR, which shadPS4 0.17 and later runs as it is:
+# the folder's contents at the archive's top (eboot.bin and sce_sys there), a patch in a second archive named like the game's with
+# -UPDATE added (shadPS4 finds it by that name, next to the game's). With PS4_FOLDER_TARGETS empty the folder is only recognised.
+PS4_FOLDER_TARGETS = ("zar",)
+PS4_ID = re.compile(r"(CUSA|PLAS|PCAS|PCJS|PLJS|PLJM|PCKS|PCXS)[0-9]{5}")       # PS4 game IDs (CUSA in most regions; the others are Asian and first-party ones)
+PS4_KINDS = {"gd": "base game", "gp": "patch", "ac": "DLC (extra content)"}
+PS4_REGIONS = {"UP": "USA", "EP": "Europe", "JP": "Japan", "HP": "Asia", "KP": "Korea"}       # the first letters of its CONTENT_ID
+
+
+def ps4_folder_info(path):
+    """A PS4 game folder (sce_sys/param.sfo with a PS4 SFO, or a folder named like CUSA12345 with an eboot.bin in it) ->
+    {'id', 'title', 'kind', 'version', 'content_id', 'region'}, else None. A PS Vita game has the same layout; its SFO says PSP2, so it isn't one."""
+    p = Path(path)
+    sysd = _child(p, "SCE_SYS")
+    s = _child(sysd, "PARAM.SFO") if sysd is not None and sysd.is_dir() else None
+    sfo = {}
+    if s is not None and s.is_file():
+        try:
+            sfo = read_sfo(s.read_bytes()[:1 << 20])
+        except OSError:
+            pass
+    if any(k.startswith("PSP2") for k in sfo):
+        return None
+    named = re.fullmatch(r"([A-Za-z]{4}[0-9]{5})(?:[-_ ](patch|update|upd|dlc))?", p.name, re.I)   # how shadPS4 users name them
+    gid = str(sfo.get("TITLE_ID", "")).strip().upper()
+    if not (sfo and (sfo.get("FORMAT") == "obs" or PS4_ID.fullmatch(gid))):
+        if not (named and PS4_ID.fullmatch(named.group(1).upper()) and _child(p, "EBOOT.BIN") is not None):
+            return None
+        gid = named.group(1).upper()                # no readable param.sfo: the folder's name is all there is to go on
+    hint = (named.group(2) or "").lower() if named else ""
+    cid = str(sfo.get("CONTENT_ID", "")).strip()
+    return {"id": gid, "title": str(sfo.get("TITLE", "")).strip(), "content_id": cid, "version": str(sfo.get("APP_VER", "")).strip(),
+            "kind": PS4_KINDS.get(str(sfo.get("CATEGORY", "")).strip().lower()) or ("DLC (extra content)" if hint == "dlc" else "patch" if hint else "game"),
+            "region": PS4_REGIONS.get(cid[:2].upper(), "")}
+
+
+def ps4_zar_stem(info, fallback):
+    """The name of a PS4 folder's ZAR: CUSA12345 for the game, CUSA12345-UPDATE for its patch (the name shadPS4 looks for next to
+    the game's), CUSA12345-DLC-<label> for extra content (the label is the end of its content ID)."""
+    gid = info.get("id") or fallback
+    if info.get("kind") == "patch":
+        return f"{gid}-UPDATE"
+    if info.get("kind", "").startswith("DLC"):
+        label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", info.get("content_id", "").rpartition("-")[2]).strip(" .")
+        return f"{gid}-DLC-{label or fallback}"
+    return gid
+
+
+def ps_game_folder_of(path):
+    """The PS3 or PS4 game folder a file sits in -> ('PS4', folder), or None. Such a file is part of the game, never a disc image of its own."""
+    for d in Path(path).parents:
+        if ps5_folder_info(d) is not None:
+            return "PS5", d
+        if ps4_folder_info(d) is not None:
+            return "PS4", d
+        if ps3_folder_info(d) is not None or psn_folder_info(d) is not None:
+            return "PS3", d
+        if d.parent == d:
+            break
+    return None
+
+# --------------------------------------------------------------------------- PlayStation 4: packages (.pkg)
+# A PS4 package starts with 7F 'CNT'. Its header and its entry table are plain: the table holds the small files the PS4 keeps in the
+# game's sce_sys folder (param.sfo, icon0.png, the package's own key and digest tables, ...). Everything else is in one PFS image, a file
+# system encrypted with AES-XTS in 0x1000-byte sectors. Inside it is pfs_image.dat, a second PFS image compressed in blocks of 0x10000
+# (a 'PFSC' file: a table of where each block starts, each block zlib-compressed or stored as it is), and that one holds the game's files
+# under 'uroot'. Reaching the XTS keys takes three RSA keys: PkgDerivedKey3 opens the package's key 3 (dk3); dk3 with the image key entry
+# gives an AES key that opens the image key; the Fake key opens that, which gives EKPFS; an HMAC-SHA256 of the PFS image's seed with EKPFS
+# gives the data and tweak keys. The Fake key only opens packages made for homebrew-enabled consoles (fake packages, 'fPKG'): a package
+# from the PlayStation Store or a disc locks EKPFS for the one console it was bought on, so it can't be decrypted anywhere else.
+# Game Format Converter Enhanced contains none of these keys and never downloads them: they are read from the user's own copy of a
+# program that has them (see PS4_KEYS). The files come out as shadPS4's own package installer (shadPS4 0.7.0 and older, and the
+# ShadPs4Plus PkgExtractor built from it) writes them: the game in a folder named after its ID (CUSA12345), a patch in CUSA12345-patch,
+# extra content in CUSA12345/<its label>; the entry table's files in sce_sys, named as that installer names them (by the entry's id).
+# A PS5 package (7F 'FIH') is only recognised: nothing here can open one.
+PS4_KEYS = {}                  # the user's own PS4 package keys, filled in by the key store: {'dk3': ..., 'fake': ..., 'debugrif': ...}
+PS4_KEY_NAMES = {"dk3": "PkgDerivedKey3Keyset", "fake": "FakeKeyset", "debugrif": "DebugRifKeyset"}
+PS4_KEY_HELP = ("PS4 packages are opened with keys that Game Format Converter Enhanced doesn't contain and never downloads. Set them up in "
+                "Console setup, PS4 fake packages, with your own shadPS4 0.7.0 or older, the ShadPs4Plus PkgExtractor or SharpEmu (cli: --setup with that "
+                "program, its folder or its download)")
+PS4_PKG_PATCH_FLAGS = 0x40300000         # the content flags shadPS4's installer takes for a patch (FIRST_PATCH, PATCHGO, SUBSEQUENT/DELTA/CUMULATIVE_PATCH)
+PS4_SECTOR = 0x1000                      # the PFS image's XTS sector
+
+
+class Ps4KeyNeeded(UnpackError):
+    """One of the PS4 package keys isn't set up (or isn't usable)."""
+
+
+def ps4_key(name):
+    """The PS4 key `name` ('dk3', 'fake' or 'debugrif') from PS4_KEYS -> (n, d) as numbers. The key store may hold it as (n, d, ...), as a dict
+    with 'n' and 'd' (or 'p' and 'q', from which they are worked out), each a number or big-endian bytes. Raises Ps4KeyNeeded when it isn't there."""
+    k = PS4_KEYS.get(name)
+    num = lambda x: int.from_bytes(bytes(x), "big") if isinstance(x, (bytes, bytearray, memoryview)) else int(x) if x is not None else 0  # noqa: E731
+    try:
+        if isinstance(k, dict):
+            n, d = num(k.get("n") or k.get("modulus")), num(k.get("d") or k.get("private_exponent") or k.get("exponent"))
+            p, q = num(k.get("p") or k.get("prime1")), num(k.get("q") or k.get("prime2"))
+            if p and q and not (n and d):
+                n, d = p * q, pow(num(k.get("e")) or 65537, -1, (p - 1) * (q - 1))
+        elif isinstance(k, (tuple, list)) and len(k) >= 2:
+            n, d = num(k[0]), num(k[1])
+        else:
+            n = d = 0
+    except (TypeError, ValueError):
+        n = d = 0
+    if not (n and d and n.bit_length() > 1024):
+        raise Ps4KeyNeeded(f"the PS4 key {PS4_KEY_NAMES.get(name, name)} isn't set up. " + PS4_KEY_HELP)
+    return n, d
+
+
+def _rsa_pkcs1(cipher, key):
+    """RSA decryption with PKCS #1 v1.5 padding -> the message, or None when the padding is wrong (the key isn't the one it was locked with)."""
+    n, d = key
+    size = (n.bit_length() + 7) // 8
+    m = pow(int.from_bytes(cipher, "big"), d, n).to_bytes(size, "big")
+    end = m.find(b"\0", 2)
+    return m[end + 1:] if m[:2] == b"\0\2" and end >= 10 else None
+
+
+def _ps4_entry_names():
+    """A package entry's id -> its file name in sce_sys, as shadPS4's installer names them (the PS4 SDK's own names)."""
+    n = {0x1: "digests", 0x10: "entry_keys", 0x20: "image_key", 0x80: "general_digests", 0x100: "metas", 0x200: "entry_names",
+         0x400: "license.dat", 0x401: "license.info", 0x402: "nptitle.dat", 0x403: "npbind.dat", 0x404: "selfinfo.dat", 0x406: "imageinfo.dat",
+         0x407: "target-deltainfo.dat", 0x408: "origin-deltainfo.dat", 0x409: "psreserved.dat", 0x1000: "param.sfo", 0x1001: "playgo-chunk.dat",
+         0x1002: "playgo-chunk.sha", 0x1003: "playgo-manifest.xml", 0x1004: "pronunciation.xml", 0x1005: "pronunciation.sig", 0x1006: "pic1.png",
+         0x1007: "pubtoolinfo.dat", 0x1008: "app/playgo-chunk.dat", 0x1009: "app/playgo-chunk.sha", 0x100A: "app/playgo-manifest.xml",
+         0x100B: "shareparam.json", 0x100C: "shareoverlayimage.png", 0x100D: "save_data.png", 0x100E: "shareprivacyguardimage.png",
+         0x1200: "icon0.png", 0x1220: "pic0.png", 0x1240: "snd0.at9", 0x1260: "changeinfo/changeinfo.xml", 0x1280: "icon0.dds",
+         0x12A0: "pic0.dds", 0x12C0: "pic1.dds"}
+    for i in range(31):                                  # the versions of the pictures and notes for each of 31 languages
+        n[0x1201 + i], n[0x1241 + i], n[0x1261 + i] = f"icon0_{i:02}.png", f"pic1_{i:02}.png", f"changeinfo/changeinfo_{i:02}.xml"
+        n[0x1281 + i], n[0x12C1 + i] = f"icon0_{i:02}.dds", f"pic1_{i:02}.dds"
+    for i in range(100):
+        n[0x1400 + i] = f"trophy/trophy{i:02}.trp"
+    for i in range(10):                                  # Remote Play button pictures: ten, then ten more for each of 31 languages
+        n[0x1600 + i] = f"keymap_rp/{i + 1:03}.png"
+        for lang in range(31):
+            n[0x1610 + 16 * lang + i] = f"keymap_rp/{lang:02}/{i + 1:03}.png"
+    return n
+
+
+PS4_ENTRY_NAMES = _ps4_entry_names()
+
+
+def ps4_xts(data_key, tweak_key):
+    """-> dec(data, sector): AES-128-XTS decryption as a PS4 PFS image uses it (sectors of 0x1000 bytes, numbered from the image's start,
+    the number little endian as the tweak); data is whole sectors, the first one numbered `sector`. Made with what this computer already
+    has: the 'cryptography' package, Windows' own bcrypt, or the system's OpenSSL; failing those, plain AES blocks (much slower)."""
+    S = PS4_SECTOR
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        alg = algorithms.AES(bytes(data_key) + bytes(tweak_key))
+        Cipher(alg, modes.XTS(bytes(16)))
+
+        def dec_c(data, sector):
+            return b"".join(Cipher(alg, modes.XTS(struct.pack("<QQ", sector + i, 0))).decryptor().update(data[i * S:(i + 1) * S])
+                            for i in range(len(data) // S))
+        return dec_c
+    except Exception:  # noqa: BLE001  (not installed, or too old: the next way is tried)
+        pass
+    if os.name == "nt":
+        try:
+            bc = ctypes.WinDLL("bcrypt")
+            alg, hk = ctypes.c_void_p(), ctypes.c_void_p()
+            unit = ctypes.c_ulong(S)
+            if not (bc.BCryptOpenAlgorithmProvider(ctypes.byref(alg), "XTS-AES", None, 0) or
+                    bc.BCryptGenerateSymmetricKey(alg, ctypes.byref(hk), None, 0, bytes(data_key) + bytes(tweak_key), 32, 0) or
+                    bc.BCryptSetProperty(hk, "MessageBlockLength", ctypes.byref(unit), 4, 0)):
+                def dec_nt(data, sector):
+                    n = len(data)
+                    out, got = ctypes.create_string_buffer(n), ctypes.c_ulong(0)
+                    iv = ctypes.create_string_buffer(struct.pack("<Q", sector), 8)        # the first sector's number; bcrypt counts on from it
+                    if bc.BCryptDecrypt(hk, bytes(data), n, None, iv, 8, out, n, ctypes.byref(got), 0):
+                        raise UnpackError("Windows' own encryption code (bcrypt) failed")
+                    return out.raw[:got.value]
+                return dec_nt
+        except (OSError, AttributeError):
+            pass                                                    # Windows 8 and older have no XTS in bcrypt
+    else:
+        from ctypes.util import find_library
+        name = find_library("crypto")
+        if name:
+            try:
+                lib = ctypes.CDLL(name)
+                lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+                lib.EVP_aes_128_xts.restype = ctypes.c_void_p
+                ctx = ctypes.c_void_p(lib.EVP_CIPHER_CTX_new())
+                if lib.EVP_DecryptInit_ex(ctx, ctypes.c_void_p(lib.EVP_aes_128_xts()), None, bytes(data_key) + bytes(tweak_key), bytes(16)):
+                    def dec_ssl(data, sector):
+                        out, n, parts = ctypes.create_string_buffer(S), ctypes.c_int(0), []
+                        for i in range(len(data) // S):
+                            if not (lib.EVP_DecryptInit_ex(ctx, None, None, None, struct.pack("<QQ", sector + i, 0)) and
+                                    lib.EVP_DecryptUpdate(ctx, out, ctypes.byref(n), bytes(data[i * S:(i + 1) * S]), S)):
+                                raise UnpackError("the system's OpenSSL failed")
+                            parts.append(out.raw[:n.value])
+                        return b"".join(parts)
+                    return dec_ssl
+            except (OSError, AttributeError):
+                pass
+    enc_t, dec_d, mask = aes_ecb(bytes(tweak_key)), aes_ecb(bytes(data_key), decrypt=True), (1 << 128) - 1
+
+    def dec_py(data, sector):
+        parts = []
+        for i in range(len(data) // S):
+            t = int.from_bytes(enc_t(struct.pack("<QQ", sector + i, 0)), "little")
+            tw = bytearray(S)
+            for j in range(S // 16):
+                tw[16 * j:16 * j + 16] = t.to_bytes(16, "little")
+                t = ((t << 1) & mask) ^ (0x87 if t >> 127 else 0)
+            parts.append(_xor(dec_d(_xor(data[i * S:(i + 1) * S], bytes(tw))), bytes(tw)))
+        return b"".join(parts)
+    return dec_py
+
+
+def pkg_console(path):
+    """Which PlayStation a .pkg is for, from its first bytes: 'PS3' (7F 'PKG', also PSP and Vita ones), 'PS4' (7F 'CNT'), 'PS5' (7F 'FIH'),
+    'PS5 part' (a later piece of a PS5 package split into parts: name_1.pkg, name_2.pkg, ... beside a name_0.pkg), else None."""
+    p = Path(path)
+    try:
+        with open(p, "rb") as f:
+            magic = f.read(4)
+    except OSError:
+        return None
+    kind = {b"\x7fPKG": "PS3", b"\x7fCNT": "PS4", b"\x7fFIH": "PS5"}.get(magic)
+    m = re.fullmatch(r"(.+)_([0-9]+)\.pkg", p.name, re.I)
+    if kind is None and m and int(m.group(2)) > 0:
+        first = p.with_name(f"{m.group(1)}_0{p.suffix}")
+        try:
+            with open(first, "rb") as f:
+                if f.read(4) == b"\x7fFIH":
+                    return "PS5 part"
+        except OSError:
+            pass
+    return kind
+
+
+def ps4_pkg_info(path):
+    """The plain parts of a PS4 package (no keys needed) -> {'id', 'title', 'kind', 'version', 'content_id', 'region', 'label', 'retail',
+    'size', 'flags'}: what ps4_folder_info says about a game folder, plus whether it is a retail package. Raises ValueError with a plain
+    sentence when it isn't a whole PS4 package."""
+    path = Path(path)
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        h = f.read(0x1000)
+        if len(h) < 0x1000 or h[:4] != b"\x7fCNT":
+            raise ValueError("this isn't a PS4 package (it doesn't start like one)")
+        typ, = struct.unpack_from(">I", h, 4)
+        count, = struct.unpack_from(">I", h, 0x10)
+        table, = struct.unpack_from(">I", h, 0x18)
+        flags, = struct.unpack_from(">I", h, 0x78)
+        pkg_size, = struct.unpack_from(">Q", h, 0x430)
+        if pkg_size > size:
+            raise ValueError("this package is cut short (the file is smaller than its header says); download or copy it again")
+        f.seek(table)
+        ents = f.read(32 * min(count, 0x10000))
+        sfo = {}
+        for i in range(len(ents) // 32):
+            eid, _nm, _f1, _f2, off, sz = struct.unpack_from(">IIIIII", ents, 32 * i)
+            if eid == 0x1000 and sz <= 1 << 20:
+                f.seek(off)
+                sfo = read_sfo(f.read(sz))
+    cid = str(sfo.get("CONTENT_ID", "")).strip() or h[0x40:0x64].split(b"\0")[0].decode("ascii", "replace")
+    gid = str(sfo.get("TITLE_ID", "")).strip().upper() or cid[7:16]
+    cat = str(sfo.get("CATEGORY", "")).strip().lower()
+    kind = PS4_KINDS.get(cat) or ("patch" if flags & PS4_PKG_PATCH_FLAGS else "game")
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", cid.split("-")[2] if cid.count("-") >= 2 else "").strip(" .")
+    return {"id": gid, "title": str(sfo.get("TITLE", "")).strip(), "content_id": cid, "kind": kind, "label": label,
+            "version": str(sfo.get("APP_VER", "") or sfo.get("VERSION", "")).strip(), "region": PS4_REGIONS.get(cid[:2].upper(), ""),
+            "retail": bool(typ & 0x80000000), "size": size, "flags": flags}
+
+
+def ps4_pkg_folder_stem(info, fallback):
+    """The folder a PS4 package's files go into, as shadPS4's installer names it: CUSA12345 for the game, CUSA12345-patch for its patch,
+    CUSA12345/<label> for extra content (shadPS4 looks for extra content in a folder named after the game, inside its add-on folder)."""
+    gid = info.get("id") or fallback
+    if info.get("kind") == "patch":
+        return f"{gid}-patch"
+    if info.get("kind", "").startswith("DLC"):
+        return str(Path(gid, info.get("label") or fallback))
+    return gid
+
+
+PS4_RETAIL = ("it is a retail package (from the PlayStation Store or a disc). Its contents are locked to the PS4 it was bought on and can't "
+              "be decrypted anywhere else; only fake packages (fPKG, made for homebrew-enabled consoles) can be unpacked")
+
+
+class Ps4Pkg:
+    """An open PS4 package: its sce_sys files and the files of its PFS image, read and decrypted as they are asked for.
+    Raises Ps4KeyNeeded when a key isn't set up, UnpackError when the package can't be read."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.f = open(self.path, "rb")
+        try:
+            self._open()
+        except (struct.error, ValueError, IndexError, zlib.error) as e:
+            self.f.close()
+            raise UnpackError(f"this PS4 package is damaged or laid out in a way that isn't understood ({e})") from None
+        except BaseException:
+            self.f.close()
+            raise
+
+    def close(self):
+        self.f.close()
+
+    def _at(self, off, size):
+        self.f.seek(off)
+        b = self.f.read(size)
+        if len(b) != size:
+            raise UnpackError("this PS4 package is cut short")
+        return b
+
+    def _open(self):
+        h = self._at(0, 0x1000)
+        if h[:4] != b"\x7fCNT":
+            raise UnpackError("this isn't a PS4 package")
+        if struct.unpack_from(">I", h, 4)[0] & 0x80000000:
+            raise UnpackError(PS4_RETAIL)
+        count, = struct.unpack_from(">I", h, 0x10)
+        table, = struct.unpack_from(">I", h, 0x18)
+        self.pfs_off, self.pfs_size = struct.unpack_from(">QQ", h, 0x410)
+        raw = self._at(table, 32 * count)
+        self.ents = [(raw[32 * i:32 * i + 32],) + struct.unpack_from(">IIIIII", raw, 32 * i) for i in range(count)]
+        by_id = {e[1]: e for e in self.ents}
+        # the package's key 3, then the image key, then EKPFS (see the notes above this class)
+        if 0x10 not in by_id or 0x20 not in by_id:
+            raise UnpackError("this PS4 package has no key entries, so it can't be opened")
+        keys = self._at(by_id[0x10][5], 32 + 7 * 32 + 7 * 256)
+        dk3 = _rsa_pkcs1(keys[32 + 7 * 32 + 3 * 256:32 + 7 * 32 + 4 * 256], ps4_key("dk3"))
+        if not dk3 or len(dk3) < 32:
+            raise UnpackError("the package's own key doesn't open with your PkgDerivedKey3 key, so the package is damaged or the key isn't the right one")
+        self.dk3 = dk3[:32]
+        e = by_id[0x20]
+        iv = self._entry_key(e[0])
+        ekpfs = _rsa_pkcs1(AesCbc(iv[16:]).crypt(self._at(e[5], 256), iv[:16], decrypt=True), ps4_key("fake"))
+        if not ekpfs or len(ekpfs) < 32:
+            raise UnpackError(PS4_RETAIL)
+        self.inodes, self.tree, self.total = {}, [], 0
+        if not (self.pfs_off and self.pfs_size):
+            return                                          # nothing in a PFS image (some extra content is only a licence): the sce_sys files are all
+        import hmac
+        hdr = self._at(self.pfs_off, 0x400)
+        mode, = struct.unpack_from("<H", hdr, 0x1C)
+        if mode & 4:                                        # encrypted, as in every package: the keys come from EKPFS and the image's seed
+            d = hmac.new(ekpfs[:32], struct.pack("<I", 1) + hdr[0x370:0x380], hashlib.sha256).digest()
+            self.xts = ps4_xts(d[16:32], d[:16])
+        else:
+            self.xts = None
+        # pfs_image.dat (the compressed inner image) starts on a 0x10000 boundary after the outer image's own tables, as shadPS4 finds it
+        self.pfsc = next((o for o in range(0x20000, min(self.pfs_size, 1 << 30), 0x10000) if self._outer(o, 4) == b"PFSC"), None)
+        if self.pfsc is None:
+            raise UnpackError("this PS4 package's file system has no compressed image in it, which isn't a layout that can be read here")
+        c = self._outer(self.pfsc, 0x30)
+        self.cblock, = struct.unpack_from("<q", c, 0x10)
+        table_at, _start, length = struct.unpack_from("<qQq", c, 0x18)
+        if self.cblock <= 0 or self.cblock > 1 << 24 or length < 0:
+            raise UnpackError("this PS4 package's compressed image has a header that doesn't make sense")
+        n = -(-length // self.cblock)
+        self.map = struct.unpack(f"<{n + 1}Q", self._outer(self.pfsc + table_at, 8 * (n + 1)))
+        if any(b < a or b - a > self.cblock for a, b in zip(self.map, self.map[1:])) or self.pfsc + self.map[-1] > self.pfs_size:
+            raise UnpackError("this PS4 package's compressed image has a block table that doesn't make sense")
+        self.inner_size = length
+        # the inner image: a PFS of its own, files whole and in order, 0xA8-byte inodes from block 1 on, folders as lists of entries
+        sb = self._inner(0, 0x50)
+        self.bs, = struct.unpack_from("<i", sb, 0x20)
+        ninodes, = struct.unpack_from("<q", sb, 0x30)
+        superroot, = struct.unpack_from("<q", sb, 0x48)
+        if self.bs <= 0 or ninodes <= 0 or ninodes > 1 << 24:
+            raise UnpackError("this PS4 package's inner file system has a header that doesn't make sense")
+        if struct.unpack_from("<H", sb, 0x1C)[0] & 3:       # signed or 64-bit inodes: bigger than 0xA8, and never seen in a package's inner image
+            raise UnpackError("this PS4 package's inner file system is of a kind that can't be read here (signed or 64-bit)")
+        per = self.bs // 0xA8
+        for i in range(ninodes):
+            if i % per == 0:
+                blk = self._inner(self.bs * (1 + i // per), min(per, ninodes - i) * 0xA8)
+            mode, _nl, fl, size = struct.unpack_from("<HHIq", blk, (i % per) * 0xA8)
+            nblocks, loc = struct.unpack_from("<II", blk, (i % per) * 0xA8 + 0x60)
+            self.inodes[i] = (mode, fl, size, nblocks, loc)
+        top = {n: (ino, t) for n, ino, t in self._dir(superroot)}
+        if "uroot" not in top:
+            raise UnpackError("this PS4 package's inner file system has no 'uroot' folder, so its files can't be found")
+        self._walk(top["uroot"][0], (), set())
+
+    def _entry_key(self, raw):
+        """The IV and AES key of an entry (the image key, or one of the PSN files): SHA-256 of the entry, its last 8 bytes zeroed, and dk3."""
+        return hashlib.sha256(raw[:24] + bytes(8) + self.dk3).digest()
+
+    def _outer(self, off, size):
+        """Bytes of the outer PFS image, decrypted."""
+        s0, end = off // PS4_SECTOR, -(-(off + size) // PS4_SECTOR)
+        b = self._at(self.pfs_off + s0 * PS4_SECTOR, (end - s0) * PS4_SECTOR)
+        if self.xts is not None:
+            b = self.xts(b, s0)
+        return b[off - s0 * PS4_SECTOR:off - s0 * PS4_SECTOR + size]
+
+    def _blocks(self, first, count):
+        """Blocks first .. first+count of the inner image, uncompressed, one bytes object each (decrypted in runs of up to 8 MiB)."""
+        j, end = first, first + count
+        while j < end:
+            k = j + 1
+            while k < end and self.map[k + 1] - self.map[j] <= 8 << 20:
+                k += 1
+            raw = self._outer(self.pfsc + self.map[j], self.map[k] - self.map[j])
+            for i in range(j, k):
+                a, b = self.map[i] - self.map[j], self.map[i + 1] - self.map[j]
+                if b - a == self.cblock:
+                    yield raw[a:b]
+                elif b == a:
+                    yield bytes(self.cblock)
+                else:
+                    out = zlib.decompress(raw[a:b])
+                    if len(out) > self.cblock:
+                        raise UnpackError("a block of this PS4 package's compressed image unpacks to more than a block")
+                    yield out + bytes(self.cblock - len(out))
+            j = k
+
+    def _inner_stream(self, off, size):
+        if off < 0 or size < 0:
+            raise UnpackError("a file in this PS4 package points outside its file system, so the package is damaged")
+        first, skip = divmod(off, self.cblock)
+        count = -(-(skip + size) // self.cblock)
+        if first + count > len(self.map) - 1:
+            raise UnpackError("a file in this PS4 package points outside its file system, so the package is damaged")
+        for blk in self._blocks(first, count):
+            piece = blk[skip:skip + size]
+            skip = 0
+            size -= len(piece)
+            if piece:
+                yield piece
+            if size <= 0:
+                break
+
+    def _inner(self, off, size):
+        return b"".join(self._inner_stream(off, size))
+
+    def _dir(self, ino):
+        """[(name, inode, type)] of the folder with inode `ino` ('.' and '..' left out)."""
+        mode, _fl, size, nblocks, loc = self.inodes.get(ino, (0, 0, 0, 0, 0))
+        if not mode & 0x4000:
+            raise UnpackError("this PS4 package's file system lists something as a folder that isn't one")
+        data, out = self._inner(loc * self.bs, max(size, nblocks * self.bs)), []
+        for b in range(0, len(data), self.bs):
+            pos = b
+            while pos + 16 <= b + self.bs:
+                d_ino, typ, nlen, esize = struct.unpack_from("<iiii", data, pos)
+                if esize <= 0 or d_ino == 0:
+                    break
+                if typ in (2, 3):
+                    out.append((data[pos + 16:pos + 16 + nlen].decode("utf-8", "replace"), d_ino, typ))
+                pos += esize
+        return out
+
+    def _walk(self, ino, parts, seen):
+        if ino in seen:
+            raise UnpackError("this PS4 package's file system loops back on itself")
+        seen.add(ino)
+        for name, child, typ in self._dir(ino):
+            if not name or name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
+                raise UnpackError(f"this PS4 package holds a name that isn't a plain file name ({name[:40]!r})")
+            p = parts + (name,)
+            if typ == 3:
+                self.tree.append((p, False, None, 0))
+                self._walk(child, p, seen)
+            else:
+                mode, fl, size, _nb, loc = self.inodes.get(child, (0, 0, 0, 0, 0))
+                if not mode & 0x8000 or size < 0:
+                    raise UnpackError("this PS4 package's file system lists something as a file that isn't one")
+                if fl & 1:                                  # a file compressed on its own (the inner image is compressed as a whole instead)
+                    raise UnpackError(f"{'/'.join(p)} in this PS4 package is stored compressed on its own, which can't be read here")
+                self.tree.append((p, True, ("pfs", loc * self.bs), size))
+                self.total += size
+
+    def entries(self):
+        """[(path parts as UTF-8 bytes, is_file, src, size)] of everything in the package: sce_sys's files from the entry table first (a file of
+        the same name in the PFS image takes their place, as it does when shadPS4's installer writes them one after the other), then the PFS image's."""
+        pfs = {tuple(x.lower() for x in p): None for p, _f, _s, _n in self.tree}
+        out, dirs = [], set()
+        for raw, eid, _nm, _f1, _f2, off, size in self.ents:
+            name = PS4_ENTRY_NAMES.get(eid, str(eid))
+            p = ("sce_sys",) + tuple(name.split("/"))
+            for k in range(1, len(p)):
+                if p[:k] not in dirs and tuple(x.lower() for x in p[:k]) not in pfs:
+                    dirs.add(p[:k])
+                    out.append((p[:k], False, None, 0))
+            if tuple(x.lower() for x in p) not in pfs:
+                out.append((p, True, ("ent", off, raw if 0x400 <= eid <= 0x403 else None), size))
+        out += self.tree
+        return [(tuple(x.encode("utf-8") for x in p), f, s, n) for p, f, s, n in out]
+
+    def read(self, src, size, chunk=1 << 20):
+        if src[0] == "ent":
+            _k, off, raw = src
+            data = self._at(off, size)
+            if raw is not None:                             # the PSN files (licence, NP title and binding), which shadPS4's installer writes decrypted
+                iv = self._entry_key(raw)
+                n = size - size % 16
+                data = AesCbc(iv[16:]).crypt(data[:n], iv[:16], decrypt=True) + data[n:]
+            yield data
+            return
+        for piece in _rebuffer(self._inner_stream(src[1], size), chunk):
+            yield piece
+
+
+def ps4_pkg_source(path):
+    """(entries, read, close) for the files of a PS4 package, as shadPS4's installer would write them into the game's folder."""
+    pkg = Ps4Pkg(path)
+    return pkg.entries(), pkg.read, pkg.close
+
+
+# --------------------------------------------------------------------------- PlayStation 5: game folders
+# A PS5 game dumped for an emulator (KytyPS5, SharpEmu) is a folder laid out like a PS4 one: eboot.bin at its top and sce_sys holding
+# param.json, the PS5's own description of the game (a param.sfo may be there too). Its title ID is PPSA and five digits. param.json says
+# what the folder is: a game has applicationCategoryType, extra content hasn't. A PS5 patch is a whole game of the same title with a higher
+# contentVersion, so only a folder named like a patch (PPSA01341-patch, -UPDATE) is taken for one. Such a folder is one game, never a disc
+# image. It can become a ZAR with the folder's contents at the archive's top (eboot.bin there), which KytyPS5 and SharpEmu run as it is,
+# named as a PS4 one is: PPSA01341.zar, PPSA01341-UPDATE.zar, PPSA01341-DLC-<label>.zar.
+PS5_ID = re.compile(r"PPSA[0-9]{5}")        # PS5 title IDs (every region)
+
+
+def ps5_param(data):
+    """A PS5 param.json's bytes -> {'id', 'title', 'kind', 'version', 'content_id', 'region'}, else None (not JSON, or not a PS5's)."""
+    try:
+        d = json.loads(bytes(data).decode("utf-8-sig"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("titleId", d.get("contentId")), str):
+        return None
+    loc = d.get("localizedParameters") if isinstance(d.get("localizedParameters"), dict) else {}
+    title = ""
+    for lang in (loc.get("defaultLanguage"), d.get("defaultLanguage"), "en-US"):
+        t = loc.get(lang) if isinstance(lang, str) else None
+        if isinstance(t, dict) and isinstance(t.get("titleName"), str):
+            title = t["titleName"].strip()
+            break
+    cid = str(d.get("contentId") or "").strip()
+    return {"id": str(d.get("titleId") or cid[7:16]).strip().upper(), "title": title, "content_id": cid,
+            "version": str(d.get("contentVersion") or "").strip(), "region": PS4_REGIONS.get(cid[:2].upper(), ""),
+            "kind": "game" if "applicationCategoryType" in d else "DLC (extra content)"}
+
+
+def ps5_folder_info(path):
+    """A PS5 game folder (sce_sys/param.json, or a param.sfo with a PPSA title ID) -> what ps5_param says, else None."""
+    p = Path(path)
+    sysd = _child(p, "SCE_SYS")
+    if sysd is None or not sysd.is_dir():
+        return None
+    info = None
+    j = _child(sysd, "PARAM.JSON")
+    if j is not None and j.is_file():
+        try:
+            info = ps5_param(j.read_bytes()[:4 << 20])
+        except OSError:
+            pass
+    if info is None:
+        s = _child(sysd, "PARAM.SFO")
+        try:
+            sfo = read_sfo(s.read_bytes()[:1 << 20]) if s is not None and s.is_file() else {}
+        except (OSError, UnpackError):
+            sfo = {}
+        gid = str(sfo.get("TITLE_ID", "")).strip().upper()
+        if not PS5_ID.fullmatch(gid):
+            return None
+        cid = str(sfo.get("CONTENT_ID", "")).strip()
+        info = {"id": gid, "title": str(sfo.get("TITLE", "")).strip(), "content_id": cid, "version": str(sfo.get("APP_VER", "")).strip(),
+                "region": PS4_REGIONS.get(cid[:2].upper(), ""), "kind": PS4_KINDS.get(str(sfo.get("CATEGORY", "")).strip().lower(), "game")}
+    if info["kind"] == "game" and _child(p, "EBOOT.BIN") is None:
+        return None                                             # a game without its program isn't a dump that runs
+    named = re.fullmatch(r"([A-Za-z]{4}[0-9]{5})[-_ ](patch|update|upd)", p.name, re.I)
+    if named and info["kind"] == "game":
+        info["kind"] = "patch"
+    return info
+
+
+def ps5_reason(info, what):
+    return (f"PS5 {what}, {info['kind']}: " + (info["title"] or "title unknown")
+            + f" ({', '.join(x for x in (info['id'], info['version'] and 'version ' + info['version'], info['region']) if x)})")
+
+
+# --------------------------------------------------------------------------- PlayStation 5: packages (.pkg)
+# A PS5 package starts with 7F 'FIH', a little-endian header. A big one may come in pieces (name_0.pkg, name_1.pkg, ...), which are one
+# file cut up: the whole set is one item, whichever piece is added. In it are an outer PFS file system and, at its end, the CNT container
+# (the PS4 package's 7F 'CNT' format) holding sce_sys's small files (param.json, icon0.png, ...), most of them stored plain. The outer
+# PFS holds two files: pfs_image.dat, the game's own PFS image cut into 256 KiB blocks, each stored as it is or compressed with Oodle
+# Kraken (its block headers left out), and naps_pkg_layout.dat, which says where each block is and how it is compressed. The image's
+# files are under 'uroot'; its superblock, inodes and folders come after the last file. A fake package (fPKG, made for homebrew-enabled
+# consoles) leaves the outer PFS unencrypted (its seed reads 'PPRPLAIN-NOAUTH!'), so it opens without any key: there are no PS5 package
+# keys in this program, and none are taken from an emulator either. A retail package (PlayStation Store or disc) is encrypted for the
+# console it was bought on and can't be opened anywhere else. Extra content whose outer PFS is encrypted only grants the content (a key-only
+# package, as SharpEmu calls it): its sce_sys files are all there is. The files come out as SharpEmu's installer writes them: the CNT
+# container's files in sce_sys, then the image's files (a file of the same name wins); a game in a folder named after its title ID, extra
+# content in addcont/<label> beside it (where SharpEmu looks for it). The layouts follow SharpEmu (src/SharpEmu.HLE/FileSystem/Pkg,
+# GPL-2.0-or-later); the Kraken decoder below is a port of its Kraken.cs (from pkg-to-anyps5, PS5PCEM and LibProsperoPKG, GPL-3.0-or-later).
+PS5_SEED = b"PPRPLAIN-NOAUTH!"           # the outer PFS seed of a fake package: nothing in it is encrypted
+PS5_UBLOCK = 0x40000                     # the inner image's blocks (logical size)
+PS5_RETAIL = ("it is a retail package (from the PlayStation Store or a disc). Its contents are encrypted for the PS5 it was bought on and can't "
+              "be decrypted anywhere else; only fake packages (fPKG, made for homebrew-enabled consoles) can be unpacked")
+PS5_LOCKED = ("its file system is encrypted, as only a retail package's is (one from the PlayStation Store or a disc, locked to the PS5 it was "
+              "bought on), so it can't be unpacked anywhere else")
+PS5_CNT_BOOK = {0x1, 0x10, 0x20, 0x80, 0x100, 0x200}      # the container's own digests, keys and name table: not files of the game
+PS5_CNT_NAMES = {0x400: "license.dat", 0x401: "license.info", 0x402: "nptitle.dat", 0x40A: "imagedigs.dat", 0x1001: "playgo-chunk.dat",
+                 0x1200: "icon0.png", 0x1220: "pic0.png", 0x1240: "snd0.at9", 0x1280: "icon0.dds", 0x12A0: "pic0.dds", 0x2000: "param.json",
+                 0x2010: "playgo-hash-table.dat", 0x2011: "playgo-ficm.dat"}      # entries the name table may leave out
+
+
+def ps5_pkg_pieces(path):
+    """A PS5 package -> ([its piece files in order], problem). A file named like name_3.pkg is one piece of a set that starts with name_0.pkg
+    (which has the 7F 'FIH' header); a package of one file is its only piece. problem is '' when the set is whole as far as names go."""
+    p = Path(path)
+    m = re.fullmatch(r"(.+)_([0-9]+)\.pkg", p.name, re.I)
+    if not m:
+        return [p], ""
+    first = p.with_name(f"{m.group(1)}_0{p.suffix}")
+    try:
+        with open(first, "rb") as f:
+            if f.read(4) != b"\x7fFIH":
+                return [p], ""
+    except OSError:
+        return [p], f"the first piece of this split PS5 package ({first.name}) isn't next to it"
+    out, i = [], 0
+    while True:
+        q = p.with_name(f"{m.group(1)}_{i}{p.suffix}")
+        if not q.is_file():
+            break
+        out.append(q)
+        i += 1
+    return out, ""
+
+
+def ps5_split_first(path):
+    """name_N.pkg, a piece of a split PS5 package -> its first piece (name_0.pkg), which stands for the set; None for anything else."""
+    p = Path(path)
+    m = re.fullmatch(r"(.+)_([0-9]+)\.pkg", p.name, re.I)
+    if not m or not p.is_file():
+        return None
+    first = p.with_name(f"{m.group(1)}_0{p.suffix}")
+    try:
+        with open(first, "rb") as f:
+            return first if f.read(4) == b"\x7fFIH" else None
+    except OSError:
+        return None
+
+
+class _Ps5Parts:
+    """The pieces of a PS5 package, read as the one file they were cut from."""
+
+    def __init__(self, paths):
+        self.files = []
+        try:
+            for x in paths:
+                self.files.append(open(x, "rb"))
+        except BaseException:
+            self.close()
+            raise
+        self.bases, off = [], 0
+        for f in self.files:
+            self.bases.append(off)
+            off += os.fstat(f.fileno()).st_size
+        self.size = off
+
+    def at(self, off, n):
+        if off < 0 or n < 0 or off + n > self.size:
+            raise UnpackError("this PS5 package is cut short (a piece is missing or smaller than it should be)")
+        out = []
+        i = bisect.bisect_right(self.bases, off) - 1
+        while n > 0:
+            end = self.bases[i + 1] if i + 1 < len(self.bases) else self.size
+            f = self.files[i]
+            f.seek(off - self.bases[i])
+            b = f.read(min(n, end - off))
+            if not b:
+                raise UnpackError("this PS5 package is cut short (a piece is missing or smaller than it should be)")
+            out.append(b)
+            off += len(b)
+            n -= len(b)
+            i += 1
+        return out[0] if len(out) == 1 else b"".join(out)
+
+    def close(self):
+        for f in self.files:
+            f.close()
+
+
+def _ps5_dirents(buf, bs):
+    """[(inode, type, name)] of a PFS folder's records (2 a file, 3 a folder); '.' and '..' are left out."""
+    out, pos = [], 0
+    while pos + 16 <= len(buf):
+        ino, typ, nlen, rsz = struct.unpack_from("<IIII", buf, pos)
+        if not (ino or typ or nlen or rsz):                     # the rest of the block is empty
+            pos += bs - pos % bs
+            continue
+        if rsz < 16 or rsz > 0x1000 or nlen > rsz - 16 or pos + rsz > len(buf):
+            raise UnpackError("this PS5 package has a folder in its file system that is damaged")
+        name = buf[pos + 16:pos + 16 + nlen].split(b"\0")[0]
+        pos += rsz
+        if name in (b".", b"..") and typ in (3, 4, 5):
+            continue
+        out.append((ino, typ, name))
+    return out
+
+
+def ps5_pkg_info(path):
+    """The plain parts of a PS5 package -> {'id', 'title', 'kind', 'version', 'content_id', 'region', 'label', 'retail', 'locked', 'pieces',
+    'size'}. locked: the outer PFS is encrypted (retail, or a key-only DLC). Raises ValueError with a plain sentence when it can't be read."""
+    pieces, problem = ps5_pkg_pieces(path)
+    if problem:
+        raise ValueError(problem)
+    src = _Ps5Parts(pieces)
+    try:
+        h = src.at(0, 0x100)
+        if h[:4] != b"\x7fFIH":
+            raise ValueError("this isn't a PS5 package (it doesn't start like one)")
+        pfs_off, pfs_size, sb_off = struct.unpack_from("<QQQ", h, 0x10)
+        cnt_off, = struct.unpack_from("<Q", h, 0x58)
+        cid, param, locked = "", None, True
+        if cnt_off + 0x80 <= src.size and src.at(cnt_off, 4) == b"\x7fCNT":
+            c = src.at(cnt_off, 0x80)
+            cid = c[0x40:0x64].split(b"\0")[0].decode("ascii", "replace")
+            count, table = struct.unpack_from(">II", c, 0x10)[0], struct.unpack_from(">I", c, 0x18)[0]
+            ents = src.at(cnt_off + table, 32 * min(count, 4096))
+            for i in range(len(ents) // 32):
+                eid, _nm, f1, _f2, off, sz = struct.unpack_from(">IIIIII", ents, 32 * i)
+                if eid == 0x2000 and not f1 & 0x80000000 and sz <= 4 << 20:
+                    param = ps5_param(src.at(cnt_off + off, sz))
+        if pfs_off and pfs_off + pfs_size <= src.size:
+            at = sb_off if pfs_off <= sb_off <= pfs_off + pfs_size - 0x400 else pfs_off
+            sb = src.at(at, 0x400)
+            locked = bool(struct.unpack_from("<H", sb, 0x1C)[0] & 4) and sb[0x370:0x380] != PS5_SEED
+        size = src.size
+    except struct.error:
+        raise ValueError("this PS5 package is damaged (its header doesn't make sense)") from None
+    except UnpackError as e:
+        raise ValueError(str(e)) from None
+    finally:
+        src.close()
+    n = param or {}
+    m = re.search(r"[A-Z]{2}[0-9]{4}-([A-Z]{4}[0-9]{5})_[0-9]{2}-([A-Z0-9]{16})", cid or pieces[0].name)
+    cid = n.get("content_id") or cid or (m.group(0) if m else "")
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", cid.split("-")[2] if cid.count("-") >= 2 else "").strip(" .")
+    return {"id": n.get("id") or (m.group(1) if m else ""), "title": n.get("title", ""), "kind": n.get("kind", "game"),
+            "version": n.get("version", ""), "content_id": cid, "region": PS4_REGIONS.get(cid[:2].upper(), ""), "label": label,
+            "retail": h[5] != 0, "locked": locked, "cnt": param is not None or bool(cid), "pieces": pieces, "size": size}
+
+
+def ps5_pkg_folder_stem(info, fallback):
+    """The folder a PS5 package's files go into: its title ID for a game, addcont/<label> for extra content (SharpEmu looks for extra content
+    in the addcont folder beside the game's)."""
+    if info.get("kind", "").startswith("DLC"):
+        return str(Path("addcont", info.get("label") or fallback))
+    return info.get("id") or fallback
+
+
+class Ps5Pkg:
+    """An open PS5 fake package: its sce_sys files and the files of its inner image, read (and Kraken blocks decoded) as they are asked for.
+    Raises UnpackError when it can't be opened."""
+
+    def __init__(self, path):
+        self.pieces, problem = ps5_pkg_pieces(path)
+        if problem:
+            raise UnpackError(problem)
+        self.src = _Ps5Parts(self.pieces)
+        self.pool, self.ahead, self.last, self.order = None, {}, (-1, b""), []
+        try:
+            self._open()
+        except (struct.error, ValueError, IndexError, KeyError) as e:
+            self.src.close()
+            raise UnpackError(f"this PS5 package is damaged or laid out in a way that isn't understood ({e})") from None
+        except BaseException:
+            self.src.close()
+            raise
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+            self.pool = None
+        self.src.close()
+
+    def _open(self):
+        at = self.src.at
+        h = at(0, 0x100)
+        if h[:4] != b"\x7fFIH":
+            raise UnpackError("this isn't a PS5 package")
+        if h[5] != 0:
+            raise UnpackError(PS5_RETAIL)
+        self.pfs_off, self.pfs_size, sb_off = struct.unpack_from("<QQQ", h, 0x10)
+        cnt_off, = struct.unpack_from("<Q", h, 0x58)
+        if not self.pfs_off or self.pfs_off + self.pfs_size > self.src.size or cnt_off + 0x80 > self.src.size:
+            raise UnpackError("this PS5 package is cut short (a piece is missing, or the download didn't finish)")
+        # the CNT container: sce_sys's files, those stored plain (the encrypted ones are the console's licence files)
+        c = at(cnt_off, 0x80)
+        if c[:4] != b"\x7fCNT":
+            raise UnpackError("this PS5 package has no CNT container where its header says, so it is damaged")
+        count, = struct.unpack_from(">I", c, 0x10)
+        table, = struct.unpack_from(">I", c, 0x18)
+        if not 0 < count <= 4096:
+            raise UnpackError("this PS5 package's CNT container is damaged")
+        ents = [struct.unpack_from(">IIIIII", at(cnt_off + table, 32 * count), 32 * i) for i in range(count)]
+        names = next((at(cnt_off + e[4], e[5]) for e in ents if e[0] == 0x200 and not e[2] & 0x80000000), b"")
+        self.sys = []
+        for eid, nm, f1, _f2, off, size in ents:
+            if not size or f1 & 0x80000000 or eid in PS5_CNT_BOOK:
+                continue
+            name = names[nm:].split(b"\0")[0].decode("utf-8", "replace") if 0 < nm < len(names) else PS5_CNT_NAMES.get(eid, "")
+            name = name.replace("\\", "/").lstrip("/")
+            while name.lower().startswith("sce_sys/"):
+                name = name[8:]
+            parts = tuple(x for x in name.split("/") if x)
+            if not parts:
+                continue
+            if any(x in (".", "..") or "\0" in x for x in parts):
+                raise UnpackError(f"this PS5 package holds a name that isn't a plain file name ({name[:40]!r})")
+            self.sys.append((("sce_sys",) + parts, cnt_off + off, size))
+        # the outer PFS (its superblock sits near the end of the segment, where the header points, or at its start)
+        sb = at(sb_off if self.pfs_off <= sb_off <= self.pfs_off + self.pfs_size - 0x400 else self.pfs_off, 0x400)
+        ver, magic = struct.unpack_from("<QQ", sb)
+        mode, = struct.unpack_from("<H", sb, 0x1C)
+        self.bs, = struct.unpack_from("<I", sb, 0x20)
+        ninodes, iblocks = struct.unpack_from("<Q", sb, 0x30)[0], max(1, struct.unpack_from("<Q", sb, 0x40)[0])
+        itab, = struct.unpack_from("<Q", sb, 0xD8)
+        if magic != 20130315 or ver not in (1, 2) or not self.bs or self.bs % 0x1000 or self.bs > 1 << 20:
+            raise UnpackError("this PS5 package has no PFS file system where its header says, so it is damaged")
+        self.tree, self.total = [], 0
+        if mode & 4 and sb[0x370:0x380] != PS5_SEED:
+            self.locked = True                   # a key-only DLC: its sce_sys files are all there is to it
+            param = next((ps5_param(at(o, n)) for p, o, n in self.sys if p == ("sce_sys", "param.json") and n <= 4 << 20), None)
+            if not param or not param["kind"].startswith("DLC"):
+                raise UnpackError(PS5_LOCKED)
+            return
+        self.locked = False
+        if not 0 < ninodes <= 1 << 20 or (itab + iblocks) * self.bs > self.pfs_size:
+            raise UnpackError("this PS5 package's file system has a header that doesn't make sense")
+        # inodes: signed images put a 32-byte hash before each block pointer; 64-bit ones have 8-byte pointers
+        self.isz, first, self.stride, self.ptr_at = {0: (0xA8, 0x64, 4, 0), 1: (0x2C8, 0x64, 36, 32), 2: (0x100, 0x68, 8, 0), 3: (0x310, 0x68, 40, 32)}[mode & 3]
+        self.ptr = "<Q" if mode & 2 else "<I"
+        raw, per = at(self.pfs_off + itab * self.bs, iblocks * self.bs), self.bs // self.isz
+        self.inodes = []
+        for i in range(ninodes):
+            o = (i // per) * self.bs + (i % per) * self.isz
+            if o + self.isz > len(raw):
+                raise UnpackError("this PS5 package's inode table is cut short")
+            self.inodes.append((struct.unpack_from("<Q", raw, o + 8)[0], [self._ptr(raw, o + first, k) for k in range(17)]))
+        img, lay = self._find(b"pfs_image.dat"), self._find(b"naps_pkg_layout.dat")
+        if img is None or lay is None:
+            raise UnpackError("this PS5 package's file system has no pfs_image.dat or naps_pkg_layout.dat, which isn't a layout that can be read here")
+        lsize, lblocks = self._blocklist(lay)
+        if lsize > 256 << 20:
+            raise UnpackError("this PS5 package's block layout is far bigger than any layout")
+        self.img_size, self.img_blocks = self._blocklist(img)
+        self._layout(self._outer(lblocks, 0, lsize))
+        self._inner_tree()
+
+    def _ptr(self, buf, base, k):
+        return struct.unpack_from(self.ptr, buf, base + k * self.stride + self.ptr_at)[0]
+
+    def _blocklist(self, ino):
+        """(size, [outer block numbers]) of an outer PFS file."""
+        size, ptrs = self.inodes[ino]
+        if size > self.pfs_size:
+            raise UnpackError("a file in this PS5 package's file system is bigger than the package")
+        count = -(-size // self.bs)
+        out, per = ptrs[:min(count, 12)], self.bs // self.stride
+
+        def walk(blk, depth):
+            buf = self.src.at(self.pfs_off + blk * self.bs, self.bs)
+            for i in range(per):
+                if len(out) >= count:
+                    return
+                if depth == 0:
+                    out.append(self._ptr(buf, 0, i))
+                else:
+                    walk(self._ptr(buf, 0, i), depth - 1)
+        level = 0
+        while len(out) < count:
+            if level >= 3:
+                raise UnpackError("a file in this PS5 package's file system is bigger than its block pointers can reach")
+            walk(ptrs[12 + level], level)
+            level += 1
+        return size, out
+
+    def _outer(self, blocks, off, n):
+        """Bytes off..off+n of an outer PFS file with the block list `blocks`; runs of consecutive blocks are read at once."""
+        parts, bs = [], self.bs
+        while n > 0:
+            i, within = divmod(off, bs)
+            run = 1
+            while i + run < len(blocks) and blocks[i + run] == blocks[i] + run and run * bs - within < n:
+                run += 1
+            k = min(run * bs - within, n)
+            parts.append(self.src.at(self.pfs_off + blocks[i] * bs + within, k))
+            off += k
+            n -= k
+        return parts[0] if len(parts) == 1 else b"".join(parts)
+
+    def _find(self, name):
+        """The inode of the outer PFS file called `name`, wherever it is in its tree."""
+        stack, seen = [0], set()
+        while stack:
+            d = stack.pop()
+            if d in seen or d >= len(self.inodes):
+                continue
+            seen.add(d)
+            size, blocks = self._blocklist(d)
+            if size > 8 << 20:
+                raise UnpackError("this PS5 package's file system has a folder that is far too big")
+            for ino, typ, nm in _ps5_dirents(self._outer(blocks, 0, size), self.bs):
+                if typ == 3:
+                    stack.append(ino)
+                elif typ == 2 and nm == name:
+                    return ino
+        return None
+
+    def _layout(self, blob):
+        """naps_pkg_layout.dat -> self.blocks [(logical start, stored at, stored size, size, Kraken, first chunk's size, flags)] covering the
+        image: a 16-byte header of counts, the stored image's block digests, shuffle patterns, the file boundaries (6 bytes each: a 5-byte
+        offset and a kind; kind 0x40 marks the end of the image and regions with nothing stored), the u2c table, then 9-byte records: a
+        run base (where on disk the following blocks start), or a block (its offset within a 256 KiB unit, its first Kraken chunk's
+        size and its compression flags). The u2c table may or may not be padded to 16 bytes: both places are tried."""
+        w0, w1 = struct.unpack_from("<QQ", blob)
+        nfiles, nshuffle, nublocks = (w0 & 0xFFFFFF) + 1, (w0 >> 28) & 0xF, (w0 >> 32) & 0xFFFFFF
+        nouter, nrec = w1 & 0xFFFFFF, ((w1 >> 24) & 0xFFFFFF) + 2
+        pos = 16 + nouter * 8 + nshuffle * 8
+        if pos + nfiles * 6 > len(blob):
+            raise UnpackError("this PS5 package's block layout is cut short")
+        bounds = sorted((int.from_bytes(blob[pos + 6 * i:pos + 6 * i + 5], "little"), blob[pos + 6 * i + 5]) for i in range(nfiles))
+        offs = [o for o, _k in bounds]
+        mounts = [o for o, k in bounds if k == 0x40]
+        self.mount = mounts[-1] if mounts else 0
+        if not self.mount:
+            raise UnpackError("this PS5 package's block layout doesn't say how big its image is")
+        fend = pos + nfiles * 6
+        starts = []
+        for u in ((fend + 15) // 16 * 16, fend):
+            s = (u + ((nublocks + 8) >> 3) * 10 + 7) // 8 * 8
+            if s not in starts:
+                starts.append(s)
+        stored = nouter * 0x10000
+
+        def records(s):
+            if s + nrec * 9 > len(blob):
+                return None
+            recs = []
+            for i in range(nrec):
+                lo, hi = int.from_bytes(blob[s + 9 * i:s + 9 * i + 8], "little"), blob[s + 9 * i + 8]
+                if (lo >> 18) & 1:
+                    recs.append((True, lo & 0x3FFFF, 0, 0, ((lo >> 49) & 0x7FFF) | ((hi & 0x1FF) << 15)))
+                else:
+                    recs.append((False, lo & 0x3FFFF, ((lo >> 38) & 0x1FFFF) + 1, ((lo >> 56) & 7) | (((lo >> 59) & 0xF) << 4), 0))
+            for i, r in enumerate(recs):
+                if r[0] and (i + 1 >= len(recs) or recs[i + 1][0] or (r[4] // 2) * PS5_UBLOCK + recs[i + 1][1] >= stored):
+                    return None
+            return recs
+
+        def nxt(cur):
+            i = bisect.bisect_right(offs, cur)
+            return min(offs[i], self.mount) if i < len(offs) else self.mount
+
+        def walk(recs):
+            out, disk, unc, i = [], 0, 0, 0
+
+            def sparse(unc):
+                while unc < self.mount:
+                    j = bisect.bisect_left(offs, unc)
+                    if j >= len(offs) or bounds[j][1] != 0x40 or bounds[j][0] != unc:
+                        break
+                    n = min(PS5_UBLOCK, nxt(unc) - unc)
+                    if n <= 0:
+                        raise UnpackError("this PS5 package's block layout has an empty region")
+                    out.append((unc, 0, 0, n, False, 0, 0))
+                    unc += n
+                return unc
+            while i < len(recs):
+                r = recs[i]
+                if r[0]:
+                    disk = (r[4] // 2) * PS5_UBLOCK + recs[i + 1][1]
+                    i += 1
+                    continue
+                unc = sparse(unc)
+                if unc >= self.mount or i + 1 >= len(recs):
+                    break
+                n = min(PS5_UBLOCK, max(nxt(unc) - unc, 0))
+                if n == 0:
+                    break
+                diff = recs[i + 1][1] - r[1]                # where the next record starts within its unit marks this one's end
+                if diff <= 0:
+                    diff += PS5_UBLOCK
+                out.append((unc, disk, diff, n, bool(r[3] & 2) or diff != n, r[2], r[3]))
+                disk += diff
+                unc += n
+                if unc >= self.mount:
+                    break
+                i += 1
+            unc = sparse(unc)
+            if unc != self.mount:
+                raise UnpackError("this PS5 package's block layout doesn't cover its image")
+            return out
+        walks = []
+        for s in starts:
+            recs = records(s)
+            if recs is not None:
+                try:
+                    walks.append(walk(recs))
+                except UnpackError:
+                    pass
+        if len(walks) != 1:
+            raise UnpackError("this PS5 package's block layout can't be read" + (" (it can be read two ways)" if walks else ""))
+        self.blocks, self.bounds = walks[0], offs
+        self.starts = [b[0] for b in self.blocks]
+        if any(b[1] + b[2] > self.img_size for b in self.blocks):
+            raise UnpackError("this PS5 package's block layout points past the end of its image")
+
+    def _block(self, i):
+        """Block i of the inner image, uncompressed."""
+        if self.last[0] == i:
+            return self.last[1]
+        unc, disk, stored, n, kr, first, flags = self.blocks[i]
+        fut = self.ahead.pop(i, None)
+        if fut is not None:
+            data = fut.result()
+        elif not stored:
+            data = bytes(n)
+        else:
+            raw = self._outer(self.img_blocks, disk, stored)
+            data = raw if stored == n else kraken_block(raw, flags, first, n)
+        self.last = (i, data)
+        return data
+
+    def _prefetch(self, i, end):
+        """Hands the Kraken blocks from i on (up to `end`, a few dozen at most) to other processes to decode, ahead of the reader."""
+        if self.pool is False:
+            return
+        if self.pool is None:
+            try:
+                import concurrent.futures
+                self.pool = concurrent.futures.ProcessPoolExecutor(max_workers=max(1, min((os.cpu_count() or 2) - 1, 12)))
+                self.workers = self.pool._max_workers
+            except (OSError, ImportError, NotImplementedError, ValueError):
+                self.pool = False                          # no other processes here: blocks are decoded as they are read
+                return
+        for k in list(self.ahead):
+            if k < i:
+                self.ahead.pop(k).cancel()
+        j = i
+        while j < min(end, len(self.blocks)) and len(self.ahead) < 3 * self.workers:
+            if j not in self.ahead and j != self.last[0]:
+                unc, disk, stored, n, kr, first, flags = self.blocks[j]
+                if stored and stored != n:
+                    try:
+                        self.ahead[j] = self.pool.submit(kraken_block, self._outer(self.img_blocks, disk, stored), flags, first, n)
+                    except RuntimeError:                   # the pool broke (a worker died): what is left is decoded here
+                        self.pool = False
+                        return
+            j += 1
+
+    def _inner_stream(self, off, size, ahead=True):
+        if off < 0 or size < 0 or off + size > self.mount:
+            raise UnpackError("a file in this PS5 package points outside its image, so the package is damaged")
+        i = bisect.bisect_right(self.starts, off) - 1
+        while size > 0:
+            if ahead:
+                self._prefetch(i, bisect.bisect_left(self.starts, self.next_end(off + size)))
+            b = self._block(i)
+            piece = b[off - self.blocks[i][0]:off - self.blocks[i][0] + size]
+            if not piece:
+                raise UnpackError("this PS5 package's image is damaged (a block came out short)")
+            yield piece
+            off += len(piece)
+            size -= len(piece)
+            i += 1
+
+    def next_end(self, end):
+        """Where reading ahead may go: past the end of this file, into the files read after it (they are read in the image's order)."""
+        k = bisect.bisect_left(self.order, end)
+        return max(end, self.order[min(k + 64, len(self.order) - 1)]) if self.order else end
+
+    def _inner(self, off, size):
+        return b"".join(self._inner_stream(off, size, False))
+
+    def _inner_tree(self):
+        """The inner image's files under uroot: its superblock, inodes and folders are found after its last file (looked for on 64 KiB
+        boundaries, the first superblock that covers exactly the image)."""
+        last = max((b for b in self.bounds if 0 < b < self.mount), default=0)
+        base = self.blocks[max(bisect.bisect_right(self.starts, last) - 1, 0)][0]
+        sb = None
+        for o in range(-(-base // 0x10000) * 0x10000, self.mount - 0x40 + 1, 0x10000):
+            h = self._inner(o, 0x40)
+            if struct.unpack_from("<QQ", h) == (2, 20130315) and struct.unpack_from("<Q", h, 0x30)[0] > 0 and \
+                    struct.unpack_from("<Q", h, 0x38)[0] * struct.unpack_from("<I", h, 0x20)[0] == self.mount:
+                sb = o
+                break
+        if sb is None:
+            raise UnpackError("this PS5 package's image has no file system that can be found, so it is damaged or of a kind that isn't known")
+        ibs, = struct.unpack_from("<I", h, 0x20)
+        count, = struct.unpack_from("<Q", h, 0x30)
+        mode, = struct.unpack_from("<H", h, 0x1C)
+        if not ibs or ibs % 0x1000 or ibs > 1 << 20 or not 0 < count <= 1000000:
+            raise UnpackError("this PS5 package's image has a file system header that doesn't make sense")
+        if mode & 0x13 != 0x10:                  # the flat layout: an inode holds its data's byte address at 0x60, not block pointers
+            raise UnpackError(f"this PS5 package's image has a file system of a kind that can't be read here (mode {mode:#x})")
+        per = ibs // 0xA8
+        if sb + ibs + -(-count // per) * ibs > self.mount:
+            raise UnpackError("this PS5 package's image has an inode table that is cut short")
+        table, inodes = self._inner(sb + ibs, -(-count // per) * ibs), []
+        for i in range(count):
+            o = (i // per) * ibs + (i % per) * 0xA8
+            inodes.append((struct.unpack_from("<H", table, o)[0], struct.unpack_from("<Q", table, o + 8)[0], struct.unpack_from("<Q", table, o + 0x60)[0]))
+        del table
+
+        def folder(ino):
+            mode, size, loc = inodes[ino]
+            if not mode & 0x4000 or not 0 < size <= 8 << 20:
+                raise UnpackError("this PS5 package's image lists something as a folder that isn't one")
+            if loc + size > self.mount:
+                raise UnpackError("this PS5 package's image has a folder that runs past its end")
+            return _ps5_dirents(self._inner(loc, size), ibs)
+
+        def walk(ino, parts, seen):
+            if ino in seen or len(parts) > 64:
+                raise UnpackError("this PS5 package's image has a folder that loops back on itself")
+            seen.add(ino)
+            for child, typ, nm in folder(ino):
+                if child >= len(inodes):
+                    raise UnpackError("this PS5 package's image points at an inode it doesn't have")
+                try:
+                    name = nm.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise UnpackError("this PS5 package's image holds a file name that isn't valid UTF-8") from None
+                if not parts and ino == 0 and (name != "uroot" or typ != 3):
+                    continue
+                if "/" in name or "\\" in name or "\0" in name:
+                    raise UnpackError(f"this PS5 package holds a name that isn't a plain file name ({name[:40]!r})")
+                p = parts if (not parts and ino == 0) else parts + (name,)
+                if typ == 3:
+                    if p:
+                        self.tree.append((p, False, None, 0))
+                    walk(child, p, seen)
+                elif typ == 2:
+                    _m, size, loc = inodes[child]
+                    if loc + size > self.mount:
+                        raise UnpackError(f"{'/'.join(p)} in this PS5 package runs past the end of its image")
+                    self.tree.append((p, True, ("img", loc), size))
+                    self.total += size
+        walk(0, (), set())
+        if not any(f for _p, f, _s, _n in self.tree):
+            raise UnpackError("this PS5 package's image has no files under uroot")
+
+    def entries(self):
+        """[(path parts as UTF-8 bytes, is_file, src, size)]: sce_sys's files from the CNT container first (a file of the same name in the image
+        takes their place), then the image's folders, then its files in the order they are stored (so reading them goes forward through the package)."""
+        img = {tuple(x.lower() for x in p) for p, _f, _s, _n in self.tree}
+        out, dirs = [], set()
+        for p, off, size in self.sys:
+            for k in range(1, len(p)):
+                if p[:k] not in dirs and tuple(x.lower() for x in p[:k]) not in img:
+                    dirs.add(p[:k])
+                    out.append((p[:k], False, None, 0))
+            if tuple(x.lower() for x in p) not in img:
+                out.append((p, True, ("cnt", off), size))
+        out += [t for t in self.tree if not t[1]]
+        files = sorted((t for t in self.tree if t[1]), key=lambda t: t[2][1])
+        self.order = [t[2][1] for t in files]
+        out += files
+        return [(tuple(x.encode("utf-8") for x in p), f, s, n) for p, f, s, n in out]
+
+    def read(self, src, size, chunk=1 << 20):
+        if src[0] == "cnt":
+            yield self.src.at(src[1], size)
+            return
+        for piece in _rebuffer(self._inner_stream(src[1], size), chunk):
+            yield piece
+
+
+def ps5_pkg_source(path):
+    """(entries, read, close) for the files of a PS5 fake package, as SharpEmu's installer writes them into the game's folder."""
+    pkg = Ps5Pkg(path)
+    return pkg.entries(), pkg.read, pkg.close
+
+
+# ---- Oodle Kraken, as a PS5 package's inner image stores its blocks: a 256 KiB block is one or two 128 KiB chunks without Oodle's block headers
+# (the layout's record gives the codec flags and the first chunk's compressed size). Each chunk is LZ commands, literals, offsets and lengths, each
+# array stored as it is or Huffman coded (two or four interleaved streams). Other entropy types (tANS, RLE, recursive) aren't used by these
+# packages and are refused rather than guessed at. Every read is bounds checked: damaged data raises KrakenError. A port of SharpEmu's
+# Kraken.cs (GPL-3.0-or-later, from pkg-to-anyps5, PS5PCEM and LibProsperoPKG), reworked for Python's speed: the Huffman streams are decoded
+# one at a time and interleaved afterwards, the offset streams are plain bit streams.
+_KR_M32 = 0xFFFFFFFF
+_KR_CHUNK = 0x20000
+
+
+class KrakenError(UnpackError):
+    """A Kraken block that doesn't decode: the package is damaged."""
+
+
+def _kr_bad():
+    return KrakenError("this PS5 package's image is damaged (a compressed block doesn't decode)")
+
+
+_KR_PREFIX = (0x0, 0x0, 0x2, 0x6, 0xE, 0x1E, 0x3E, 0x7E, 0xFE, 0x1FE, 0x2FE, 0x3FE)
+_KR_REV11 = [int(f"{i:011b}"[::-1], 2) for i in range(2048)]
+
+
+class _KrBits:
+    """A 32-bit window, the next bits at its top, filled forwards from p or backwards from p down to bound."""
+    __slots__ = ("b", "p", "bound", "bits", "pos", "back")
+
+    def __init__(self, b, start, end, back=False):
+        self.b, self.bits, self.pos, self.back = b, 0, 24, back
+        if back:
+            self.p, self.bound = end, start
+        else:
+            self.p, self.bound = start, end
+        self.refill()
+
+    def refill(self):
+        b, n = self.b, len(self.b)
+        if self.back:
+            while self.pos > 0:
+                self.p -= 1
+                p = self.p
+                v = b[p] if 0 <= p < n and p >= self.bound else 0
+                if 0 <= self.pos < 32:
+                    self.bits = (self.bits | (v << self.pos)) & _KR_M32
+                self.pos -= 8
+        else:
+            while self.pos > 0:
+                p = self.p
+                v = b[p] if p < self.bound and 0 <= p < n else 0
+                if 0 <= self.pos < 32:
+                    self.bits = (self.bits | (v << self.pos)) & _KR_M32
+                self.pos -= 8
+                self.p += 1
+
+    def bit(self):
+        self.refill()
+        return self.bit_nr()
+
+    def bit_nr(self):
+        r = self.bits >> 31
+        self.bits = (self.bits << 1) & _KR_M32
+        self.pos += 1
+        return r
+
+    def get(self, n):
+        r = self.bits >> (32 - n) if 0 < n <= 32 else 0
+        self.bits = (self.bits << n) & _KR_M32 if 0 <= n < 32 else 0
+        self.pos += n
+        return r
+
+    def get_zero(self, n):
+        s = 31 - n
+        r = (self.bits >> 1) >> s if 0 <= s < 32 else 0
+        self.bits = (self.bits << n) & _KR_M32 if 0 <= n < 32 else 0
+        self.pos += n
+        return r
+
+    def fluff(self, nsyms):
+        if nsyms == 256:
+            return 0
+        x = min(257 - nsyms, nsyms) * 2
+        y = (x - 1).bit_length()
+        v = self.bits >> (32 - y) if 0 < y <= 32 else 0
+        z = (1 << y) - x
+        if (v >> 1) >= z:
+            self.bits = (self.bits << y) & _KR_M32 if y < 32 else 0
+            self.pos += y
+            return v - z
+        self.bits = (self.bits << (y - 1)) & _KR_M32 if 0 <= y - 1 < 32 else 0
+        self.pos += y - 1
+        return v >> 1
+
+    def more24(self, n):
+        if n <= 24:
+            rv = self.get_zero(n)
+        else:
+            hi = (self.get(24) << (n - 24)) & _KR_M32
+            self.refill()
+            rv = (hi + self.get(n - 24)) & _KR_M32
+        self.refill()
+        return rv
+
+    def distance(self, v):
+        if v < 0xF0:
+            n = (v >> 4) + 4
+            x = self.bits | 1
+            w = ((x << n) | (x >> (32 - n))) & _KR_M32
+            self.pos += n
+            m = (2 << n) - 1
+            self.bits = w & ~m & _KR_M32
+            rv = (((w & m) << 4) + (v & 0xF) - 248) & _KR_M32
+        else:
+            n = (v - 0xF0) + 4
+            x = self.bits | 1
+            w = ((x << n) | (x >> (32 - n))) & _KR_M32
+            self.pos += n
+            m = (2 << n) - 1
+            self.bits = w & ~m & _KR_M32
+            rv = (8322816 + ((w & m) << 12)) & _KR_M32
+            self.refill()
+            rv = (rv + (self.bits >> 20)) & _KR_M32
+            self.pos += 12
+            self.bits = (self.bits << 12) & _KR_M32
+        self.refill()
+        return rv
+
+    def length(self):
+        n = 31 - (self.bits.bit_length() - 1) if self.bits else 31
+        if n > 12:
+            return None
+        self.pos += n
+        self.bits = (self.bits << n) & _KR_M32
+        self.refill()
+        n += 7
+        self.pos += n
+        v = ((self.bits >> (32 - n)) - 64) & _KR_M32
+        self.bits = (self.bits << n) & _KR_M32
+        self.refill()
+        return v
+
+
+class _KrMsb:
+    """A bit stream read high bit first; past its end it reads zeros."""
+    __slots__ = ("d", "i", "acc", "nb")
+
+    def __init__(self, data):
+        self.d, self.i, self.acc, self.nb = data, 0, 0, 0
+
+    def read(self, n):
+        while self.nb < n:
+            self.acc = (self.acc << 32) | int.from_bytes(self.d[self.i:self.i + 4].ljust(4, b"\0"), "big")
+            self.i += 4
+            self.nb += 32
+        self.nb -= n
+        x = self.acc >> self.nb
+        self.acc &= (1 << self.nb) - 1
+        return x
+
+    def gamma(self, peek, extra):
+        """Leading zeros (at most peek - 1 of them), then that many plus `extra` bits -> their value, or None."""
+        while self.nb < peek:
+            self.acc = (self.acc << 32) | int.from_bytes(self.d[self.i:self.i + 4].ljust(4, b"\0"), "big")
+            self.i += 4
+            self.nb += 32
+        top = self.acc >> (self.nb - peek)
+        if top == 0:
+            return None
+        z = peek - top.bit_length()
+        self.read(z)
+        return self.read(z + extra)
+
+    def distances(self, vals):
+        """The match distances of the offset bytes `vals` (literal mode 0 scaling), read one after the other."""
+        d, i, acc, nb = self.d, self.i, self.acc, self.nb
+        fb = int.from_bytes
+        out = []
+        add = out.append
+        for v in vals:
+            if v < 0xF0:
+                n = (v >> 4) + 4
+                if nb < n:
+                    acc = (acc << 32) | fb(d[i:i + 4].ljust(4, b"\0"), "big")
+                    i += 4
+                    nb += 32
+                nb -= n
+                x = acc >> nb
+                acc &= (1 << nb) - 1
+                add(((x | (1 << n)) << 4) + (v & 15) - 248)
+            else:
+                n = v - 0xEC
+                if nb < n + 12:
+                    acc = (acc << 32) | fb(d[i:i + 4].ljust(4, b"\0"), "big")
+                    i += 4
+                    nb += 32
+                nb -= n + 12
+                x = acc >> nb
+                acc &= (1 << nb) - 1
+                add((8322816 + (((x >> 12) | (1 << n)) << 12) + (x & 4095)) & 0xFFFFFFFF)
+        self.i, self.acc, self.nb = i, acc, nb
+        return out
+
+
+
+def kraken_block(payload, flags, first_comp, size):
+    """One stored block -> its `size` bytes."""
+    dst = bytearray(size)
+    if size == 0:
+        if payload:
+            raise _kr_bad()
+        return dst
+    if first_comp == 0 or first_comp >= len(payload) or size <= _KR_CHUNK:
+        _kr_sub(payload, dst, 0, size, bool(flags & 2), True, 0 if flags & 1 else 1)
+        return dst
+    c0d = min(size, _KR_CHUNK)
+    c1d = size - c0d
+    c0c = first_comp
+    c1c = len(payload) - c0c
+    if c1d == 0 and c1c != 0:
+        raise _kr_bad()
+    _kr_sub(payload[:c0c], dst, 0, c0d, bool(flags & 2), True, 0 if flags & 1 else 1)
+    if c1d > 0:
+        _kr_sub(payload[c0c:], dst, c0d, c1d, bool(flags & 0x20), bool(flags & 0x40), 0 if flags & 0x10 else 1)
+    return dst
+
+
+def _kr_sub(src, dst, start, n, lz, restart, litmode):
+    if len(src) == n:
+        dst[start:start + n] = src
+        return
+    if lz:
+        _kr_chunk(src, dst, start, n, restart, litmode)
+        return
+    used, data = _kr_bytes(src, 0, len(src), n)
+    if used != len(src) or len(data) != n:
+        raise _kr_bad()
+    dst[start:start + n] = data
+
+
+def _kr_chunk(src, dst, start, n, seed, litmode):
+    sp = 0
+    if seed:
+        if len(src) < 8 or n < 8:
+            raise _kr_bad()
+        dst[start:start + 8] = src[:8]
+        sp = 8
+    lit, cmd, offs, lens = _kr_lz_table(src, sp, n)
+    s = start + (8 if seed else 0)
+    if not _kr_process(lit, cmd, offs, lens, dst, s, start + n, litmode == 0):
+        raise _kr_bad()
+
+
+def _kr_lz_table(src, sp, dsize):
+    end = len(src)
+    excess, xcount = False, 0
+    if sp < end and src[sp] & 0x80:
+        flag = src[sp]
+        if flag & 0xC0 == 0x80:
+            sp += 1
+            excess, xcount = True, flag & 0x3F
+            if xcount > 0x1F:
+                if sp >= end:
+                    raise _kr_bad()
+                xcount += src[sp] * 0x20
+                sp += 1
+            if end < sp + xcount:
+                raise _kr_bad()
+            end -= xcount
+    used, lit = _kr_bytes(src, sp, end, dsize)
+    sp += used
+    used, cmd = _kr_bytes(src, sp, end, dsize)
+    sp += used
+    if end - sp < 3:
+        raise _kr_bad()
+    scaling, extra = 0, b""
+    if src[sp] & 0x80:
+        scaling = src[sp] - 127
+        sp += 1
+        used, poffs = _kr_bytes(src, sp, end, len(cmd))
+        sp += used
+        if scaling != 1:
+            used, extra = _kr_bytes(src, sp, end, len(poffs))
+            if len(extra) != len(poffs):
+                raise _kr_bad()
+            sp += used
+    else:
+        used, poffs = _kr_bytes(src, sp, end, len(cmd))
+        sp += used
+    used, plen = _kr_bytes(src, sp, end, dsize >> 2)
+    sp += used
+    r = _kr_offsets(src, sp, end, excess, xcount, poffs, scaling, extra, plen)
+    if r is None:
+        raise _kr_bad()
+    return lit, cmd, r[0], r[1]
+
+
+def _kr_offsets(src, lo, hi, excess, xcount, poffs, scaling, extra, plen):
+    if lo < 0 or lo > hi:
+        return None
+    region = bytes(src[lo:hi])
+    a, b = _KrMsb(region), _KrMsb(region[::-1])
+    if not excess:
+        v = b.gamma(19, 1)
+        if v is None:
+            return None
+        u32len = v - 1
+    else:
+        u32len = plen.count(255)
+    if u32len > 512:
+        return None
+    n = len(poffs)
+    offs = [0] * n
+    if scaling == 0:
+        offs[0::2] = [-x for x in a.distances(poffs[0::2])]
+        offs[1::2] = [-x for x in b.distances(poffs[1::2])]
+    else:
+        for i in range(n):
+            c = poffs[i]
+            if c >> 3 > 26:
+                return None
+            offs[i] = 8 - (((8 + (c & 7)) << (c >> 3)) | (a if i % 2 == 0 else b).read(c >> 3))
+        if scaling != 1:
+            if len(extra) != n:
+                return None
+            offs = [(e - 256 if e > 127 else e) - o * scaling for e, o in zip(extra, offs)]
+    u32s = []
+    if u32len:
+        if excess:
+            r = bytes(src[hi:hi + xcount])
+            ra, rb = _KrMsb(r), _KrMsb(r[::-1])
+        else:
+            ra, rb = a, b
+        for i in range(u32len):
+            v = (ra if i % 2 == 0 else rb).gamma(13, 7)
+            if v is None:
+                return None
+            u32s.append((v - 64) & _KR_M32)
+    lens = []
+    u = 0
+    for v in plen:
+        if v == 255:
+            if u >= u32len:
+                return None
+            v = (u32s[u] + 255) & _KR_M32
+            u += 1
+        lens.append(v + 3)
+    if u != u32len:
+        return None
+    return offs, lens
+
+
+def _kr_process(lit, cmd, offs, lens, dst, pos, end, delta):
+    """The LZ commands of one chunk. delta: literals are added to the byte at the last offset (literal mode 0)."""
+    li = lti = oi = 0
+    nlit = len(lit)
+    r0 = r1 = r2 = -8
+    try:
+        for f in cmd:
+            n = f & 3
+            if n == 3:
+                n = lens[li]
+                li += 1
+            if n:
+                if lti + n > nlit or pos + n > end:
+                    return False
+                if delta:
+                    frm = pos + r0
+                    if n == 1 and frm >= 0:
+                        dst[pos] = (lit[lti] + dst[frm]) & 255
+                    elif n < 8 and frm >= 0 and n <= -r0:
+                        for c in range(n):
+                            dst[pos + c] = (lit[lti + c] + dst[frm + c]) & 255
+                    else:
+                        _kr_delta(dst, pos, lit, lti, n, r0)
+                else:
+                    dst[pos:pos + n] = lit[lti:lti + n]
+                pos += n
+                lti += n
+            o = f >> 6
+            if o == 3:
+                r2, r1, r0 = r1, r0, offs[oi]
+                oi += 1
+            elif o == 1:
+                r1, r0 = r0, r1
+            elif o == 2:
+                r2, r1, r0 = r1, r0, r2
+            n = (f >> 2) & 15
+            if n == 15:
+                n = 14 + lens[li]
+                li += 1
+            else:
+                n += 2
+            frm = pos + r0
+            if frm < 0 or r0 >= 0 or pos + n > end:
+                return False
+            if frm + n <= pos:
+                dst[pos:pos + n] = dst[frm:frm + n]
+            else:                                   # the match overlaps what it writes: its pattern repeats
+                dst[pos:pos + n] = (dst[frm:pos] * (n // -r0 + 1))[:n]
+            pos += n
+    except IndexError:
+        return False
+    if oi != len(offs) or li != len(lens):
+        return False
+    rest = nlit - lti
+    if pos + rest != end:
+        return False
+    if delta:
+        _kr_delta(dst, pos, lit, lti, rest, r0)
+    else:
+        dst[pos:end] = lit[lti:]
+    return True
+
+
+def _kr_delta(dst, at, lit, li, n, last):
+    """dst[at:at+n] = lit[li:li+n] plus, byte by byte, what is `last` bytes back (zero before the start)."""
+    d = -last
+    while n > 0:
+        k = min(n, d)
+        frm = at + last
+        if frm < 0 or k < 4:
+            for c in range(k):
+                back = frm + c
+                dst[at + c] = (lit[li + c] + (dst[back] if back >= 0 else 0)) & 0xFF
+        else:
+            a = int.from_bytes(lit[li:li + k], "little")
+            b = int.from_bytes(dst[frm:frm + k], "little")
+            low = int.from_bytes(b"\x7f" * k, "little")
+            dst[at:at + k] = (((a & low) + (b & low)) ^ ((a ^ b) & int.from_bytes(b"\x80" * k, "little"))).to_bytes(k, "little")
+        at += k
+        li += k
+        n -= k
+
+
+def _kr_bytes(src, sp, end, cap):
+    """One entropy-coded array at src[sp:end] -> (bytes used, data)."""
+    if end - sp < 2:
+        raise _kr_bad()
+    b0 = src[sp]
+    typ = (b0 >> 4) & 7
+    if typ == 0:
+        if b0 >= 0x80:
+            size = ((b0 << 8) | src[sp + 1]) & 0xFFF
+            h = 2
+        else:
+            if end - sp < 3:
+                raise _kr_bad()
+            size = (b0 << 16) | (src[sp + 1] << 8) | src[sp + 2]
+            if size & ~0x3FFFF:
+                raise _kr_bad()
+            h = 3
+        if size > cap or end - sp - h < size:
+            raise _kr_bad()
+        return h + size, bytes(src[sp + h:sp + h + size])
+    if b0 >= 0x80:
+        if end - sp < 3:
+            raise _kr_bad()
+        bits = (b0 << 16) | (src[sp + 1] << 8) | src[sp + 2]
+        ssize = bits & 0x3FF
+        dsize = ssize + ((bits >> 10) & 0x3FF) + 1
+        h = 3
+    else:
+        if end - sp < 5:
+            raise _kr_bad()
+        bits, = struct.unpack_from(">I", src, sp + 1)
+        ssize = bits & 0x3FFFF
+        dsize = (((bits >> 18) | (b0 << 14)) & 0x3FFFF) + 1
+        if ssize >= dsize:
+            raise _kr_bad()
+        h = 5
+    if end - sp - h < ssize or dsize > cap:
+        raise _kr_bad()
+    if typ not in (2, 4):
+        raise KrakenError(f"this PS5 package uses a kind of Kraken compression that can't be read here (entropy type {typ})")
+    out = _kr_huff(bytes(src[sp + h:sp + h + ssize]), dsize, typ >> 1)
+    if out is None:
+        raise _kr_bad()
+    return h + ssize, out
+
+
+def _kr_huff(src, n, div):
+    prefix = list(_KR_PREFIX)
+    syms = bytearray(1280)
+    br = _KrBits(src, 0, len(src))
+    if br.bit_nr() == 0:
+        nsym = _kr_lengths_old(br, syms, prefix)
+    elif br.bit_nr() == 0:
+        nsym = _kr_lengths_new(br, syms, prefix)
+    else:
+        return None
+    if nsym < 1:
+        return None
+    sp = br.p - (24 - br.pos) // 8
+    if nsym == 1:
+        return bytes([syms[0]]) * n
+    if sp < 0 or sp > len(src):
+        return None
+    lut = _kr_lut(prefix, syms)
+    if lut is None:
+        return None
+    if div == 1:
+        if sp + 3 > len(src):
+            return None
+        mid1 = src[sp] | (src[sp + 1] << 8)
+        sp += 2
+        return _kr_core(src, n, sp, len(src), sp + mid1, lut)
+    if sp + 6 > len(src):
+        return None
+    half = (n + 1) >> 1
+    split = src[sp] | (src[sp + 1] << 8) | (src[sp + 2] << 16)
+    sp += 3
+    if split > len(src) - sp:
+        return None
+    smid = sp + split
+    left = src[sp] | (src[sp + 1] << 8)
+    sp += 2
+    if smid < sp or smid - sp < left + 2 or len(src) - smid < 3:
+        return None
+    right = src[smid] | (src[smid + 1] << 8)
+    if len(src) - (smid + 2) < right + 2:
+        return None
+    a = _kr_core(src, half, sp, smid, sp + left, lut)
+    b = _kr_core(src, n - half, smid + 2, len(src), smid + 2 + right, lut)
+    return None if a is None or b is None else a + b
+
+
+def _kr_lut(prefix, syms):
+    """-> (length, symbol) tables indexed by the next 11 bits of a stream read low bit first."""
+    blen, bsym = bytearray(2048), bytearray(2048)
+    cur = 0
+    for i in range(1, 11):
+        start, count = _KR_PREFIX[i], prefix[i] - _KR_PREFIX[i]
+        if count == 0:
+            continue
+        step = 1 << (11 - i)
+        if cur + (count << (11 - i)) > 2048:
+            return None
+        blen[cur:cur + (count << (11 - i))] = bytes([i]) * (count << (11 - i))
+        bsym[cur:cur + (count << (11 - i))] = b"".join(bytes([s]) * step for s in syms[start:start + count])
+        cur += count << (11 - i)
+    c11 = prefix[11] - _KR_PREFIX[11]
+    if c11:
+        if cur + c11 > 2048:
+            return None
+        blen[cur:cur + c11] = b"\x0b" * c11
+        bsym[cur:cur + c11] = syms[_KR_PREFIX[11]:_KR_PREFIX[11] + c11]
+        cur += c11
+    if cur != 2048:
+        return None
+    return bytes(map(blen.__getitem__, _KR_REV11)), bytes(map(bsym.__getitem__, _KR_REV11))
+
+
+def _kr_stream(data, count, lut):
+    """`count` symbols from a stream read low bit first -> (symbols, bits used)."""
+    L, S = lut
+    out = bytearray(count)
+    fb = int.from_bytes
+    bits = nb = i = pos = 0
+    full = count - 3
+    while pos < full:
+        if nb < 44:
+            bits |= fb(data[i:i + 7], "little") << nb
+            nb += 56
+            i += 7
+        k = bits & 2047
+        out[pos] = S[k]
+        n1 = L[k]
+        bits >>= n1
+        k = bits & 2047
+        out[pos + 1] = S[k]
+        n2 = L[k]
+        bits >>= n2
+        k = bits & 2047
+        out[pos + 2] = S[k]
+        n3 = L[k]
+        bits >>= n3
+        k = bits & 2047
+        out[pos + 3] = S[k]
+        n4 = L[k]
+        bits >>= n4
+        nb -= n1 + n2 + n3 + n4
+        pos += 4
+    while pos < count:
+        if nb < 11:
+            bits |= fb(data[i:i + 7], "little") << nb
+            nb += 56
+            i += 7
+        k = bits & 2047
+        out[pos] = S[k]
+        n1 = L[k]
+        bits >>= n1
+        nb -= n1
+        pos += 1
+    return out, 8 * i - nb
+
+
+def _kr_core(src, n, so, send, smid, lut):
+    if so > smid or smid > send or send > len(src):
+        return None
+    na = (n + 2) // 3
+    ne = (n + 1) // 3
+    nm = n // 3
+    a, ua = _kr_stream(src[so:smid], na, lut)
+    region = src[smid:send]
+    e, ue = _kr_stream(region[::-1], ne, lut)
+    m, um = _kr_stream(region, nm, lut)
+    if -(-ua // 8) != smid - so or -(-ue // 8) + -(-um // 8) != send - smid:
+        return None
+    out = bytearray(n)
+    out[0::3] = a
+    out[1::3] = e
+    out[2::3] = m
+    return bytes(out)
+
+
+def _kr_lengths_old(br, syms, prefix):
+    if br.bit_nr():
+        sym = nsyms = 0
+        avg = 32
+        forced = br.get(2)
+        thres = 1 << (31 - (20 >> forced))
+        skip = br.bit() != 0
+        while True:
+            if not skip:
+                if br.bits & 0xFF000000 == 0:
+                    return -1
+                sym += br.get(2 * (_kr_clz(br.bits) + 1)) - 2 + 1
+                if sym >= 256:
+                    break
+            skip = False
+            br.refill()
+            if br.bits & 0xFF000000 == 0:
+                return -1
+            n = br.get(2 * (_kr_clz(br.bits) + 1)) - 2 + 1
+            if sym + n > 256:
+                return -1
+            br.refill()
+            nsyms += n
+            while n:
+                n -= 1
+                if br.bits < thres:
+                    return -1
+                lz = _kr_clz(br.bits)
+                v = br.get(lz + forced + 1)
+                vv = v + ((lz - 1) << forced)
+                cl = (-(vv & 1) ^ (vv >> 1)) + ((avg + 2) >> 2)
+                if cl < 1 or cl > 11:
+                    return -1
+                avg = cl + ((3 * avg + 2) >> 2)
+                br.refill()
+                cp = prefix[cl]
+                prefix[cl] = cp + 1
+                if cp >= len(syms):
+                    return -1
+                syms[cp] = sym
+                sym += 1
+            if sym == 256:
+                break
+        return nsyms if sym == 256 and nsyms >= 2 else -1
+    count = br.get(8)
+    if count == 0:
+        return -1
+    if count == 1:
+        syms[0] = br.get(8)
+    else:
+        clb = br.get(3)
+        if clb > 4:
+            return -1
+        for _ in range(count):
+            br.refill()
+            s = br.get(8)
+            cl = br.get_zero(clb) + 1
+            if cl > 11:
+                return -1
+            cp = prefix[cl]
+            prefix[cl] = cp + 1
+            if cp >= len(syms):
+                return -1
+            syms[cp] = s
+    return count
+
+
+def _kr_clz(x):
+    return 31 if x == 0 else 32 - x.bit_length()
+
+
+_KR_RICE_VAL = (
+    0x80000000, 0x00000007, 0x10000006, 0x00000006, 0x20000005, 0x00000105, 0x10000005, 0x00000005, 0x30000004, 0x00000204, 0x10000104,
+    0x00000104, 0x20000004, 0x00010004, 0x10000004, 0x00000004, 0x40000003, 0x00000303, 0x10000203, 0x00000203, 0x20000103, 0x00010103,
+    0x10000103, 0x00000103, 0x30000003, 0x00020003, 0x10010003, 0x00010003, 0x20000003, 0x01000003, 0x10000003, 0x00000003, 0x50000002,
+    0x00000402, 0x10000302, 0x00000302, 0x20000202, 0x00010202, 0x10000202, 0x00000202, 0x30000102, 0x00020102, 0x10010102, 0x00010102,
+    0x20000102, 0x01000102, 0x10000102, 0x00000102, 0x40000002, 0x00030002, 0x10020002, 0x00020002, 0x20010002, 0x01010002, 0x10010002,
+    0x00010002, 0x30000002, 0x02000002, 0x11000002, 0x01000002, 0x20000002, 0x00000012, 0x10000002, 0x00000002, 0x60000001, 0x00000501,
+    0x10000401, 0x00000401, 0x20000301, 0x00010301, 0x10000301, 0x00000301, 0x30000201, 0x00020201, 0x10010201, 0x00010201, 0x20000201,
+    0x01000201, 0x10000201, 0x00000201, 0x40000101, 0x00030101, 0x10020101, 0x00020101, 0x20010101, 0x01010101, 0x10010101, 0x00010101,
+    0x30000101, 0x02000101, 0x11000101, 0x01000101, 0x20000101, 0x00000111, 0x10000101, 0x00000101, 0x50000001, 0x00040001, 0x10030001,
+    0x00030001, 0x20020001, 0x01020001, 0x10020001, 0x00020001, 0x30010001, 0x02010001, 0x11010001, 0x01010001, 0x20010001, 0x00010011,
+    0x10010001, 0x00010001, 0x40000001, 0x03000001, 0x12000001, 0x02000001, 0x21000001, 0x01000011, 0x11000001, 0x01000001, 0x30000001,
+    0x00000021, 0x10000011, 0x00000011, 0x20000001, 0x00001001, 0x10000001, 0x00000001, 0x70000000, 0x00000600, 0x10000500, 0x00000500,
+    0x20000400, 0x00010400, 0x10000400, 0x00000400, 0x30000300, 0x00020300, 0x10010300, 0x00010300, 0x20000300, 0x01000300, 0x10000300,
+    0x00000300, 0x40000200, 0x00030200, 0x10020200, 0x00020200, 0x20010200, 0x01010200, 0x10010200, 0x00010200, 0x30000200, 0x02000200,
+    0x11000200, 0x01000200, 0x20000200, 0x00000210, 0x10000200, 0x00000200, 0x50000100, 0x00040100, 0x10030100, 0x00030100, 0x20020100,
+    0x01020100, 0x10020100, 0x00020100, 0x30010100, 0x02010100, 0x11010100, 0x01010100, 0x20010100, 0x00010110, 0x10010100, 0x00010100,
+    0x40000100, 0x03000100, 0x12000100, 0x02000100, 0x21000100, 0x01000110, 0x11000100, 0x01000100, 0x30000100, 0x00000120, 0x10000110,
+    0x00000110, 0x20000100, 0x00001100, 0x10000100, 0x00000100, 0x60000000, 0x00050000, 0x10040000, 0x00040000, 0x20030000, 0x01030000,
+    0x10030000, 0x00030000, 0x30020000, 0x02020000, 0x11020000, 0x01020000, 0x20020000, 0x00020010, 0x10020000, 0x00020000, 0x40010000,
+    0x03010000, 0x12010000, 0x02010000, 0x21010000, 0x01010010, 0x11010000, 0x01010000, 0x30010000, 0x00010020, 0x10010010, 0x00010010,
+    0x20010000, 0x00011000, 0x10010000, 0x00010000, 0x50000000, 0x04000000, 0x13000000, 0x03000000, 0x22000000, 0x02000010, 0x12000000,
+    0x02000000, 0x31000000, 0x01000020, 0x11000010, 0x01000010, 0x21000000, 0x01001000, 0x11000000, 0x01000000, 0x40000000, 0x00000030,
+    0x10000020, 0x00000020, 0x20000010, 0x00001010, 0x10000010, 0x00000010, 0x30000000, 0x00002000, 0x10001000, 0x00001000, 0x20000000,
+    0x00100000, 0x10000000, 0x00000000)
+_KR_RICE_LEN = tuple(bin(i).count("1") for i in range(256))
+
+
+def _kr_le(b, off, n):
+    r = 0
+    for i in range(n):
+        j = off + i
+        r |= (b[j] if 0 <= j < len(b) else 0) << (8 * i)
+    return r
+
+
+def _kr_wle(b, off, v, n):
+    for i in range(n):
+        j = off + i
+        if 0 <= j < len(b):
+            b[j] = (v >> (8 * i)) & 0xFF
+
+
+def _kr_rice_lengths(src, dst, size, st):
+    p, pend, bitpos = st
+    pos = 0
+    if p >= pend:
+        return None
+    count = -bitpos
+    v = (src[p] if 0 <= p < len(src) else 0) & ((255 >> max(bitpos, 0)) if max(bitpos, 0) < 32 else 0)
+    p += 1
+    while True:
+        if v == 0:
+            count += 8
+        else:
+            x = _KR_RICE_VAL[v]
+            _kr_wle(dst, pos, (count + (x & 0x0F0F0F0F)) & _KR_M32, 4)
+            _kr_wle(dst, pos + 4, (x >> 4) & 0x0F0F0F0F, 4)
+            pos += _KR_RICE_LEN[v]
+            if pos >= size:
+                break
+            count = x >> 28
+        if p >= pend:
+            return None
+        v = src[p] if 0 <= p < len(src) else 0
+        p += 1
+    if pos > size:
+        for _ in range(pos - size):
+            v &= v - 1
+    bp = 0
+    if v & 1 == 0:
+        p -= 1
+        bp = 8 - ((v & -v).bit_length() - 1 if v else 0)
+    return [p, pend, bp]
+
+
+def _kr_bswap32(x):
+    return int.from_bytes((x & _KR_M32).to_bytes(4, "little"), "big")
+
+
+def _kr_bswap64(x):
+    return int.from_bytes((x & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little"), "big")
+
+
+def _kr_rice_bits(src, dst, size, bitcount, st):
+    if bitcount == 0:
+        return st
+    p, pend, bitpos = st
+    req = max(bitpos, 0) + bitcount * size
+    if p < 0 or pend - p < 0 or (req + 7) // 8 > pend - p:
+        return None
+    nst = [p + (req >> 3), pend, req & 7]
+    bak = _kr_le(dst, size, 8)
+    pos = 0
+    M64 = 0xFFFFFFFFFFFFFFFF
+    sh = lambda v, n: v >> n if 0 <= n < 32 else 0  # noqa: E731
+    while pos < size:
+        cur = _kr_le(dst, pos, 8)
+        if bitcount == 1:
+            b = sh(_kr_bswap32(_kr_le(src, p, 4)), 24 - bitpos) & 0xFF
+            p += 1
+            b = (b | (b << 28)) & 0xF0000000F
+            b = (b | (b << 14)) & 0x3000300030003
+            b = (b | (b << 7)) & 0x0101010101010101
+            spread = (cur * 2 + _kr_bswap64(b)) & M64
+        elif bitcount == 2:
+            b = sh(_kr_bswap32(_kr_le(src, p, 4)), 16 - bitpos) & 0xFFFF
+            p += 2
+            b = (b | (b << 24)) & 0xFF000000FF
+            b = (b | (b << 12)) & 0xF000F000F000F
+            b = (b | (b << 6)) & 0x0303030303030303
+            spread = (cur * 4 + _kr_bswap64(b)) & M64
+        else:
+            b = sh(_kr_bswap32(_kr_le(src, p, 4)), 8 - bitpos) & 0xFFFFFF
+            p += 3
+            b = (b | (b << 20)) & 0xFFF00000FFF
+            b = (b | (b << 10)) & 0x3F003F003F003F
+            b = (b | (b << 5)) & 0x0707070707070707
+            spread = (cur * 8 + _kr_bswap64(b)) & M64
+        _kr_wle(dst, pos, spread, 8)
+        pos += 8
+    _kr_wle(dst, size, bak, 8)
+    return nst
+
+
+def _kr_lengths_new(br, syms, prefix):
+    forced = br.get(2)
+    nsyms = br.get(8) + 1
+    fluff = br.fluff(nsyms)
+    cl = bytearray(512 + 16)
+    adj = (24 - br.pos + 7) >> 3
+    st = [br.p - adj, br.bound, (br.pos - 24) & 7]
+    st = _kr_rice_lengths(br.b, cl, nsyms + fluff, st)
+    if st is None:
+        return -1
+    st = _kr_rice_bits(br.b, cl, nsyms, forced, st)
+    if st is None:
+        return -1
+    br.pos = 24
+    br.p = st[0]
+    br.bits = 0
+    br.refill()
+    br.bits = (br.bits << st[2]) & _KR_M32 if st[2] < 32 else 0
+    br.pos += st[2]
+    run = 0x1E
+    for i in range(nsyms):
+        v = cl[i]
+        v = -(v & 1) ^ (v >> 1)
+        c = v + (run >> 2) + 1
+        if c < 1 or c > 11:
+            return -1
+        cl[i] = c
+        run = (run + v) & _KR_M32
+    ranges = _kr_ranges(nsyms, fluff, cl, nsyms, br)
+    if ranges is None:
+        return -1
+    cp = 0
+    for sym, nn in ranges:
+        while nn:
+            nn -= 1
+            c = cl[cp]
+            cp += 1
+            slot = prefix[c]
+            prefix[c] = slot + 1
+            if slot >= len(syms):
+                return -1
+            syms[slot] = sym & 0xFF
+            sym += 1
+    return nsyms
+
+
+def _kr_ranges(nsyms, p, symlen, start, br):
+    nr = p >> 1
+    idx = 0
+    off = start
+    if p & 1:
+        br.refill()
+        v = symlen[off]
+        off += 1
+        if v >= 8:
+            return None
+        n = v + 1
+        idx = br.get(n) + (1 << n) - 1
+    if nr >= 128:
+        return None
+    out = []
+    used = 0
+    for _ in range(nr):
+        br.refill()
+        v = symlen[off]
+        if v >= 9:
+            return None
+        num = br.get_zero(v) + (1 << v)
+        v2 = symlen[off + 1]
+        if v2 >= 8:
+            return None
+        space = br.get(v2 + 1) + (1 << (v2 + 1)) - 1
+        out.append((idx, num))
+        used += num
+        idx += num + space
+        off += 2
+    if idx >= 256 or used >= nsyms or idx + nsyms - used > 256:
+        return None
+    out.append((idx, nsyms - used))
+    return out
 
 
 class _P3Parts:
@@ -7512,9 +10061,8 @@ def is_iso9660(path):
         return False
 
 
-# ---- PlayStation 3 packages (.pkg). Only the plain header is read here; the contents are opened by the user's own RPCS3, which holds
-# whatever it needs for that. Nothing in this program decrypts a package.
-RPCS3 = [""]                                   # the user's rpcs3.exe, when there is one
+# ---- PlayStation 3 packages (.pkg). The plain header is read here; the contents are opened with the package key from the key store (taken
+# from the user's own RPCS3 in Console setup). The emulator itself is never run.
 PKG_CONTENT = {4: "game data", 5: "game"}
 PKG_OTHER = {9: "a theme", 11: "a widget", 13: "a licence file"}   # other kinds are named by their number
 
@@ -7564,7 +10112,7 @@ def pkg_info(path):
     return info
 
 
-PKG_KEY = [None]                               # the user's own package key (16 bytes), only ever from what they pasted or chose
+PKG_KEY = [None]                               # the PS3 package key (16 bytes), from the key store (taken from the user's own RPCS3)
 
 
 class PkgKeyError(UnpackError):
@@ -7786,36 +10334,722 @@ def build_pkg(ents, read, dest, key, content_id, prog, stopped, content_type=5, 
         g.write(sha.digest() + bytes(PKG_TRAILER - 20))
 
 
-def find_rpcs3(configured=""):
-    """The user's rpcs3.exe: the path set in Settings, or next to this program. Nothing else is searched."""
-    cands = [Path(configured)] if configured else []
-    cands += [HERE / "rpcs3.exe", HERE / "rpcs3" / "rpcs3.exe", HERE / "RPCS3" / "rpcs3.exe"]
-    if os.name != "nt":                         # this way of using RPCS3 needs its Windows program folder
-        return ""
-    for c in cands:
+# ---- PSP and PS Vita packages (.pkg), unpacked as pkg2zip (github.com/mmozeiko/pkg2zip) unpacks them. They have the PS3 package's outer
+# layout (7F 'PKG', with a second header, 7F 'ext', at 0xC0); byte 0xE7 says which key opens them: 1 the PSP package key (and the PS3 one for
+# files marked so), 2 to 4 one of the three PS Vita package keys, from which the package's own key is made with its IV. These keys come from
+# the user's own RPCS3 (or Vita3K) in Console setup. A Vita game, patch or DLC comes out in the NoNpDrm layout pkg2zip writes
+# (app/TITLEID, patch/TITLEID, addcont/TITLEID/LABEL): its files stay as the package holds them (PFS-encrypted, as on the console), with
+# sce_sys/package/head.bin, tail.bin, stat.bin and, for a game or DLC, work.bin: the game's licence (a decoded zRIF), which NoNpDrm and
+# Vita3K need to run it. pkg2zip writes no work.bin for a patch, and a patch needs no licence here either. Licences are found by
+# themselves: beside the package (work.bin, <CONTENT_ID>.rif, any .rif, or a zRIF in a text file), else in the one licence list the
+# user chose in Console setup (a NoPayStation-style .tsv, text files of zRIFs, or a folder of work.bin/.rif files); only its path is kept.
+# A PSP game becomes the ISO inside its EBOOT.PBP, as pkg2zip makes it (that layer's encryption needs the PSP's own KIRK and AMCTL keys,
+# which come from the user's PPSSPP), or the EBOOT.PBP layout pkg2zip -p writes (pspemu/PSP/GAME/ID); a PS1 classic its EBOOT.PBP and
+# DOCUMENT.DAT, as pkg2zip writes them.
+PSN_PKG_KINDS = {6: "psx", 7: "psp", 0xE: "psp", 0xF: "psp", 0x10: "psp", 0x15: "vita", 0x16: "vita"}
+PSN_PKG_OTHER = {9: "a PSP theme", 0x18: "a PlayStation Mobile game", 0x1D: "a PlayStation Mobile game", 0x1F: "a PS Vita theme"}
+PSP_PKG_TYPES = {7: "PSP", 0xE: "PSP-Go", 0xF: "PSP-Mini", 0x10: "PSP-NeoGeo"}
+PSN_PKG_TARGETS = ("vitapkg", "psppkg")
+PSP_ISO_KEYS = ("psp_kirk_38", "psp_kirk_39", "psp_kirk_63", "psp_amctl_3", "psp_amctl_4", "psp_amctl_5")
+VITA_LICENCES = [""]                    # the licence list chosen in Console setup (a file or a folder), from the settings
+ZRIF_DICT_Z = (b"eNpjYBgFo2AU0AsYAIElGt8MRJiDCAsw3xhEmIAIU4N4AwNdRxcXZ3+/EJCAkW6Ac7C7ARwYgviuQAaIdoPSzlDaBUo7QmknIM3ACIZM78+u7kx3VWYEAGJ9HV0=")
+# (zRIF's zlib dictionary, from pkg2zip's zrif2rif.py: zeros and content ID pieces such as '-PCSE000', no key)
+CONTENT_ID_RE = re.compile(r"[A-Z]{2}[0-9]{4}-[A-Z]{4}[0-9]{5}_[0-9]{2}-[A-Za-z0-9_]{16}")
+_ZRIF_DICT = []                        # the dictionary itself, made once
+
+
+class PsnKeyNeeded(UnpackError):
+    """The package keys this package needs aren't set up."""
+
+
+def psn_pkg_kind(path):
+    """True when a .pkg is a PSP or PS Vita package (the PS3 layout with package type 2), from its first bytes."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(8)
+    except OSError:
+        return False
+    return len(h) == 8 and h[:4] == b"\x7fPKG" and struct.unpack(">H", h[6:8])[0] == 2
+
+
+def psn_pkg_header(path):
+    """The plain headers of a PSP or PS Vita package -> {'path', 'size', 'enc_off', 'enc_size', 'count', 'items_off', 'items_size',
+    'sfo' (the plain param.sfo of a Vita package, else b''), 'content_type', 'kind' ('psp', 'psx' or 'vita'), 'key_type', 'iv',
+    'content_id', 'id'}. Raises ValueError with a plain sentence when it isn't one that can be unpacked."""
+    path = Path(path)
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        h = f.read(0x100)
+        if len(h) < 0x100 or h[:4] != b"\x7fPKG" or h[0xC0:0xC4] != b"\x7fext":
+            raise ValueError("this isn't a PSP or PS Vita package (it doesn't start like one)")
+        rev, _typ, meta_off, meta_cnt, _msz, count, total, enc_off, enc_size = struct.unpack(">HHIIIIQQQ", h[4:0x30])
+        if size < total or size < enc_off + enc_size or enc_size < count * 32:
+            raise ValueError("this package is damaged or cut short (the file is smaller than its header says); download it again")
+        f.seek(meta_off)
+        meta = f.read(min(max(_msz, 0x400), 1 << 20))
+        info = {"path": path, "size": size, "enc_off": enc_off, "enc_size": enc_size, "count": count, "items_off": 0, "items_size": 0,
+                "content_type": 0, "key_type": h[0xE7] & 7, "iv": bytes(h[0x70:0x80]), "sfo": b"",
+                "content_id": h[0x30:0x60].split(b"\0")[0].decode("ascii", "replace")}
+        off, sfo = 0, (0, 0)
+        for _ in range(min(meta_cnt, 64)):
+            if off + 16 > len(meta):
+                break
+            pid, ln = struct.unpack(">II", meta[off:off + 8])
+            if pid == 2:
+                info["content_type"] = struct.unpack(">I", meta[off + 8:off + 12])[0]
+            elif pid == 13:
+                info["items_off"], info["items_size"] = struct.unpack(">II", meta[off + 8:off + 16])
+            elif pid == 14:
+                sfo = struct.unpack(">II", meta[off + 8:off + 16])
+            off += 8 + ln
+        ct = info["content_type"]
+        if ct not in PSN_PKG_KINDS:
+            what = PSN_PKG_OTHER.get(ct, f"a kind of package (type {ct:#x})")
+            raise ValueError(f"this package holds {what}, not a PSP or PS Vita game, patch or DLC, so it isn't unpacked here")
+        info["kind"] = PSN_PKG_KINDS[ct]
+        if rev != 0x8000:
+            raise ValueError("this is a debug package, not a retail one; only retail packages can be unpacked")
+        if (info["kind"] == "vita") != (info["key_type"] in (2, 3, 4)) or info["key_type"] == 0:
+            raise ValueError(f"this package says it is opened with a kind of key (type {info['key_type']}) that doesn't fit what it holds; it may be damaged")
+        if info["kind"] == "vita" and 16 <= sfo[1] <= 1 << 16:
+            f.seek(sfo[0])
+            info["sfo"] = f.read(sfo[1])
+    cid = info["content_id"]
+    info["id"] = cid[7:16] if len(cid) >= 16 else cid
+    return info
+
+
+def psn_pkg_keys(info):
+    """(the package's own key, the PS3 package key or None) for a PSP or PS Vita package, from the key store. Raises PsnKeyNeeded."""
+    store, kt = key_store(), info["key_type"]
+    if kt == 1:
+        if "psp_pkg" not in store:
+            raise PsnKeyNeeded("this needs the PSP package key: Console setup, PSP packages, and choose your RPCS3")
+        return store["psp_pkg"], store.get("ps3_pkg")
+    vk = store.get(f"vita_pkg_{kt - 1}")
+    if not vk:
+        raise PsnKeyNeeded("this needs the PS Vita package keys: Console setup, PS Vita packages, and choose your RPCS3 or Vita3K")
+    return aes_ecb(vk)(info["iv"]), None
+
+
+class PsnPkg:
+    """An open PSP or PS Vita package: its files (self.items: dicts with 'name', 'off', 'size', 'dir', 'enc' (the AES function that opens
+    it)) and their bytes (read(item, pos, n), decrypted; raw(pos, n) as stored)."""
+
+    def __init__(self, info):
+        self.info = info
+        main, ps3 = psn_pkg_keys(info)
+        self.f = open(info["path"], "rb")
         try:
-            if c.is_file():
-                return str(c)
-        except OSError:
-            pass
-    return ""
+            self.enc, self.enc_ps3 = aes_ecb(main), (aes_ecb(ps3) if ps3 else None)
+            self.items = self._items()
+        except BaseException:
+            self.f.close()
+            raise
 
+    def close(self):
+        self.f.close()
 
-def rpcs3_workdir(exe, work):
-    """A throwaway copy of RPCS3's program files (nothing of the user's games, settings or library) in the folder work, so an install
-    there leaves the real RPCS3 untouched. Files are linked where the drive allows it, else copied."""
-    work = Path(work)
-    work.mkdir(parents=True, exist_ok=True)
-    (work / "log").mkdir(exist_ok=True)         # RPCS3 won't make its log folder itself, and then it has no log to say what it did
-    src = Path(exe).parent
-    for f in sorted(src.iterdir()):
-        if f.is_file() and (f.suffix.lower() == ".dll" or f.name.lower() == "rpcs3.exe"):
-            dst = work / f.name
+    def raw(self, pos, n):
+        self.f.seek(pos)
+        d = self.f.read(n)
+        if len(d) != n:
+            raise UnpackError("this package is cut short")
+        return d
+
+    def stream(self, enc, pos, n):
+        """n bytes of the encrypted area from pos, decrypted with enc (AES-CTR, the counter being the IV plus the block number)."""
+        return _xor(self.raw(self.info["enc_off"] + pos, n), ctr_keystream(enc, self.info["iv"], pos, n)) if n else b""
+
+    def _items(self):
+        info = self.info
+        count, base, dsize = info["count"], info["items_off"], info["enc_size"]
+        if not 0 < count < 1_000_000 or base + count * 32 > dsize:
+            raise UnpackError("this package's file table is damaged")
+        table = self.stream(self.enc, base, count * 32)
+        out = []
+        for i in range(count):
+            e = table[32 * i:32 * i + 32]
+            name_off, name_size, off, size = struct.unpack(">IIQQ", e[:24])
+            psp_type, flags = e[24], e[27]
+            if name_size > 1024 or name_off + name_size > dsize or off + size > dsize:
+                raise PkgKeyError("that key doesn't open this package (its file list came out as nonsense)")
+            enc = self.enc
+            if info["kind"] in ("psp", "psx") and psp_type != 0x90:     # pkg2zip: these files of a PSP package use the PS3 package key
+                if self.enc_ps3 is None:
+                    raise PsnKeyNeeded("this PSP package also needs the PS3 package key: Console setup, PS3 packages, and choose your RPCS3")
+                enc = self.enc_ps3
+            raw = self.stream(enc, name_off, name_size).split(b"\0")[0]
             try:
-                os.link(f, dst)
-            except OSError:
-                shutil.copy2(f, dst)
-    return work / "rpcs3.exe"
+                name = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raise PkgKeyError("that key doesn't open this package (its file names came out as nonsense)") from None
+            if not name or any(ord(c) < 32 for c in name):
+                raise PkgKeyError("that key doesn't open this package (its file names came out as nonsense)")
+            out.append({"name": name, "off": off, "size": size, "dir": flags in (4, 18), "enc": enc})
+        return out
+
+    def find(self, name):
+        return next((i for i in self.items if i["name"] == name and not i["dir"]), None)
+
+    def read(self, item, pos, n):
+        return self.stream(item["enc"], item["off"] + pos, n)
+
+    def chunks(self, item, chunk=1 << 20):
+        pos, left = 0, item["size"]
+        while left > 0:
+            n = min(chunk, left)
+            yield self.read(item, pos, n)
+            pos += n
+            left -= n
+
+
+def _psn_parts(name):
+    """A file name from a package -> its path parts as bytes; raises UnpackError for one that would point outside its folder."""
+    parts = [x for x in name.replace("\\", "/").split("/") if x not in ("", ".")]
+    if not parts or ".." in parts or ":" in parts[0]:
+        raise UnpackError(f"this package holds a file name that isn't a plain path ({name!r}); nothing was unpacked")
+    return tuple(x.encode("utf-8") for x in parts)
+
+
+def _psn_source(pk, files, prefix=()):
+    """(entries, read, close) for [(name, src, size)] (src: a package item, ('raw', pos) or ('mem', bytes)), each folder listed once,
+    every path under prefix (path parts as bytes). close closes the package."""
+    ents, seen = [], set()
+    for k in range(1, len(prefix) + 1):
+        seen.add(prefix[:k])
+        ents.append((prefix[:k], False, None, 0))
+    for name, src, size in files:
+        parts = prefix + (_psn_parts(name) if isinstance(name, str) else name)
+        for k in range(len(prefix) + 1, len(parts) + (0 if src is not None else 1)):
+            if parts[:k] not in seen:
+                seen.add(parts[:k])
+                ents.append((parts[:k], False, None, 0))
+        if src is not None:
+            ents.append((parts, True, src, size))
+
+    def read(src, size, chunk=1 << 20):
+        if isinstance(src, dict):
+            yield from pk.chunks(dict(src, size=size), chunk)
+        elif src[0] == "mem":
+            yield src[1][:size]
+        else:
+            pos = src[1]
+            while size > 0:
+                n = min(chunk, size)
+                yield pk.raw(pos, n)
+                pos += n
+                size -= n
+    return ents, read, pk.close
+
+
+def vita_pkg_info(info):
+    """A Vita package's plain param.sfo -> vita_info's findings (what a dump of it would say), with 'prefix': the folders pkg2zip puts it
+    in (app/TITLEID, patch/TITLEID or addcont/TITLEID/LABEL), and 'min_fw'."""
+    sfo = read_sfo(info["sfo"]) if info["sfo"] else {}
+    if not sfo:
+        raise ValueError("this PS Vita package has no readable param.sfo, so it is probably damaged")
+    text = lambda v: " ".join(str(v).split())                     # noqa: E731
+    cid = str(sfo.get("CONTENT_ID", "")).strip() or info["content_id"]
+    tid = cid[7:16] if len(cid) >= 16 else info["id"]
+    kind = "DLC" if info["content_type"] == 0x16 else "patch" if str(sfo.get("CATEGORY", "")).strip() == "gp" else "game"
+    title = text(sfo.get("TITLE", "")) or text(sfo.get("STITLE", ""))
+    label = cid[20:36] if len(cid) >= 36 else ""
+    if not re.fullmatch(r"[A-Z]{4}[0-9]{5}", tid) or (kind == "DLC" and not re.fullmatch(r"[A-Za-z0-9_]{1,16}", label)):
+        raise ValueError(f"this PS Vita package's content ID ({cid}) isn't in the usual shape, so it wasn't trusted")
+    prefix = (b"addcont", tid.encode(), label.encode()) if kind == "DLC" else (b"patch" if kind == "patch" else b"app", tid.encode())
+    return {"id": tid, "title": title, "kind": kind, "version": str(sfo.get("APP_VER", "")).strip(), "content_id": cid,
+            "region": VITA_REGIONS.get(cid[:2].upper(), ""), "dlcs": [(b"", cid, title)] if kind == "DLC" else [], "decrypted": False,
+            "why": "", "maidump": False, "license": False, "prefix": prefix, "min_fw": str(sfo.get("PSP2_DISP_VER", "")).strip()}
+
+
+def vita_pkg_source(info, vita, rif, prefix=()):
+    """(entries, read, close) for what pkg2zip unpacks from a PS Vita package, relative to the game's folder (under prefix, when given):
+    its files as the package holds them, sce_sys/package/digs.bin as body.bin (stored, not decrypted), head.bin (the package up to the
+    end of its file table), tail.bin (what follows its encrypted area), stat.bin (768 zero bytes) and work.bin (the licence; not for a
+    patch). Raises PsnKeyNeeded when the keys aren't set up."""
+    pk = PsnPkg(info)
+    try:
+        files = []
+        for it in pk.items:
+            if it["dir"]:
+                files.append((it["name"], None, 0))
+            elif it["name"] == "sce_sys/package/digs.bin":
+                files.append(("sce_sys/package/body.bin", ("raw", info["enc_off"] + it["off"]), it["size"]))
+            else:
+                files.append((it["name"], it, it["size"]))
+        head = info["enc_off"] + info["items_size"]
+        tail = info["enc_off"] + info["enc_size"]
+        files += [("sce_sys/package", None, 0), ("sce_sys/package/head.bin", ("raw", 0), head),
+                  ("sce_sys/package/tail.bin", ("raw", tail), info["size"] - tail), ("sce_sys/package/stat.bin", ("mem", bytes(768)), 768)]
+        if rif and vita["kind"] != "patch":
+            files.append(("sce_sys/package/work.bin", ("mem", rif), len(rif)))
+        names = {}
+        for n, src, size in files:                       # a later entry of the same name (pkg2zip writes over) wins; folders stay first
+            names[n] = (n, src, size) if src is not None or n not in names else names[n]
+        return _psn_source(pk, list(names.values()), prefix)
+    except BaseException:
+        pk.close()
+        raise
+
+
+# ---- licences (zRIF, work.bin, .rif): never asked for; looked up beside the package and in the licence list
+def zrif_decode(text):
+    """A zRIF string -> the licence it holds (512 bytes for a Vita game or DLC, 1024 for PSM), or None when it isn't one."""
+    import base64
+    t = re.sub(r"\s", "", str(text))
+    try:
+        raw = base64.b64decode(t + "=" * (-len(t) % 4), validate=True)
+        if len(raw) < 6 or raw[0] & 0x0F != 8 or ((raw[0] << 8) | raw[1]) % 31:
+            return None
+        if not _ZRIF_DICT:
+            _ZRIF_DICT.append(zlib.decompress(base64.b64decode(ZRIF_DICT_Z)))
+        d = zlib.decompressobj(wbits=10, zdict=_ZRIF_DICT[0])
+        rif = d.decompress(raw, 2048) + d.flush()
+    except (ValueError, zlib.error):
+        return None
+    return rif if len(rif) in (512, 1024) and rif_content_id(rif) else None
+
+
+def rif_content_id(rif):
+    """The content ID a licence is for (work.bin, a .rif, a decoded zRIF), or '' when it isn't one."""
+    off = 0x50 if len(rif) == 1024 else 0x10
+    cid = bytes(rif[off:off + 0x30]).split(b"\0")[0].decode("ascii", "replace")
+    return cid if CONTENT_ID_RE.fullmatch(cid) else ""
+
+
+LICENCE_TEXT = (".txt", ".tsv", ".csv", ".zrif", ".json", ".lst")
+_ZRIF_TOKEN = re.compile(rb"[A-Za-z0-9+/]{40,}={0,2}")
+
+
+def _licences_in_file(p, out):
+    """The licences in one file, added to out {content ID: licence bytes}: a work.bin or .rif (512 or 1024 bytes), or any text
+    holding zRIF strings (a NoPayStation .tsv, a list of zRIFs)."""
+    try:
+        size = p.stat().st_size
+        if size in (512, 1024) and p.suffix.lower() in (".bin", ".rif"):
+            rif = p.read_bytes()
+            if rif_content_id(rif):
+                out.setdefault(rif_content_id(rif), rif)
+        elif p.suffix.lower() in LICENCE_TEXT and size <= 64 << 20:
+            for m in _ZRIF_TOKEN.finditer(p.read_bytes()):
+                rif = zrif_decode(m.group().decode("ascii"))
+                if rif:
+                    out.setdefault(rif_content_id(rif), rif)
+    except OSError:
+        pass
+
+
+def licences_in(path, depth=4, limit=50_000):
+    """{content ID: licence bytes} in a licence list: one file, or a folder (looked through up to depth levels down)."""
+    p, out = Path(path), {}
+    if p.is_file():
+        _licences_in_file(p, out)
+    elif p.is_dir():
+        seen = 0
+        for dp, dns, fns in os.walk(p):
+            if len(Path(dp).relative_to(p).parts) >= depth:
+                dns[:] = []
+            for fn in fns:
+                seen += 1
+                if seen > limit:
+                    return out
+                if fn.lower().endswith((".bin", ".rif") + LICENCE_TEXT):
+                    _licences_in_file(Path(dp, fn), out)
+    return out
+
+
+_LICENCE_CACHE = {}                   # path -> (a stamp of the file or folder, {content ID: licence}); only the path is ever saved
+
+
+def licence_index(path):
+    """The licences in the licence list at path, read once and kept while the file (or folder) is unchanged."""
+    if not path:
+        return {}
+    p = Path(path)
+    try:
+        st = p.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    got = _LICENCE_CACHE.get(str(p))
+    if got and got[0] == stamp and (p.is_file() or time.time() - got[2] < 30):
+        return got[1]
+    idx = licences_in(p)
+    _LICENCE_CACHE[str(p)] = (stamp, idx, time.time())
+    return idx
+
+
+def licence_list_line(path):
+    """One line for the PS Vita card of Console setup: the chosen licence list and how many licences it holds."""
+    if not path:
+        return ("Licences are found by themselves beside each package (work.bin, <CONTENT_ID>.rif, or a zRIF in a text file). "
+                "A licence list (a NoPayStation .tsv, zRIF text files or a folder of work.bin/.rif files) can add more.")
+    if not Path(path).exists():
+        return f"Licence list: {path} (not found)."
+    n = len(licence_index(path))
+    return f"Licence list: {Path(path).name}, {n} licence{'s' if n != 1 else ''}."
+
+
+def vita_licence(info, vita):
+    """The licence for a Vita package's content -> (licence bytes, where it was found), or (None, '') when there is none. Looked for
+    beside the package first (work.bin, <CONTENT_ID>.rif or .bin, any .rif or .bin, a zRIF in a text file in its folder), then in the
+    licence list. Only a licence for this content ID is taken (pkg2zip checks the same)."""
+    cid, folder = vita["content_id"], Path(info["path"]).parent
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        names = []
+    low = {n.lower(): n for n in names}
+    first = [low[n] for n in ("work.bin", f"{cid}.rif".lower(), f"{cid}.bin".lower()) if n in low]
+    rest = [n for n in names if n not in first and n.lower().endswith((".rif", ".bin") + LICENCE_TEXT)]
+    for n in first + rest:
+        found = {}
+        _licences_in_file(folder / n, found)
+        if cid in found:
+            return found[cid], f"{n} beside the package"
+    lst = VITA_LICENCES[0]
+    rif = licence_index(lst).get(cid) if lst else None
+    if rif:
+        return rif, f"the licence list ({Path(lst).name})"
+    return None, ""
+
+
+def vita_licence_missing(job):
+    """Look up a Vita package's licence again (job.licence) -> why it is missing, in words, or '' (found, or a patch, which needs none)."""
+    v = job.vita
+    if v.get("kind") == "patch":
+        job.licence = (None, "")
+        return ""
+    job.licence = vita_licence(job.psn, v)
+    if job.licence[0]:
+        return ""
+    return (f"licence missing: no licence for {v['content_id']} was found beside the package (work.bin, {v['content_id']}.rif, or a zRIF "
+            "in a text file) or in the licence list (Console setup, PS Vita packages, Licence list…)")
+
+
+def vita_licence_status(job):
+    """Show in the list whether a Vita package's licence is there: 'Missing licence' with the reason, or back to 'Queued' once found."""
+    why = vita_licence_missing(job)
+    if why:
+        job.status, job.result = "Missing licence", why
+    elif job.status == "Missing licence":
+        job.status, job.result = "Queued", ""
+
+
+def psp_title(sfo):
+    """The title pkg2zip names a PSP package's ISO and folder after: STITLE (else TITLE), with what file names can't hold left out."""
+    t = str(sfo.get("STITLE", "") or sfo.get("TITLE", ""))
+    t = "".join(" -" if c == ":" else " " if c == "\n" else c for c in t if c in ":\n" or (ord(c) >= 32 and c not in '<>"/\\|?*' and ord(c) != 127))
+    return t.strip(" .")
+
+
+def psp_pkg_info(info):
+    """A PSP package opened with the user's keys -> {'title', 'category', 'type' (pkg2zip's PSP, PSP-Go, PSP-Mini, PSP-NeoGeo, PSP-PCEngine
+    or PSX), 'iso' (whether its EBOOT.PBP holds a game image: NPUMDIMG), 'iso_size'}."""
+    pk = PsnPkg(info)
+    try:
+        out = {"title": "", "category": "", "iso": False, "iso_size": 0}
+        sfo_item = pk.find("PARAM.SFO")
+        if sfo_item and 16 <= sfo_item["size"] <= 1 << 16:
+            sfo = read_sfo(pk.read(sfo_item, 0, sfo_item["size"]))
+            out["title"], out["category"] = psp_title(sfo), str(sfo.get("CATEGORY", "")).strip()
+        ct = info["content_type"]
+        out["type"] = "PSX" if info["kind"] == "psx" else ("PSP-PCEngine" if out["category"] == "HG" else "PSP") if ct == 7 else PSP_PKG_TYPES[ct]
+        eb = pk.find("USRDIR/CONTENT/EBOOT.PBP")
+        if info["kind"] == "psp" and eb and eb["size"] >= 0x28:
+            head = pk.read(eb, 0, 0x28)
+            po = struct.unpack_from("<I", head, 0x24)[0]
+            if head[:4] == b"\0PBP" and po % 16 == 0 and po + 256 <= eb["size"]:
+                ps = pk.read(eb, po, 256)
+                if ps[:8] == b"NPUMDIMG":
+                    out["iso"] = True
+                    out["iso_size"] = eb["size"]
+                    keys = {k: stored_key(k) for k in PSP_ISO_KEYS}
+                    bsec = struct.unpack_from("<I", ps, 0x0C)[0]
+                    if all(keys.values()) and 0 < bsec <= 16:      # the image's own size, from its header
+                        h = PspCrypt(keys, ps).decrypt(0, ps[0x40:0xA0])
+                        start, end = struct.unpack_from("<I", h, 0x14)[0], struct.unpack_from("<I", h, 0x24)[0]
+                        out["iso_size"] = ((((end - start - 1) & 0xFFFFFFFF) + bsec - 1) // bsec) * bsec * 2048
+        return out
+    finally:
+        pk.close()
+
+
+def psp_folder_source(info, psp, prefix=()):
+    """(entries, read, close) for the EBOOT.PBP layout of a PSP or PS1 package, as pkg2zip writes it: pspemu/PSP/GAME/ID/ holding, for a PS1
+    classic, EBOOT.PBP and DOCUMENT.DAT (mmozeiko's pkg2zip); for a PSP package every file of USRDIR/CONTENT (pkg2zip -p, lusid1's)."""
+    pk = PsnPkg(info)
+    try:
+        game = (b"pspemu", b"PSP", b"GAME", info["id"][:9].encode())
+        files = []
+        for it in pk.items:
+            n = it["name"]
+            if it["dir"] or not n.startswith("USRDIR/CONTENT/"):
+                continue
+            rest = n[len("USRDIR/CONTENT/"):]
+            if info["kind"] == "psx" and rest not in ("EBOOT.PBP", "DOCUMENT.DAT"):
+                continue
+            files.append((game + _psn_parts(rest), it, it["size"]))
+        if not any(f[0][-1] == b"EBOOT.PBP" for f in files):
+            raise UnpackError("this package holds no USRDIR/CONTENT/EBOOT.PBP, so there is no PSP game in it to unpack")
+        return _psn_source(pk, files, prefix)
+    except BaseException:
+        pk.close()
+        raise
+
+
+# ---- the PSP game image inside a PSN EBOOT.PBP (its DATA.PSAR, 'NPUMDIMG'): blocks of the ISO, each encrypted with a key made from the
+# PSP's KIRK and AMCTL keys and, in places, packed with the PSP's LZRC; pkg2zip_psp.c, written again here. The keys come from the user's PPSSPP.
+def aes_cmac(key, data):
+    """AES-128-CMAC (RFC 4493) of data."""
+    enc = aes_ecb(key)
+
+    def dbl(b):
+        n = int.from_bytes(b, "big") << 1
+        return ((n ^ 0x87 if n >> 128 else n) & ((1 << 128) - 1)).to_bytes(16, "big")
+    k1 = dbl(enc(bytes(16)))
+    if data and len(data) % 16 == 0:
+        last = _xor(data[-16:], k1)
+    else:
+        part = data[len(data) // 16 * 16:]
+        last = _xor(part + b"\x80" + bytes(15 - len(part)), dbl(k1))
+    blocks = data[:len(data) - (16 if data and len(data) % 16 == 0 else len(data) % 16)] + last
+    mac = bytes(16)
+    for i in range(0, len(blocks), 16):
+        mac = enc(_xor(mac, blocks[i:i + 16]))
+    return mac
+
+
+class PspCrypt:
+    """The PSP's own decryption of a NPUMDIMG image (pkg2zip_psp.c: init_psp_decrypt and aes128_psp_decrypt), with the user's keys."""
+
+    def __init__(self, keys, psar):
+        k38, k39, k63, h3, h4, h5 = (keys[n] for n in PSP_ISO_KEYS)
+        mac = aes_cmac(k38, psar[:0xC0])
+        self.dec = aes_ecb(k63, decrypt=True)
+        tmp = aes_ecb(k38, decrypt=True)(self.dec(psar[0xC0:0xD0]))
+        iv = _xor(_xor(_xor(mac, tmp), _xor(psar[0xA0:0xB0], h3)), h5)
+        self.iv = _xor(aes_ecb(k39, decrypt=True)(iv), h4)
+
+    def decrypt(self, index, data):
+        """data (a whole number of 16-byte blocks) decrypted, starting at block index."""
+        n = len(data) // 16
+        if not n:
+            return bytes(data)
+        head = self.iv[:12]
+        ctr = b"".join(head + ((index + 1 + j) & 0xFFFFFFFF).to_bytes(4, "little") for j in range(n))
+        prev = (bytes(16) if index == 0 else head + (index & 0xFFFFFFFF).to_bytes(4, "little")) + ctr[:-16]
+        return _xor(_xor(data, self.dec(ctr)), prev)
+
+
+def lzrc_decompress(data, out_len):
+    """The PSP's LZRC (a range coder; libkirk's lzrc_decompress by tpu, as pkg2zip_psp.c has it) -> at most out_len bytes."""
+    inp = bytes(data) + bytes(64)
+    if len(data) < 5:
+        raise UnpackError("a packed block of the game image is too short; the package may be damaged")
+    lc, code, rng, ip = inp[0], int.from_bytes(inp[1:5], "big"), 0xFFFFFFFF, 5
+    if lc & 0x80:
+        return inp[5:5 + code]
+    # one table, laid out as libkirk's struct (literal 8x256, dist_bits 8x39, dist 18x8, match 8x8, len 8x31): its indexes run past a row
+    LIT, DBITS, DIST, MATCH, LEN = 0, 2048, 2048 + 312, 2048 + 312 + 144, 2048 + 312 + 144 + 64
+    p = [0x80] * (LEN + 248)
+    out = bytearray()
+
+    def bit(i):
+        nonlocal rng, code, ip
+        if rng < 0x01000000:
+            rng = (rng << 8) & 0xFFFFFFFF
+            code = ((code << 8) | inp[ip]) & 0xFFFFFFFF
+            ip += 1
+        bound = (rng >> 8) * p[i]
+        p[i] -= p[i] >> 3
+        if code < bound:
+            rng = bound
+            p[i] += 31
+            return 1
+        code -= bound
+        rng -= bound
+        return 0
+
+    def tree(base, limit):
+        n = 1
+        while n < limit:
+            n = (n << 1) + bit(base + n)
+        return n
+
+    def number(base, n):
+        nonlocal rng, code, ip
+        num = 1
+        if n > 3:
+            num = (num << 1) + bit(base + 3)
+            if n > 4:
+                num = (num << 1) + bit(base + 3)
+                if n > 5:
+                    if rng < 0x01000000:
+                        rng = (rng << 8) & 0xFFFFFFFF
+                        code = ((code << 8) | inp[ip]) & 0xFFFFFFFF
+                        ip += 1
+                    for _ in range(n - 5):
+                        rng >>= 1
+                        num <<= 1
+                        if code < rng:
+                            num += 1
+                        else:
+                            code -= rng
+        if n > 0:
+            num = (num << 1) + bit(base)
+            if n > 1:
+                num = (num << 1) + bit(base + 1)
+                if n > 2:
+                    num = (num << 1) + bit(base + 2)
+        return num
+
+    state, last = 0, 0
+    while True:
+        if ip > len(data) + 16:
+            raise UnpackError("a packed block of the game image ran out early; the package may be damaged")
+        step = 0
+        if not bit(MATCH + state * 8 + step):                  # a literal byte
+            if state > 0:
+                state -= 1
+            b = tree(LIT + ((last >> lc) & 7) * 256, 0x100) - 0x100
+            if len(out) == out_len:
+                raise UnpackError("a packed block of the game image came out too long; the package may be damaged")
+            out.append(b)
+            last = b
+            continue
+        len_bits = 0
+        for _ in range(7):
+            step += 1
+            if not bit(MATCH + state * 8 + step):
+                break
+            len_bits += 1
+        if len_bits == 0:
+            mlen = 1
+        else:
+            ls = ((len_bits - 1) << 2) + ((len(out) << (len_bits - 1)) & 3)
+            mlen = number(LEN + state * 31 + ls, len_bits)
+            if mlen == 0xFF:
+                return bytes(out)
+        ds, limit = (7, 44) if mlen > 2 else (0, 8)
+        dbits = tree(DBITS + len_bits * 39 + ds, limit) - limit
+        dist = number(DIST + dbits * 8, dbits) if dbits > 0 else 1
+        if dist > len(out) or len(out) + mlen + 1 > out_len:
+            raise UnpackError("a packed block of the game image doesn't unpack; the package may be damaged")
+        for _ in range(mlen + 1):
+            out.append(out[-dist])
+        last = out[-1]
+        state = 6 + ((len(out) + 1) & 1)
+
+
+def psp_iso_write(info, keys, g, prog=lambda x: None, stopped=lambda: False):
+    """The game image inside a PSP package's EBOOT.PBP -> written to the open file g, as pkg2zip writes it (every block of the image,
+    its last one whole). keys: {name: bytes} holding PSP_ISO_KEYS. Returns its size."""
+    pk = PsnPkg(info)
+    try:
+        eb = pk.find("USRDIR/CONTENT/EBOOT.PBP")
+        if eb is None or eb["size"] < 0x28:
+            raise UnpackError("this package holds no EBOOT.PBP, so there is no PSP game image in it")
+        head = pk.read(eb, 0, 0x28)
+        po = struct.unpack_from("<I", head, 0x24)[0]
+        if head[:4] != b"\0PBP" or po % 16 or po + 256 > eb["size"]:
+            raise UnpackError("this package's EBOOT.PBP isn't one pkg2zip can take a game image from")
+        psar = bytearray(pk.read(eb, po, 256))
+        if psar[:8] != b"NPUMDIMG":
+            raise UnpackError("this package's EBOOT.PBP holds no game image (NPUMDIMG); choose the EBOOT.PBP folder instead")
+        bsec = struct.unpack_from("<I", psar, 0x0C)[0]
+        if not 0 < bsec <= 16:
+            raise UnpackError(f"this game image uses blocks of {bsec} sectors; pkg2zip only knows blocks of 1 to 16")
+        crypt = PspCrypt(keys, bytes(psar))
+        psar[0x40:0xA0] = crypt.decrypt(0, bytes(psar[0x40:0xA0]))
+        start, end, table = (struct.unpack_from("<I", psar, o)[0] for o in (0x54, 0x64, 0x6C))
+        total = (end - start - 1) & 0xFFFFFFFF
+        bsize = bsec * 2048
+        count = (total + bsec - 1) // bsec
+        if not count or table + count * 32 > eb["size"]:
+            raise UnpackError("this game image's block table doesn't fit in its EBOOT.PBP; the package may be damaged")
+        tab = pk.read(eb, po + table, count * 32)
+        for i in range(count):
+            t = struct.unpack_from("<8I", tab, 32 * i)
+            boff, bsz, bfl = t[4] ^ t[2] ^ t[3], t[5] ^ t[1] ^ t[2], t[6] ^ t[0] ^ t[3]
+            if bsz > bsize or po + boff + bsz > eb["size"]:
+                raise UnpackError("a block of the game image lies outside its EBOOT.PBP; the package may be damaged")
+            data = pk.read(eb, po + boff, bsz)
+            if not bfl & 4:
+                pad = (-bsz) % 16
+                data = crypt.decrypt(boff // 16, data + bytes(pad))[:bsz]
+            if bsz != bsize:
+                data = lzrc_decompress(data, bsize)
+                if len(data) != bsize:
+                    raise UnpackError("a packed block of the game image came out the wrong size; the package may be damaged")
+            g.write(data)
+            prog((i + 1) / count)
+            if stopped():
+                raise UnpackError("stopped")
+        return count * bsize
+    finally:
+        pk.close()
+
+
+def psn_pkg_analyze(job):
+    """Job._analyze for a PSP or PS Vita package: fills the job in. Listing needs no keys (a Vita package's param.sfo is stored plain);
+    with them, a PSP package's title is read too. A Vita game or DLC without its licence is listed as 'Missing licence'."""
+    p = job.path
+    info = job.psn = psn_pkg_header(p)
+    job.size, job.src_files, job.auto_type, job.types = info["size"], [p], "DVD", ["MODE1"]
+    job.zar_raw = info["enc_size"]
+    if info["kind"] == "vita":
+        v = job.vita = vita_pkg_info(info)
+        job.container, job.platform = "vitapkg", "PS Vita"
+        tags = [x for x in (v["id"], v["version"] and "version " + v["version"], v["region"]) if x]
+        job.reason = (f"PS Vita {v['kind']} package: " + (v["title"] or "title unknown") + (f" ({', '.join(tags)})" if tags else "")
+                      + "; unpacked as pkg2zip does (NoNpDrm layout)")
+        try:
+            psn_pkg_keys(info)
+        except PsnKeyNeeded as e:
+            job.warn = str(e)
+        vita_licence_status(job)
+        return
+    job.container, job.platform = "psppkg", "PSP"
+    job.psp = {"title": "", "category": "", "type": "PSX" if info["kind"] == "psx" else PSP_PKG_TYPES[info["content_type"]], "iso": info["kind"] == "psp",
+               "iso_size": 0, "known": False}
+    try:
+        job.psp.update(psp_pkg_info(info), known=True)
+    except PsnKeyNeeded as e:
+        job.warn = str(e)
+    except UnpackError as e:
+        job.warn = f"it can't be unpacked: {e}"
+    x = job.psp
+    what = {"PSX": "PS1 classic", "PSP-Mini": "PSP mini", "PSP-Go": "PSP Go game", "PSP-NeoGeo": "PSP NeoGeo game",
+            "PSP-PCEngine": "PSP PC Engine game"}.get(x["type"], "PSP game")
+    job.reason = f"{what} package: " + (x["title"] or "title unknown") + f" ({info['id']})"
+    if x["iso"] and x["known"]:
+        job.zar_raw = x["iso_size"]
+    if x["iso"] and not all(k in key_store() for k in PSP_ISO_KEYS):
+        job.warn = job.warn or ("making an ISO of the game also needs the PSP's own keys (Console setup, PSP packages: choose your PPSSPP); "
+                                "its EBOOT.PBP folder can be unpacked without them")
+
+
+def psn_pkg_targets(job):
+    """[(key, label)] for a PSP or PS Vita package."""
+    if job.container == "vitapkg":
+        return [("folder", "→ Folder, NoNpDrm layout as pkg2zip writes it (files stay encrypted)"), ("zar", job_target_label(job, "zar"))]
+    iso_ok = all(k in key_store() for k in PSP_ISO_KEYS)
+    keys = (["iso"] if job.psp.get("iso") and iso_ok else []) + ["folder"] + (["iso"] if job.psp.get("iso") and not iso_ok else [])
+    labels = {"iso": "→ ISO (the game image, as pkg2zip makes it)", "folder": "→ EBOOT.PBP in pspemu/PSP/GAME (as pkg2zip writes it)"}
+    return [(k, labels[k]) for k in keys]
+
+
+def psn_pkg_stem(job):
+    """The name of what a package becomes: a Vita one as a dump of it is named (vita_stem); a PSP one as pkg2zip names it."""
+    if job.container == "vitapkg":
+        return vita_stem(job.vita, job.home.stem)
+    x, gid = job.psp, job.psn["id"]
+    title = x.get("title") or gid
+    if job.target == "iso":
+        return f"{title} [{gid}]"
+    return f"{title} [{gid}] [{x.get('type', 'PSP')}]"
 
 
 # ---- Nintendo Switch: NSP <-> XCI (the user's own keys; none are shipped)
@@ -9829,7 +13063,7 @@ def build_ps3_iso(entries, out_base, read, title_id="", progress=lambda x: None,
 
 
 def _lower(b):
-    return bytes(c + 32 if 65 <= c <= 90 else c for c in b)
+    return b.lower()            # A-Z only, as ZArchive itself compares names
 
 
 def write_zar(out_path, entries, read, progress=lambda x: None, stopped=lambda: False, level=6):
@@ -9850,6 +13084,7 @@ def write_zar(out_path, entries, read, progress=lambda x: None, stopped=lambda: 
     root = N(b"", False)
     index = {(): root}
     names, name_at = [], {}
+    seen = {}                   # folder -> {name in lower case: the name as given}: a ZAR finds names without regard to case, so two that differ only in case can't both be in it
 
     def nidx(nm):
         if nm not in name_at:
@@ -9873,8 +13108,11 @@ def write_zar(out_path, entries, read, progress=lambda x: None, stopped=lambda: 
         if not nm or len(nm) > 0x7FFF:
             raise UnpackError("a name is empty or too long for a ZAR")
         parent = make_dir(parts[:-1])
-        if any(_lower(k.name) == _lower(nm) for k in parent.kids):
-            raise UnpackError(f"two items in one folder differ only in upper/lower case ({nm.decode('latin1')}), which a ZAR cannot hold")
+        other = seen.setdefault(parts[:-1], {}).setdefault(_lower(nm), nm)
+        if other is not nm:
+            where = "/".join(x.decode("utf-8", "replace") for x in parts[:-1]) or "the top folder"
+            raise UnpackError(f"two items in {where} differ only in upper/lower case ({other.decode('utf-8', 'replace')} and "
+                              f"{nm.decode('utf-8', 'replace')}). A ZAR finds names without regard to case, so it can't hold both; nothing was written")
         if not is_file:
             make_dir(parts)
             continue
@@ -9982,6 +13220,1374 @@ def write_zar(out_path, entries, read, progress=lambda x: None, stopped=lambda: 
         h.update(struct.pack(">12Q32sQII", *secs, bytes(32), total, ZAR_VERSION, ZAR_MAGIC))
         out.write(struct.pack(">12Q32sQII", *secs, h.digest(), total, ZAR_VERSION, ZAR_MAGIC))
     progress(1.0)
+
+
+# --------------------------------------------------------------------------- keys from the user's own emulator
+# Some conversions need a console's keys (the Wii's common key, the PS3 package key, ...). This program contains none of them and never downloads
+# them, nor any emulator. Instead the user points it once at an emulator release they already have (its folder, its program file, or the .zip,
+# .7z, AppImage or .dmg it came in): the program files are read as data (never run), the known keys are found in them, each is checked against
+# a SHA-256 fingerprint kept below (only fingerprints are in this file, never key bytes), and the ones that match go into the user's key store.
+# ---- reading .7z archives (enough for emulator releases): the header (also when it is itself packed), folders whose coders are LZMA, LZMA2,
+# BCJ (x86), BCJ2 or plain copy, solid folders holding many files, and the CRC of every file. Only the files asked for are written out; the
+# files before them in a solid folder are decoded and thrown away, since a solid folder can only be read from its start. The layout follows
+# 7-Zip's own 7zFormat.txt; LZMA, LZMA2 and BCJ are done by Python's lzma module (liblzma), and BCJ2 is decoded here, after 7-Zip's Bcj2.c.
+# Password-protected archives and the rarer coders (PPMd, BZip2 inside 7z, ARM filters, Delta) are refused with a plain sentence.
+SZ_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
+SZ_COPY, SZ_LZMA, SZ_LZMA2, SZ_BCJ, SZ_BCJ2, SZ_AES = b"\x00", b"\x03\x01\x01", b"\x21", b"\x03\x03\x01\x03", b"\x03\x03\x01\x1b", b"\x06\xf1\x07\x01"
+_BCJ2_JUMP = re.compile(rb"[\xe8\xe9]|\x0f[\x80-\x8f]")     # where the next CALL (E8), JMP (E9) or conditional jump (0F 80..8F) may be
+
+
+class SevenZipError(UnpackError):
+    """A .7z archive this reader can't open (damaged, password-protected, or packed with a coder it doesn't know)."""
+
+
+class _SzBuf:
+    """A cursor over the bytes of a 7z header."""
+
+    def __init__(self, data):
+        self.d, self.p = data, 0
+
+    def byte(self):
+        if self.p >= len(self.d):
+            raise SevenZipError("the archive's list of files is cut short")
+        self.p += 1
+        return self.d[self.p - 1]
+
+    def take(self, n):
+        if self.p + n > len(self.d):
+            raise SevenZipError("the archive's list of files is cut short")
+        self.p += n
+        return self.d[self.p - n:self.p]
+
+    def num(self):
+        """7z's variable-length number: the high bits of the first byte say how many more bytes follow (little-endian)."""
+        first, mask, val = self.byte(), 0x80, 0
+        for i in range(8):
+            if not first & mask:
+                return val | ((first & (mask - 1)) << (8 * i))
+            val |= self.byte() << (8 * i)
+            mask >>= 1
+        return val
+
+    def u32(self):
+        return struct.unpack("<I", self.take(4))[0]
+
+    def bits(self, n):
+        out, b, mask = [], 0, 0
+        for _ in range(n):
+            if not mask:
+                b, mask = self.byte(), 0x80
+            out.append(bool(b & mask))
+            mask >>= 1
+        return out
+
+    def defined(self, n):
+        return [True] * n if self.byte() else self.bits(n)
+
+
+def _sz_folder(b):
+    coders = []
+    for _ in range(b.num()):
+        flags = b.byte()
+        if flags & 0x80:
+            raise SevenZipError("the archive uses an old 7-Zip feature (alternative coders) this reader doesn't know")
+        cid = bytes(b.take(flags & 0x0F))
+        nin, nout = (b.num(), b.num()) if flags & 0x10 else (1, 1)
+        props = bytes(b.take(b.num())) if flags & 0x20 else b""
+        coders.append({"id": cid, "nin": nin, "nout": nout, "props": props})
+    tin, tout = sum(c["nin"] for c in coders), sum(c["nout"] for c in coders)
+    pairs = [(b.num(), b.num()) for _ in range(tout - 1)]          # (the in stream, the out stream that feeds it)
+    if tin - len(pairs) == 1:
+        bound = {i for i, _ in pairs}
+        packed = [i for i in range(tin) if i not in bound][:1]
+    else:
+        packed = [b.num() for _ in range(tin - len(pairs))]
+    return {"coders": coders, "pairs": pairs, "packed": packed, "sizes": [], "crc": None}
+
+
+def _sz_main_out(f):
+    """The folder's own result: the one out stream no other coder takes in."""
+    used = {o for _, o in f["pairs"]}
+    return next(i for i in range(sum(c["nout"] for c in f["coders"])) if i not in used)
+
+
+def _sz_streams(b):
+    st = {"pack_pos": 0, "pack_sizes": [], "folders": [], "nums": None, "sizes": None, "crcs": None}
+    while True:
+        t = b.num()
+        if t == 0:
+            break
+        if t == 0x06:                                               # where the packed streams are, and their sizes
+            st["pack_pos"] = b.num()
+            n = b.num()
+            st["pack_sizes"] = [0] * n
+            while (t2 := b.num()) != 0:
+                if t2 == 0x09:
+                    st["pack_sizes"] = [b.num() for _ in range(n)]
+                elif t2 == 0x0A:
+                    for d in b.defined(n):
+                        if d:
+                            b.u32()
+                else:
+                    raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+        elif t == 0x07:                                             # the folders: which coders, how they connect, and the sizes they give
+            if b.num() != 0x0B:
+                raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+            n = b.num()
+            if b.byte():
+                raise SevenZipError("the archive keeps its folder list elsewhere, which this reader doesn't support")
+            st["folders"] = [_sz_folder(b) for _ in range(n)]
+            if b.num() != 0x0C:
+                raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+            for f in st["folders"]:
+                f["sizes"] = [b.num() for _ in range(sum(c["nout"] for c in f["coders"]))]
+            while (t2 := b.num()) != 0:
+                if t2 == 0x0A:
+                    for f, d in zip(st["folders"], b.defined(n)):
+                        f["crc"] = b.u32() if d else None
+                else:
+                    raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+        elif t == 0x08:                                             # how each folder splits into files
+            folders = st["folders"]
+            nums = [1] * len(folders)
+            t2 = b.num()
+            if t2 == 0x0D:
+                nums = [b.num() for _ in folders]
+                t2 = b.num()
+            sizes = []
+            for f, k in zip(folders, nums):
+                if not k:
+                    continue
+                total, s = f["sizes"][_sz_main_out(f)], 0
+                if t2 == 0x09:
+                    for _ in range(k - 1):
+                        x = b.num()
+                        sizes.append(x)
+                        s += x
+                elif k > 1:
+                    raise SevenZipError("the archive doesn't give the sizes of the files in a folder")
+                sizes.append(total - s)
+            if t2 == 0x09:
+                t2 = b.num()
+            unknown = sum(k for f, k in zip(folders, nums) if not (k == 1 and f["crc"] is not None))
+            crcs = None
+            while t2 != 0:
+                if t2 == 0x0A:
+                    vals = iter([b.u32() if d else None for d in b.defined(unknown)])
+                    crcs = []
+                    for f, k in zip(folders, nums):
+                        crcs += [f["crc"]] if k == 1 and f["crc"] is not None else [next(vals) for _ in range(k)]
+                else:
+                    b.take(b.num())
+                t2 = b.num()
+            st["nums"], st["sizes"], st["crcs"] = nums, sizes, crcs
+        else:
+            raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+    if st["nums"] is None:                                          # no split given: each folder is one file
+        st["nums"] = [1] * len(st["folders"])
+        st["sizes"] = [f["sizes"][_sz_main_out(f)] for f in st["folders"]]
+    if st["crcs"] is None:
+        st["crcs"] = [f["crc"] if k == 1 else None for f, k in zip(st["folders"], st["nums"]) for _ in range(k)]
+    return st
+
+
+class _SzPack:
+    """One packed stream inside the archive file (several can be read in turn; each remembers where it is)."""
+
+    def __init__(self, f, off, size):
+        self.f, self.pos, self.left = f, off, size
+
+    def read(self, n):
+        n = min(n, self.left)
+        if n <= 0:
+            return b""
+        self.f.seek(self.pos)
+        d = self.f.read(n)
+        if len(d) != n:
+            raise SevenZipError("the archive is cut short")
+        self.pos += n
+        self.left -= n
+        return d
+
+
+class _SzLzma:
+    """LZMA or LZMA2 (with BCJ x86 in front when the folder has it), through Python's lzma module."""
+
+    def __init__(self, src, filters, size):
+        self.src, self.left, self.dec = src, size, lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=filters)
+
+    def read(self, n):
+        n = min(n, self.left)
+        out = bytearray()
+        while len(out) < n:
+            chunk = b""
+            if self.dec.needs_input:
+                chunk = self.src.read(1 << 20)
+                if not chunk:
+                    raise SevenZipError("the archive is damaged (a packed stream ends too early)")
+            try:
+                out += self.dec.decompress(chunk, n - len(out))
+            except lzma.LZMAError as e:
+                raise SevenZipError(f"the archive is damaged ({e})") from e
+            if self.dec.eof and len(out) < n:
+                raise SevenZipError("the archive is damaged (a packed stream ends too early)")
+        self.left -= len(out)
+        return bytes(out)
+
+
+class _SzCopy:
+    def __init__(self, src, size):
+        self.src, self.left = src, size
+
+    def read(self, n):
+        d = self.src.read(min(n, self.left))
+        self.left -= len(d)
+        return d
+
+
+def _sz_read_all(r, size):
+    out = bytearray()
+    while len(out) < size:
+        d = r.read(min(size - len(out), 1 << 22))
+        if not d:
+            raise SevenZipError("the archive is damaged (a stream ends too early)")
+        out += d
+    return bytes(out)
+
+
+class _SzBcj2:
+    """BCJ2: x86 code with the targets of its CALL and JMP instructions taken out into two streams of their own (they pack better there), and a
+    small range-coded stream saying, for each E8 / E9 / 0F 8x byte, whether the 4 bytes after it were taken out. Decoding puts them back as
+    relative addresses. Written after 7-Zip's Bcj2.c (public domain). The main stream is read in large pieces and searched for the next
+    such byte with a regular expression, so Python only looks at the few bytes that can be jumps."""
+
+    def __init__(self, main, call, jump, rc, call_size, jump_size, rc_size, size):
+        self.main, self.left = main, size
+        self.call, self.jump = _sz_read_all(call, call_size), _sz_read_all(jump, jump_size)
+        self.rc = _sz_read_all(rc, rc_size) + bytes(8)
+        self.cp = self.jp = 0
+        self.code, self.rng, self.rp = int.from_bytes(self.rc[:5], "big"), 0xFFFFFFFF, 5
+        self.probs = [1024] * 258
+        self.prev, self.done, self.buf = 0, 0, b""
+
+    def _more(self):
+        m = self.main.read(1 << 20)
+        if not m:
+            raise SevenZipError("the archive is damaged (a BCJ2 stream ends too early)")
+        out, i, n, prev = bytearray(), 0, len(m), self.prev
+        probs, rc = self.probs, self.rc
+        rng, code, rp = self.rng, self.code, self.rp
+        limit = self.left - len(self.buf)                         # bytes this stream still has to give
+        while i < n:
+            b = m[i]
+            if (b & 0xFE) == 0xE8 or (prev == 0x0F and (b & 0xF0) == 0x80):
+                j = i
+            else:
+                hit = _BCJ2_JUMP.search(m, i)
+                if not hit:
+                    out += m[i:]
+                    prev = m[-1]
+                    break
+                j = hit.end() - 1
+                prev = m[j - 1]
+            out += m[i:j + 1]
+            i = j + 1
+            if len(out) >= limit:                                  # the stream's last byte: nothing more is decoded after it
+                break
+            b = m[j]
+            k = prev if b == 0xE8 else 256 if b == 0xE9 else 257
+            p = probs[k]
+            bound = (rng >> 11) * p
+            if code < bound:
+                rng = bound
+                probs[k] = p + ((2048 - p) >> 5)
+                bit = 0
+            else:
+                rng -= bound
+                code -= bound
+                probs[k] = p - (p >> 5)
+                bit = 1
+            if rng < 0x1000000:
+                rng = (rng << 8) & 0xFFFFFFFF
+                code = ((code << 8) | rc[rp]) & 0xFFFFFFFF
+                rp += 1
+            if not bit:
+                prev = b
+                continue
+            if b == 0xE8:
+                v, self.cp = self.call[self.cp:self.cp + 4], self.cp + 4
+            else:
+                v, self.jp = self.jump[self.jp:self.jp + 4], self.jp + 4
+            if len(v) != 4:
+                raise SevenZipError("the archive is damaged (a BCJ2 stream ends too early)")
+            dest = (int.from_bytes(v, "big") - (self.done + len(self.buf) + len(out) + 4)) & 0xFFFFFFFF
+            out += dest.to_bytes(4, "little")
+            prev = dest >> 24
+        self.prev, self.rng, self.code, self.rp = prev, rng, code, rp
+        self.buf += bytes(out)
+
+    def read(self, n):
+        n = min(n, self.left)
+        while len(self.buf) < n:
+            self._more()
+        d, self.buf = self.buf[:n], self.buf[n:]
+        self.left -= n
+        self.done += n
+        return d
+
+
+def _sz_lzma_filter(c):
+    p = c["props"]
+    if c["id"] == SZ_LZMA:
+        if len(p) < 5:
+            raise SevenZipError("the archive is damaged (LZMA settings)")
+        d = p[0]
+        return {"id": lzma.FILTER_LZMA1, "dict_size": max(4096, struct.unpack("<I", p[1:5])[0]), "lc": d % 9, "lp": d // 9 % 5, "pb": d // 45}
+    if not p or p[0] > 40:
+        raise SevenZipError("the archive is damaged (LZMA2 settings)")
+    return {"id": lzma.FILTER_LZMA2, "dict_size": 0xFFFFFFFF if p[0] == 40 else (2 | (p[0] & 1)) << (p[0] // 2 + 11)}
+
+
+def _sz_folder_reader(f, packs):
+    """A reader for the folder's whole result. packs are the readers of its packed streams, in the folder's order."""
+    coders = f["coders"]
+    first_in, first_out, a, b = [], [], 0, 0
+    for c in coders:
+        first_in.append(a)
+        first_out.append(b)
+        a += c["nin"]
+        b += c["nout"]
+    feed = {i: o for i, o in f["pairs"]}
+
+    def coder_of_out(o):
+        for k, c in enumerate(coders):
+            if first_out[k] <= o < first_out[k] + c["nout"]:
+                if c["nout"] != 1:
+                    raise SevenZipError("the archive uses a coder with several results, which this reader doesn't know")
+                return k
+        raise SevenZipError("the archive is damaged (a folder's coders don't connect)")
+
+    def in_reader(i):
+        if i in f["packed"]:
+            return packs[f["packed"].index(i)], None
+        if i not in feed:
+            raise SevenZipError("the archive is damaged (a folder's coders don't connect)")
+        return out_reader(feed[i]), f["sizes"][feed[i]]
+
+    def out_reader(o):
+        k = coder_of_out(o)
+        c, size = coders[k], f["sizes"][o]
+        cid = c["id"]
+        if cid == SZ_AES:
+            raise SevenZipError("the archive is protected by a password")
+        if cid == SZ_COPY:
+            return _SzCopy(in_reader(first_in[k])[0], size)
+        if cid in (SZ_LZMA, SZ_LZMA2):
+            return _SzLzma(in_reader(first_in[k])[0], [_sz_lzma_filter(c)], size)
+        if cid == SZ_BCJ:
+            i = first_in[k]
+            if i in feed and coders[coder_of_out(feed[i])]["id"] in (SZ_LZMA, SZ_LZMA2):
+                inner = coders[coder_of_out(feed[i])]
+                src = in_reader(first_in[coder_of_out(feed[i])])[0]
+                return _SzLzma(src, [{"id": lzma.FILTER_X86}, _sz_lzma_filter(inner)], size)
+            raise SevenZipError("the archive uses BCJ in a way this reader doesn't know")
+        if cid == SZ_BCJ2 and c["nin"] == 4:
+            ins = [in_reader(first_in[k] + j) for j in range(4)]
+            sizes = [s if s is not None else packs[f["packed"].index(first_in[k] + j)].left for j, (_, s) in enumerate(ins)]
+            return _SzBcj2(ins[0][0], ins[1][0], ins[2][0], ins[3][0], sizes[1], sizes[2], sizes[3], size)
+        raise SevenZipError(f"the archive is packed with a method this reader doesn't know (coder {cid.hex()})")
+
+    return out_reader(_sz_main_out(f))
+
+
+class SevenZip:
+    """A .7z archive: .files is a list of {'name', 'size', 'dir', 'folder', 'start' (offset in the folder's result), 'crc'}. extract() writes
+    chosen files out."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        with open(self.path, "rb") as f:
+            sig = f.read(32)
+            if len(sig) < 32 or sig[:6] != SZ_SIGNATURE:
+                raise SevenZipError("this isn't a 7z archive")
+            if zlib.crc32(sig[12:32]) != struct.unpack("<I", sig[8:12])[0]:
+                raise SevenZipError("the archive is damaged (its start doesn't check out)")
+            off, size, crc = struct.unpack("<QQI", sig[12:32])
+            f.seek(32 + off)
+            head = f.read(size)
+            if len(head) != size:
+                raise SevenZipError("the archive is cut short (it was probably not downloaded to the end)")
+            if zlib.crc32(head) != crc:
+                raise SevenZipError("the archive is damaged (its list of files doesn't check out)")
+            while head[:1] == b"\x17":                          # the list of files is itself packed: unpack it first
+                st = _sz_streams(self._after(head, 1))
+                head = self._folder_bytes(f, st, 0)
+        b = _SzBuf(head)
+        if b.num() != 0x01:
+            raise SevenZipError("the archive's list of files holds something this reader doesn't know")
+        t = b.num()
+        if t == 0x02:                                           # archive properties: nothing here needs them
+            while b.num() != 0:
+                b.take(b.num())
+            t = b.num()
+        if t == 0x03:
+            _sz_streams(b)
+            t = b.num()
+        st = {"pack_pos": 0, "pack_sizes": [], "folders": [], "nums": [], "sizes": [], "crcs": []}
+        if t == 0x04:
+            st = _sz_streams(b)
+            t = b.num()
+        names, empty, empty_file, attrs, n = [], [], [], [], 0
+        if t == 0x05:
+            n = b.num()
+            empty, attrs = [False] * n, [None] * n
+            while (t2 := b.num()) != 0:
+                size = b.num()
+                end = b.p + size
+                if t2 == 0x0E:
+                    empty = b.bits(n)
+                elif t2 == 0x0F:
+                    empty_file = b.bits(sum(empty))
+                elif t2 == 0x11:
+                    if b.byte():
+                        raise SevenZipError("the archive keeps its file names elsewhere, which this reader doesn't support")
+                    names = bytes(b.d[b.p:end]).decode("utf-16-le", "replace").split("\0")[:n]
+                elif t2 == 0x15:
+                    defs = b.defined(n)
+                    if b.byte():
+                        raise SevenZipError("the archive keeps its file details elsewhere, which this reader doesn't support")
+                    attrs = [b.u32() if d else None for d in defs]
+                b.p = end
+        self.st = st
+        self.files = []
+        folder, within, start, si, ei = 0, 0, 0, 0, 0
+        for i in range(n):
+            name = names[i] if i < len(names) else f"file{i}"
+            if empty[i]:
+                is_file = ei < len(empty_file) and empty_file[ei]
+                ei += 1
+                is_dir = not is_file or bool(attrs[i] and attrs[i] & 0x10)
+                self.files.append({"name": name, "size": 0, "dir": is_dir, "folder": None, "start": 0, "crc": None})
+                continue
+            while folder < len(st["nums"]) and within >= st["nums"][folder]:
+                folder, within, start = folder + 1, 0, 0
+            if folder >= len(st["nums"]):
+                raise SevenZipError("the archive is damaged (more files than packed data)")
+            size = st["sizes"][si]
+            self.files.append({"name": name, "size": size, "dir": False, "folder": folder, "start": start, "crc": st["crcs"][si]})
+            start += size
+            within += 1
+            si += 1
+
+    @staticmethod
+    def _after(head, n):
+        b = _SzBuf(head)
+        b.p = n
+        return b
+
+    def _pack_readers(self, f, st, k):
+        first = sum(len(x["packed"]) for x in st["folders"][:k])
+        pos = 32 + st["pack_pos"] + sum(st["pack_sizes"][:first])
+        out = []
+        for s in st["pack_sizes"][first:first + len(st["folders"][k]["packed"])]:
+            out.append(_SzPack(f, pos, s))
+            pos += s
+        return out
+
+    def _folder_bytes(self, f, st, k):
+        fo = st["folders"][k]
+        size = fo["sizes"][_sz_main_out(fo)]
+        data = _sz_read_all(_sz_folder_reader(fo, self._pack_readers(f, st, k)), size)
+        if fo["crc"] is not None and zlib.crc32(data) != fo["crc"]:
+            raise SevenZipError("the archive is damaged (a packed part doesn't check out)")
+        return data
+
+    def extract(self, want, dest, progress=None, stopped=None):
+        """Write the files for which want(name) is true (or whose names are in the list want) under the folder dest, keeping their folders.
+        -> {archive name: Path written}. Every file's CRC is checked; a file that doesn't match is removed and an error is raised."""
+        pick = want if callable(want) else (lambda nm, s=set(want): nm in s)
+        dest = Path(dest)
+        chosen = [x for x in self.files if not x["dir"] and pick(x["name"])]
+        total = sum(x["size"] for x in chosen) or 1
+        done, out = 0, {}
+        with open(self.path, "rb") as f:
+            for x in [x for x in chosen if x["folder"] is None]:
+                out[x["name"]] = self._target(dest, x["name"])
+                out[x["name"]].write_bytes(b"")
+            by_folder = {}
+            for x in chosen:
+                if x["folder"] is not None:
+                    by_folder.setdefault(x["folder"], []).append(x)
+            for k in sorted(by_folder):
+                fo = self.st["folders"][k]
+                r = _sz_folder_reader(fo, self._pack_readers(f, self.st, k))
+                pos = 0
+                for x in sorted(by_folder[k], key=lambda y: y["start"]):
+                    while pos < x["start"]:                         # the files before it in the solid folder: decoded, not kept
+                        d = r.read(min(x["start"] - pos, 1 << 22))
+                        if not d:
+                            raise SevenZipError("the archive is damaged (a packed part ends too early)")
+                        pos += len(d)
+                        if stopped and stopped():
+                            raise UnpackError("stopped")
+                    p = self._target(dest, x["name"])
+                    crc, left = 0, x["size"]
+                    with open(p, "wb") as g:
+                        while left:
+                            d = r.read(min(left, 1 << 22))
+                            if not d:
+                                raise SevenZipError("the archive is damaged (a packed part ends too early)")
+                            g.write(d)
+                            crc = zlib.crc32(d, crc)
+                            left -= len(d)
+                            done += len(d)
+                            if progress:
+                                progress(done / total)
+                            if stopped and stopped():
+                                raise UnpackError("stopped")
+                    pos += x["size"]
+                    if x["crc"] is not None and crc != x["crc"]:
+                        p.unlink(missing_ok=True)
+                        raise SevenZipError(f"{x['name']} in the archive doesn't check out (the archive is damaged)")
+                    out[x["name"]] = p
+        return out
+
+    @staticmethod
+    def _target(dest, name):
+        """Where an archive name goes under dest; names that would climb out of it (.., a drive, a leading slash) are refused."""
+        parts = [p for p in re.split(r"[\\/]+", name) if p not in ("", ".")]
+        if not parts or any(p == ".." or ":" in p for p in parts):
+            raise SevenZipError(f"the archive holds a file name that isn't safe to write ({name})")
+        p = dest.joinpath(*parts)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+
+
+# ---- the user's emulator, opened only to read keys out of it. The user shows the program an emulator release they already have: its folder,
+# its program file, the .zip or .7z it came in, a Linux AppImage or a macOS .dmg. Only the program files are taken out (to a temporary folder
+# that is always removed again), and they are read as data: nothing in them is ever run. (An AppImage is unpacked by its own --appimage-extract,
+# which only unpacks; a .dmg is attached read-only by macOS's hdiutil and detached again.)
+EMU_PROGRAMS = {                    # the program files of the emulators keys can come from (lower case); others are only read when none of these is there
+    "dolphintool.exe", "dolphin.exe", "dolphin-tool", "dolphin-emu-tool", "dolphintool", "dolphin-emu", "dolphin-emu-nogui", "dolphin",
+    "rpcs3.exe", "rpcs3", "vita3k.exe", "vita3k", "shadps4.exe", "shadps4", "pkg_extractor.exe", "pkg_extractor", "sharpemu.exe", "sharpemu",
+    "ppssppwindows64.exe", "ppssppwindows.exe", "ppssppwindowsarm64.exe", "ppssppsdl", "ppssppqt", "ppsspp"}
+EMU_SMALL_FIRST = ("dolphintool", "dolphin-tool", "dolphin-emu-tool", "pkg_extractor")     # small tools that hold the same keys as their big programs
+EMU_NESTED = (".appimage", ".dmg", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar", ".zip", ".7z")   # a release packed inside a release (macOS shadPS4: a .tar.gz in a .zip)
+EMU_OTHER_MAX = 40                  # when none of those is there: at most this many other program files are read (a renamed or newer emulator)
+
+
+def program_kind(head):
+    """'pe', 'elf' or 'macho' for the first bytes of a program file (Windows, Linux, macOS), or ''."""
+    if head[:2] == b"MZ":
+        return "pe"
+    if head[:4] == b"\x7fELF":
+        return "elf"
+    if head[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe") or head[:4] == b"\xca\xfe\xba\xbe" and 0 < struct.unpack(">I", head[4:8])[0] < 20:
+        return "macho"
+    return ""
+
+
+def is_appimage(head):
+    return head[:4] == b"\x7fELF" and head[8:11] in (b"AI\x01", b"AI\x02")
+
+
+def _maybe_program(name):
+    """Whether a file name can be a program file (Windows .exe/.dll, Linux .so or no extension, macOS .dylib or no extension)."""
+    b = name.lower()
+    return b.endswith((".exe", ".dll", ".dylib")) or ".so" in b or "." not in b
+
+
+def _emu_pick(names):
+    """Of the paths in an archive or folder: the emulator program files to read (by name; any program files when none of them is there),
+    and the AppImages and disk images inside it."""
+    base = lambda n: re.split(r"[\\/]", n)[-1].lower()
+    known = [n for n in names if base(n) in EMU_PROGRAMS]
+    nested = [n for n in names if base(n).endswith(EMU_NESTED)]
+    other = [] if known or nested else [n for n in names if _maybe_program(base(n))][:EMU_OTHER_MAX]
+    return known or other, nested
+
+
+class EmulatorFiles:
+    """with EmulatorFiles(path) as files: the emulator's program files (Paths, smallest tools first), taken out of whatever the user pointed at.
+    Anything taken out goes to a temporary folder that is removed when the with block ends, also after an error."""
+
+    def __init__(self, path, stopped=None):
+        self.path, self.stopped, self.tmp, self.mounts = Path(path), stopped, [], []
+
+    def __enter__(self):
+        try:
+            files = self._open(self.path, 0)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        seen, out = set(), []
+        for p in files:
+            k = str(p.resolve()) if p.exists() else str(p)
+            if k not in seen:
+                seen.add(k)
+                out.append(p)
+        out.sort(key=lambda p: (not p.name.lower().startswith(EMU_SMALL_FIRST), p.stat().st_size))
+        return out
+
+    def __exit__(self, *exc):
+        for m in self.mounts:
+            subprocess.run(["hdiutil", "detach", str(m), "-force", "-quiet"], capture_output=True, timeout=120)
+        self.mounts = []
+        for t in self.tmp:
+            shutil.rmtree(t, ignore_errors=True)
+        self.tmp = []
+        return False
+
+    def _temp(self):
+        t = Path(tempfile.mkdtemp(prefix="gfce-keys-"))
+        self.tmp.append(t)
+        return t
+
+    def _open(self, p, depth):
+        if depth > 2:
+            return []
+        if p.is_dir():
+            return self._folder(p, depth)
+        if not p.is_file():
+            raise UnpackError(f"{p} isn't there")
+        with open(p, "rb") as f:
+            head = f.read(64)
+        low = p.name.lower()
+        if head[:6] == SZ_SIGNATURE:
+            z = SevenZip(p)
+            names = [x["name"] for x in z.files if not x["dir"]]
+            return self._from_archive(names, lambda pick, dest: z.extract(pick, dest, stopped=self.stopped).values(), depth)
+        if head[:4] == b"PK\x03\x04":
+            import zipfile
+            try:
+                zf = zipfile.ZipFile(p)
+            except (zipfile.BadZipFile, OSError) as e:
+                raise UnpackError(f"{p.name} can't be read as a .zip ({e})") from e
+            with zf:
+                names = [i.filename for i in zf.infolist() if not i.is_dir()]
+
+                def take(pick, dest):
+                    out = []
+                    for n in pick:
+                        t = SevenZip._target(dest, n)
+                        with zf.open(n) as src, open(t, "wb") as g:
+                            shutil.copyfileobj(src, g, 1 << 22)
+                        out.append(t)
+                    return out
+                return self._from_archive(names, take, depth)
+        if low.endswith((".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2")):
+            import tarfile
+            try:
+                tf = tarfile.open(p)
+            except (tarfile.TarError, OSError) as e:
+                raise UnpackError(f"{p.name} can't be read as a .tar archive ({e})") from e
+            with tf:
+                mems = {m.name: m for m in tf.getmembers() if m.isfile()}
+
+                def take_tar(pick, dest):
+                    out = []
+                    for n in pick:
+                        t = SevenZip._target(dest, n)
+                        with tf.extractfile(mems[n]) as src, open(t, "wb") as g:
+                            shutil.copyfileobj(src, g, 1 << 22)
+                        out.append(t)
+                    return out
+                return self._from_archive(list(mems), take_tar, depth)
+        if is_appimage(head) or low.endswith(".appimage"):
+            return self._appimage(p, depth)
+        if low.endswith(".dmg"):
+            return self._dmg(p, depth)
+        if program_kind(head):
+            return [p]
+        raise UnpackError(f"{p.name} isn't an emulator's program, a folder, or a .zip, .7z, .tar, AppImage or .dmg it came in")
+
+    def _folder(self, root, depth):
+        found, other, nested = [], [], []
+        for dirpath, dirs, names in os.walk(root):
+            if len(Path(dirpath).relative_to(root).parts) >= 5:
+                dirs[:] = []
+            for n in names:
+                q = Path(dirpath) / n
+                if n.lower() in EMU_PROGRAMS:
+                    found.append(q)
+                elif n.lower().endswith(EMU_NESTED):
+                    nested.append(q)
+                elif _maybe_program(n) and len(other) < EMU_OTHER_MAX * 4:
+                    other.append(q)
+        for q in nested if not found else []:
+            found += self._open(q, depth + 1)
+        if not found:                                            # no emulator by name: whatever program files are there
+            for q in other:
+                try:
+                    with open(q, "rb") as f:
+                        if program_kind(f.read(8)) and not q.is_symlink():
+                            found.append(q)
+                except OSError:
+                    pass
+                if len(found) >= EMU_OTHER_MAX:
+                    break
+        return found
+
+    def _from_archive(self, names, take, depth):
+        known, nested = _emu_pick(names)
+        if not known and not nested:
+            raise UnpackError("no program files were found in it. Choose the emulator's folder, its program file, or the .zip, .7z, AppImage "
+                              "or .dmg it came in")
+        dest = self._temp()
+        got = [Path(x) for x in take(known or nested, dest)]
+        if known:
+            out = []
+            for q in got:
+                with open(q, "rb") as f:
+                    if program_kind(f.read(8)):
+                        out.append(q)
+            return out
+        out = []
+        for q in got:
+            out += self._open(q, depth + 1)
+        return out
+
+    def _appimage(self, p, depth):
+        if not sys.platform.startswith("linux"):
+            raise UnpackError("an AppImage can only be opened on Linux. On this computer, choose the emulator's folder or program file instead")
+        tmp = self._temp()
+        exe = tmp / "emulator.AppImage"
+        shutil.copyfile(p, exe)                                  # a copy, so the user's own file never needs its permissions changed
+        exe.chmod(0o700)
+        r = subprocess.run([str(exe), "--appimage-extract"], cwd=tmp, capture_output=True, timeout=600,
+                           env=dict(os.environ, APPIMAGE_EXTRACT_AND_RUN="0"))
+        exe.unlink(missing_ok=True)
+        root = tmp / "squashfs-root"
+        if r.returncode or not root.is_dir():
+            raise UnpackError(f"{p.name} couldn't be unpacked (its --appimage-extract didn't work)")
+        return self._folder(root, depth)
+
+    def _dmg(self, p, depth):
+        if sys.platform != "darwin":
+            raise UnpackError("a .dmg can only be opened on macOS. On this computer, choose the emulator's folder or program file instead")
+        mnt = self._temp()
+        r = subprocess.run(["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", str(mnt), str(p)],
+                           capture_output=True, timeout=300)
+        if r.returncode:
+            raise UnpackError(f"{p.name} couldn't be opened (hdiutil attach didn't work)")
+        self.mounts.append(mnt)
+        return self._folder(mnt, depth)
+
+
+# ---- where the data and the code are inside a program file (Windows PE, Linux ELF, macOS Mach-O, also a "universal" Mach-O with several
+# programs in it), so the key search only looks there.
+def program_sections(d):
+    """[(start, end, is_code)] file ranges of the program's code and its read-only or initialised data."""
+    out = []
+    kind = program_kind(bytes(d[:8]))
+    try:
+        if kind == "pe":
+            pe = struct.unpack_from("<I", d, 0x3C)[0]
+            n, opt = struct.unpack_from("<H", d, pe + 6)[0], struct.unpack_from("<H", d, pe + 20)[0]
+            base = pe + 24 + opt
+            for i in range(n):
+                name = bytes(d[base + 40 * i:base + 40 * i + 8]).rstrip(b"\0")
+                _vsz, _va, rsz, rptr = struct.unpack_from("<IIII", d, base + 40 * i + 8)
+                ch = struct.unpack_from("<I", d, base + 40 * i + 36)[0]
+                if not rsz or name in (b".rsrc", b".reloc", b".pdata", b".xdata") or ch & 0x02000000:
+                    continue
+                if ch & 0x20000020:
+                    out.append((rptr, rptr + rsz, True))
+                elif ch & 0x40:
+                    out.append((rptr, rptr + rsz, False))
+        elif kind == "elf":
+            b64, le = d[4] == 2, d[5] == 1
+            e = "<" if le else ">"
+            if b64:
+                shoff, = struct.unpack_from(e + "Q", d, 0x28)
+                shentsize, shnum = struct.unpack_from(e + "HH", d, 0x3A)
+            else:
+                shoff, = struct.unpack_from(e + "I", d, 0x20)
+                shentsize, shnum = struct.unpack_from(e + "HH", d, 0x2E)
+            for i in range(shnum if shoff else 0):
+                o = shoff + i * shentsize
+                if b64:
+                    _nm, typ, flags, _addr, off, size = struct.unpack_from(e + "IIQQQQ", d, o)
+                else:
+                    _nm, typ, flags, _addr, off, size = struct.unpack_from(e + "IIIIII", d, o)
+                if typ == 1 and flags & 2:                        # PROGBITS that are loaded
+                    out.append((off, off + size, bool(flags & 4)))
+            if not out:                                           # no section table: the loaded segments
+                if b64:
+                    phoff, = struct.unpack_from(e + "Q", d, 0x20)
+                    phentsize, phnum = struct.unpack_from(e + "HH", d, 0x36)
+                else:
+                    phoff, = struct.unpack_from(e + "I", d, 0x1C)
+                    phentsize, phnum = struct.unpack_from(e + "HH", d, 0x2A)
+                for i in range(phnum):
+                    o = phoff + i * phentsize
+                    if b64:
+                        typ, flags, off, _va, _pa, fsz = struct.unpack_from(e + "IIQQQQ", d, o)
+                    else:
+                        typ, off, _va, _pa, fsz, _msz, flags = struct.unpack_from(e + "IIIIIII", d, o)
+                    if typ == 1:
+                        out.append((off, off + fsz, bool(flags & 1)))
+        elif kind == "macho":
+            def one(base):
+                magic = bytes(d[base:base + 4])
+                b64 = magic == b"\xcf\xfa\xed\xfe"
+                ncmds, = struct.unpack_from("<I", d, base + 16)
+                o = base + (32 if b64 else 28)
+                for _ in range(ncmds):
+                    cmd, size = struct.unpack_from("<II", d, o)
+                    if cmd in (0x19, 0x1):                       # LC_SEGMENT_64, LC_SEGMENT
+                        nsects, = struct.unpack_from("<I", d, o + (64 if b64 else 48))
+                        s = o + (72 if b64 else 56)
+                        for _k in range(nsects):
+                            if b64:
+                                _a, sz = struct.unpack_from("<QQ", d, s + 32)
+                                off, = struct.unpack_from("<I", d, s + 48)
+                                flags, = struct.unpack_from("<I", d, s + 64)
+                                s += 80
+                            else:
+                                _a, sz, off = struct.unpack_from("<III", d, s + 32)
+                                flags, = struct.unpack_from("<I", d, s + 56)
+                                s += 68
+                            if off and sz and flags & 0xFF not in (1, 0x0C, 0x12):     # not zero-filled
+                                out.append((base + off, base + off + sz, bool(flags & 0x80000400)))
+                    o += size
+            if bytes(d[:4]) == b"\xca\xfe\xba\xbe":
+                n, = struct.unpack_from(">I", d, 4)
+                for i in range(n):
+                    _ct, _st, off, _sz, _al = struct.unpack_from(">IIIII", d, 8 + 20 * i)
+                    one(off)
+            else:
+                one(0)
+    except (struct.error, IndexError, ValueError):
+        pass
+    n = len(d)
+    return [(max(0, a), min(b, n), c) for a, b, c in out if a < n and b > a]
+
+
+# ---- finding known keys in a program file. Each key is known here only by the SHA-256 of its bytes (the fingerprints below); the keys
+# themselves are not in this program. Candidates are taken from the program's data (every 16-byte piece at an aligned place: compilers put
+# such arrays on 8 or 16-byte boundaries) and, for Windows builds that write a key into memory with "mov dword ptr [..], imm32" instructions
+# (Dolphin's Wii key, built by MSVC), from those instructions put back together. A candidate is a key only when its fingerprint matches.
+# The PS4 package keys are RSA keys: their two primes sit next to each other in the program, so every aligned pair of 128-byte numbers whose
+# product has the fingerprint of a known modulus is one of them.
+KEY_INFO = {                        # name: (console, plain name, SHA-256 of the 16 key bytes)
+    "wii_common": ("wii", "Wii common key", "de38aeab4fe0c36d828a47e6fd315100e7ce234d3b00aa25e6ad6f5ff2824af8"),
+    "wii_korean": ("wii", "Wii Korean key (Korean discs)", "b9f42ca27a1e178f0f14ebf1a05d486fa8db8d08875336c4e6e8dfae29f2901c"),
+    "ps3_pkg": ("ps3", "PS3 package key", "9f59799419060804ae46982ba023f56c897206b951daeb507b8dcb384e597b5f"),
+    "psp_pkg": ("psp", "PSP package key", "3071f966c90bf91e16a81e14b4dc7ac24267dcd95d9311fc0be97acd910d1e5f"),
+    "vita_pkg_1": ("vita", "PS Vita package key 1", "9335a70be7b2ebac48b98b5d1b357078b6a64f6454f4717b0b48c0fd4b22b2d2"),
+    "vita_pkg_2": ("vita", "PS Vita package key 2", "8c49e0fd7ddf8ef7dfe35754e4768e5578fab70fb9a241f861b2aab6d94386aa"),
+    "vita_pkg_3": ("vita", "PS Vita package key 3", "3f5879684a9217356f58019d3184a575fd03ae2f8cb3b1d074e5367d738022fe"),
+    "psp_kirk_38": ("psp", "PSP ISO key (KIRK 0x38)", "b5e2a84dbaaf99015874182a8609494d3c8e38f1837755ee29858c78b986ad17"),    # the PSP's own keys, in PPSSPP:
+    "psp_kirk_39": ("psp", "PSP ISO key (KIRK 0x39)", "be3798d2e2a46c0018a4f7e41f5557e6cc2aeb64b0b15ae6b7063a8fa41c8559"),    # they open the game image
+    "psp_kirk_63": ("psp", "PSP ISO key (KIRK 0x63)", "16df5079b5e31b07045b9d117c9db8bf9c45e606dbe4a9c71bb763f12d61be83"),    # in a PSN EBOOT.PBP
+    "psp_amctl_3": ("psp", "PSP ISO key (AMCTL 3)", "dbe5dd77c4a5f3b930b30f520ae71064a4b48161ba43d79252351effc0ecb403"),
+    "psp_amctl_4": ("psp", "PSP ISO key (AMCTL 4)", "4aae0892755232421ac3077d844110b0c0334eeadc9cef6093e55a3fb8e56ee4"),
+    "psp_amctl_5": ("psp", "PSP ISO key (AMCTL 5)", "e0942366cf4a2142ac1369df3d404198ac8d9bf9df73ccde6e540f2554dbcf4c"),
+}
+RSA_KEY_INFO = {                    # name: (console, plain name, SHA-256 of the modulus (256 bytes, big-endian), SHA-256 of the private exponent)
+    "ps4_pkg_derived_key3": ("ps4", "PS4 package key (PkgDerivedKey3)", "c80fecd0f96b5f06135505d9056794117697c3b2848c89fdf370e087ea3e6237", "a9ac2702937c953ce42a85fae1d3914443a4859fed76140126d8d52ab2778caf"),
+    "ps4_fake": ("ps4", "PS4 fake package key (FakeKeyset)", "4daf2f91d58667fc6fe5374431b0a7f3e2a25969aa1f67863b417c24191155fa", "54ad36ff3254d50f1f5b21e7b6c28018065733ee89814cfef3b3aa89282c667d"),
+    "ps4_debug_rif": ("ps4", "PS4 debug licence key (DebugRifKeyset)", "cdaba78ba49d034f2c887ef4de5e991f855acb8fb40335381e9b450a2d7ac98d", "15779c1eb75428c974b419e212efabaab24ff555a6cc4c5a1a59b7f609b50701"),
+}
+CONSOLE_KEYS = {                    # what each console needs before its keyed conversions can run (Korean Wii discs also need the Korean key)
+    "wii": ("wii_common",), "ps3": ("ps3_pkg",), "psp": ("psp_pkg",), "vita": ("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
+    "ps4": ("ps4_pkg_derived_key3", "ps4_fake"),                                 # (the debug licence key is only for debug licences)
+    "ps5": ()}                                                                   # PS5 fake packages need no key at all
+_KEY_GROUPS = (("wii_common", "wii_korean"), ("ps3_pkg", "psp_pkg", "vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
+               ("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"), tuple(RSA_KEY_INFO), PSP_ISO_KEYS)     # keys that come together from one emulator
+_IMM_STORE = re.compile(rb"\xC7\x45(.)(.{4})|\xC7\x44\x24(.)(.{4})|\xC7\x85(.{4})(.{4})|\xC7\x84\x24(.{4})(.{4})", re.S)
+
+
+def _rsa_d(p, q, name=None, e=65537):
+    """The private exponent of the RSA key with primes p and q. There are two that work equally well (modulo (p-1)(q-1), or modulo their least
+    common multiple); the one given is the one the keyset itself holds, known by its fingerprint."""
+    import math
+    phi = (p - 1) * (q - 1)
+    ds = [pow(e, -1, phi), pow(e, -1, phi // math.gcd(p - 1, q - 1))]
+    if name in RSA_KEY_INFO:
+        for d in ds:
+            if hashlib.sha256(d.to_bytes(256, "big")).hexdigest() == RSA_KEY_INFO[name][3]:
+                return d
+    return ds[0]
+
+
+def key_ok(name, value):
+    """True when value is the real key of that name (its fingerprint matches). For a PS4 key the value is its two primes, 128 bytes each."""
+    if name in KEY_INFO:
+        return len(value) == 16 and hashlib.sha256(value).hexdigest() == KEY_INFO[name][2]
+    if name in RSA_KEY_INFO and len(value) == 256:
+        p, q = int.from_bytes(value[:128], "big"), int.from_bytes(value[128:], "big")
+        return hashlib.sha256((p * q).to_bytes(256, "big")).hexdigest() == RSA_KEY_INFO[name][2]
+    return False
+
+
+def _imm_keys(d, lo, hi):
+    """16-byte values that x86-64 code writes into memory 4 bytes at a time (mov dword ptr [rbp/rsp+x], imm32), put back together."""
+    out, run, last = set(), [], -1000
+
+    def flush():
+        if len(run) < 4:
+            return
+        mem = {}
+        for base, disp, imm in run:
+            for i in range(4):
+                mem[(base, disp + i)] = imm[i]
+        for (base, a) in list(mem):
+            if all((base, a + i) in mem for i in range(16)):
+                out.add(bytes(mem[(base, a + i)] for i in range(16)))
+    for m in _IMM_STORE.finditer(d, lo, hi):
+        if m.group(1) is not None:
+            s = ("rbp", struct.unpack("b", m.group(1))[0], m.group(2))
+        elif m.group(3) is not None:
+            s = ("rsp", m.group(3)[0], m.group(4))
+        elif m.group(5) is not None:
+            s = ("rbp", struct.unpack("<i", m.group(5))[0], m.group(6))
+        else:
+            s = ("rsp", struct.unpack("<i", m.group(7))[0], m.group(8))
+        if m.start() - last > 48:
+            flush()
+            run = []
+        run.append(s)
+        last = m.start()
+    flush()
+    return out
+
+
+def find_keys_in_program(d, want=None, stopped=None, loose=()):
+    """{name: bytes} of the known keys (only those named in want, when given) found in the bytes of one program file. The keys named in
+    loose are also looked for at every place in the program's data, not only aligned ones (PPSSPP's PSP keys are byte arrays)."""
+    want = set(want or (*KEY_INFO, *RSA_KEY_INFO))
+    by_hash = {bytes.fromhex(v[2]): k for k, v in KEY_INFO.items() if k in want}
+    by_mod = {bytes.fromhex(v[2]): k for k, v in RSA_KEY_INFO.items() if k in want}
+    secs = program_sections(d)
+    if not secs:
+        return {}
+    step = 8
+    found, mv, sha = {}, memoryview(d), hashlib.sha256
+    for lo, hi, code in secs:
+        if code:
+            continue
+        if by_hash:
+            for o in range(lo + (-lo) % step, hi - 15, step):
+                k = by_hash.get(sha(mv[o:o + 16]).digest())
+                if k:
+                    found[k] = bytes(mv[o:o + 16])
+        if by_mod:
+            for o in range(lo + (-lo) % 16, hi - 255, 16):
+                if d[o] & 0x80 and d[o + 128] & 0x80 and d[o + 127] & 1 and d[o + 255] & 1:
+                    p, q = int.from_bytes(mv[o:o + 128], "big"), int.from_bytes(mv[o + 128:o + 256], "big")
+                    k = by_mod.get(sha((p * q).to_bytes(256, "big")).digest())
+                    if k:
+                        found[k] = bytes(mv[o:o + 256])
+        if stopped and stopped():
+            raise UnpackError("stopped")
+    if any(k not in found for k in by_mod.values()):
+        found.update(_dotnet_rsa_keys(d, {h: k for h, k in by_mod.items() if k not in found}))
+    left = {h: k for h, k in by_hash.items() if k not in found}
+    if left:
+        for lo, hi, code in secs:
+            if code:
+                for cand in _imm_keys(d, lo, hi):
+                    k = left.get(sha(cand).digest())
+                    if k:
+                        found[k] = cand
+    left = {h: k for h, k in by_hash.items() if k not in found and k in loose}
+    for lo, hi, code in secs if left else ():
+        if code:
+            continue
+        for o in range(lo, hi - 15):
+            k = left.get(sha(mv[o:o + 16]).digest())
+            if k:
+                found[k] = bytes(mv[o:o + 16])
+            if (o & 0xFFFFF) == 0 and stopped and stopped():
+                raise UnpackError("stopped")
+    return found
+
+
+# ---- .NET programs (SharpEmu): a C# program keeps an RSA key as two hex strings, its modulus and its private exponent, in UTF-16 among its
+# assembly's strings, and a single-file release packs its assemblies (most of them deflate-compressed) into the program file after a bundle
+# header that the program finds by a fixed 32-byte signature. Each assembly is unpacked in memory and searched; a 512-digit string whose bytes
+# have a known modulus's fingerprint is that modulus, one with a known private exponent's fingerprint is its exponent, and the two primes
+# (what the key store keeps) are worked out from them.
+_DOTNET_BUNDLE = bytes.fromhex("8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae")
+_HEX_UTF16 = re.compile(rb"(?:[0-9A-Fa-f]\x00){512}(?![0-9A-Fa-f]\x00)")
+
+
+def _dotnet_assemblies(d):
+    """The program's own bytes, then each assembly packed into it when it is a .NET single-file bundle (unpacked when compressed)."""
+    yield d
+    i = d.find(_DOTNET_BUNDLE)
+    if i < 8:
+        return
+    try:
+        hdr, = struct.unpack_from("<q", d, i - 8)
+        major, _minor, count = struct.unpack_from("<IIi", d, hdr)
+        p = hdr + 12
+
+        def text(p):
+            n = sh = 0
+            while True:
+                b = d[p]
+                p += 1
+                n |= (b & 0x7F) << sh
+                sh += 7
+                if not b & 0x80:
+                    return bytes(d[p:p + n]).decode("utf-8", "replace"), p + n
+        _bid, p = text(p)
+        if major >= 2:
+            p += 40                                     # where the .deps.json and .runtimeconfig.json are, and flags
+        for _ in range(min(count, 100000)):
+            off, size = struct.unpack_from("<qq", d, p)
+            p += 16
+            comp = 0
+            if major >= 6:
+                comp, = struct.unpack_from("<q", d, p)
+                p += 8
+            typ = d[p]
+            name, p = text(p + 1)
+            if typ != 1 or not name.lower().endswith(".dll"):       # 1: an assembly
+                continue
+            raw = bytes(d[off:off + (comp or size)])
+            yield zlib.decompress(raw, -15) if comp else raw
+    except (struct.error, IndexError, zlib.error):
+        return
+
+
+def _rsa_primes(n, d, e=65537):
+    """The two primes of an RSA key from its modulus and private exponent (big first), or None."""
+    import math
+    k = d * e - 1
+    t = (k & -k).bit_length() - 1
+    r = k >> t
+    for g in range(2, 200):
+        x = pow(g, r, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(t):
+            y = pow(x, 2, n)
+            if y == 1:
+                p = math.gcd(x - 1, n)
+                return (max(p, n // p), min(p, n // p)) if 1 < p < n and n % p == 0 else None
+            if y == n - 1:
+                break
+            x = y
+    return None
+
+
+def _dotnet_rsa_keys(d, by_mod):
+    """{name: the two primes, 128 bytes each} of the known RSA keys a .NET program holds as hex strings."""
+    by_exp = {bytes.fromhex(RSA_KEY_INFO[k][3]): k for k in by_mod.values()}
+    mods, exps = {}, {}
+    for blob in _dotnet_assemblies(d):
+        for m in _HEX_UTF16.finditer(blob):
+            v = bytes.fromhex(m.group().decode("utf-16-le"))
+            h = hashlib.sha256(v).digest()
+            if h in by_mod:
+                mods[by_mod[h]] = int.from_bytes(v, "big")
+            elif h in by_exp:
+                exps[by_exp[h]] = int.from_bytes(v, "big")
+        if all(k in mods and k in exps for k in by_mod.values()):
+            break
+    out = {}
+    for k in mods:
+        pq = _rsa_primes(mods[k], exps[k]) if k in exps else None
+        if pq and pq[0].bit_length() <= 1024 and pq[1].bit_length() <= 1024:
+            out[k] = pq[0].to_bytes(128, "big") + pq[1].to_bytes(128, "big")
+    return out
+
+
+KYTY_NO_KEYS = ("KytyPS5 contains no package keys. PS5 fake packages need none; for PS4 fake packages use shadPS4 0.7.0 or older, "
+                "the ShadPs4Plus PkgExtractor, or SharpEmu.")
+
+
+def harvest_keys(path, progress=None, stopped=None, log=None):
+    """Every known key in the emulator release at path (a folder, a program file, a .zip or .7z, an AppImage on Linux, a .dmg on macOS)
+    -> {key name: bytes}. Only keys whose fingerprints match are returned. Nothing is run and nothing is saved here."""
+    found = {}
+    with EmulatorFiles(path, stopped) as files:
+        if not files:
+            src = Path(str(path))
+            if "kyty" in src.name.lower() or (src.is_dir() and any(c.name.lower().startswith("kyty") for c in src.iterdir())):
+                raise UnpackError(KYTY_NO_KEYS)
+            raise UnpackError("no program files were found there. Choose the emulator's folder, its program file, or the .zip, .7z, AppImage or "
+                              ".dmg it came in")
+        for i, f in enumerate(files):
+            if progress:
+                progress(i / len(files))
+            if f.stat().st_size > 1 << 30:
+                continue
+            want = [k for k in (*KEY_INFO, *RSA_KEY_INFO) if k not in found]
+            got = find_keys_in_program(f.read_bytes(), want, stopped, PSP_ISO_KEYS if "ppsspp" in f.name.lower() else ())
+            if log:
+                log(f"{f.name}: " + (", ".join(sorted(got)) if got else "no keys"))
+            found.update(got)
+            if found and all(all(k in found for k in g) for g in _KEY_GROUPS if any(k in found for k in g)):
+                break                                            # everything this emulator has was found: the rest are other copies of it
+    if progress:
+        progress(1.0)
+    return found
+
+
+# ---- the key store: one file, keys/gfce_keys.json, beside the program's settings. It holds keys taken from the user's emulator (and can hold
+# keys the user gives in other ways); every key in it is checked against its fingerprint each time it is read, so a damaged or edited file can't
+# hand a wrong key to a conversion. Wii keys can also be text files in the keys folder; the Switch keys are the user's prod.keys, kept in the
+# settings. All of it is set up in the Console setup window (or with cli --setup).
+KEY_STORE = KEYS_DIR / "gfce_keys.json"
+_KEY_CACHE = [None, None]                    # (the store file's modification time and size, {name: bytes}) as last read
+
+
+def key_store():
+    """{name: bytes} of the keys in the store, only those that pass their fingerprint check."""
+    try:
+        st = KEY_STORE.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    if _KEY_CACHE[0] == stamp:
+        return dict(_KEY_CACHE[1])
+    keys = {}
+    try:
+        data = json.loads(KEY_STORE.read_text("utf-8"))
+        for name, ent in (data.get("keys") or {}).items():
+            try:
+                v = bytes.fromhex(ent["hex"] if isinstance(ent, dict) else ent)
+            except (ValueError, KeyError, TypeError):
+                continue
+            if key_ok(name, v):
+                keys[name] = v
+    except (OSError, ValueError, AttributeError):
+        keys = {}
+    _KEY_CACHE[:] = [stamp, keys]
+    return dict(keys)
+
+
+def stored_key(name):
+    """One key from the store (bytes), or None."""
+    return key_store().get(name)
+
+
+def save_keys(found, source=""):
+    """Add keys to the store (only those that pass their fingerprint check; others are left out) -> the names saved. The file is written
+    whole to a new file first and then put in place, so it is never left half-written."""
+    good = {k: v for k, v in found.items() if key_ok(k, v)}
+    if not good:
+        return []
+    try:
+        data = json.loads(KEY_STORE.read_text("utf-8"))
+        if not isinstance(data.get("keys"), dict):
+            raise ValueError
+    except (OSError, ValueError, AttributeError):
+        data = {"keys": {}}
+    data["about"] = ("Your own keys, taken from your own emulator or given by you. Game Format Converter Enhanced checks each one against "
+                     "its fingerprint before using it. Don't share this file.")
+    when = time.strftime("%Y-%m-%d")
+    for k, v in good.items():
+        data["keys"][k] = {"hex": v.hex(), "from": source, "added": when}
+    ensure_keys_dir()
+    tmp = KEY_STORE.with_name(KEY_STORE.name + ".part")
+    tmp.write_text(json.dumps(data, indent=1), "utf-8")
+    if os.name != "nt":
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, KEY_STORE)
+    _KEY_CACHE[:] = [None, None]
+    apply_stored_keys()
+    return sorted(good)
+
+
+def forget_keys(names):
+    """Take keys out of the store."""
+    try:
+        data = json.loads(KEY_STORE.read_text("utf-8"))
+    except (OSError, ValueError):
+        return
+    for k in names:
+        (data.get("keys") or {}).pop(k, None)
+    tmp = KEY_STORE.with_name(KEY_STORE.name + ".part")
+    tmp.write_text(json.dumps(data, indent=1), "utf-8")
+    os.replace(tmp, KEY_STORE)
+    _KEY_CACHE[:] = [None, None]
+    apply_stored_keys()
+
+
+def harvest_and_save(path, progress=None, stopped=None, log=None):
+    """harvest_keys, then save what was found to the store -> {name: bytes} found."""
+    found = harvest_keys(path, progress, stopped, log)
+    save_keys(found, Path(path).name)
+    return found
+
+
+def apply_stored_keys():
+    """Give the stored keys to the parts of the program that use them (a Wii key file in the keys folder comes first)."""
+    store = key_store()
+    load_wii_keys()
+    PKG_KEY[0] = store.get("ps3_pkg")
+    for short, stored in (("dk3", "ps4_pkg_derived_key3"), ("fake", "ps4_fake"), ("debugrif", "ps4_debug_rif")):
+        k = ps4_keyset(stored) if stored in store else None    # the PS4 package reader takes its keys from PS4_KEYS
+        if k:
+            PS4_KEYS[short] = k
+        else:
+            PS4_KEYS.pop(short, None)                               # taken out of the store: no longer usable
+
+
+def pkg_key_for(o):
+    """The PS3 package key for a conversion (from the key store), or None."""
+    return stored_key("ps3_pkg")
+
+
+def ps4_keyset(name):
+    """A PS4 RSA key from the store -> {'n', 'e', 'd', 'p', 'q'} (integers), or None."""
+    v = stored_key(name)
+    if not v:
+        return None
+    p, q = int.from_bytes(v[:128], "big"), int.from_bytes(v[128:], "big")
+    return {"n": p * q, "e": 65537, "d": _rsa_d(p, q, name), "p": p, "q": q}
+
+
+def console_ready(name):
+    """Whether the keys a console's conversions need are there: 'wii', 'ps3', 'psp', 'vita', 'ps4' or 'switch'."""
+    name = name.lower()
+    if name == "switch":
+        k = SWITCH_KEYS[0] or {}
+        return "header_key" in k
+    store = key_store()
+    if name == "wii" and WII_KEYS[0]:
+        return True
+    if name == "ps3" and PKG_KEY[0]:
+        return True
+    return all(k in store for k in CONSOLE_KEYS.get(name, ("?",)))
+
+
+def keys_missing(name):
+    """The plain names of the keys a console still lacks (empty when console_ready(name))."""
+    if console_ready(name):
+        return []
+    if name.lower() == "switch":
+        return ["Switch keys (prod.keys)"]
+    store = key_store()
+    info = {**{k: v[1] for k, v in KEY_INFO.items()}, **{k: v[1] for k, v in RSA_KEY_INFO.items()}}
+    return [info[k] for k in CONSOLE_KEYS.get(name.lower(), ()) if k not in store]
+
+
+# ---- Console setup: one row per console that needs the user's own keys, where those keys come from, and the emulator's own download
+# page (only opened in the browser when the user clicks it: nothing is ever downloaded by this program).
+SETUP_ROWS = (                      # one entry per row of the Console setup window, in order; a new console that needs keys is one more entry
+    dict(id="wii", name="Wii", what="Wii discs to RVZ, WIA and WBFS", source="your Dolphin", pick="release",
+         url="https://dolphin-emu.org/download/", keys=("wii_common", "wii_korean")),
+    dict(id="ps3", name="PS3 packages", what=".pkg packages to a game folder, and game folders to .pkg", source="your RPCS3", pick="release",
+         url="https://rpcs3.net/download", keys=("ps3_pkg",)),
+    dict(id="psp", name="PSP packages", what="PSP .pkg packages", source="your RPCS3", pick="release", url="https://rpcs3.net/download",
+         keys=("psp_pkg",) + PSP_ISO_KEYS,
+         also=(PSP_ISO_KEYS, "To make ISOs of PSP games (as pkg2zip does), also choose your PPSSPP: it holds the PSP's own keys.",
+               "Set up to make ISOs of PSP games too.")),
+    dict(id="vita", name="PS Vita packages", what="PS Vita .pkg packages (games, patches, DLC)", source="your RPCS3 or Vita3K", pick="release",
+         url="https://vita3k.org/", keys=("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
+         list=dict(setting="vita_licences", button="Licence list…", describe=licence_list_line, what="licence list",
+                   kinds=("Licence lists", "*.tsv *.txt *.zrif *.csv *.rif *.bin"))),
+    dict(id="ps4", name="PS4 fake packages", what="PS4 fake packages (fPKG) to a game folder or ZAR",
+         source="your shadPS4 0.7.0 or older, the ShadPs4Plus PkgExtractor, or SharpEmu", pick="release",
+         url="https://github.com/shadps4-emu/shadPS4/releases/tag/v.0.7.0", keys=tuple(RSA_KEY_INFO),
+         note="shadPS4 releases newer than 0.7.0 no longer contain these keys, and KytyPS5 has none."),
+    dict(id="switch", name="Switch", what="NSP and XCI with a ticket, NUP and game folders", source="your own prod.keys file (or the folder or .zip it is in; you can drop it here)", pick="keys_file",
+         url="", keys=()),
+)
+# (keys: every key the row's Remove forgets, optional ones included; what the row needs before it is ready is CONSOLE_KEYS, or console_ready;
+# also: (keys, what to say while they are missing, what to say when they are there): keys for more of the console's conversions;
+# list: a file or folder the row also looks in (only its path is kept, in the setting named), with its own button and a line saying what it holds)
+SETUP_NONE = ("GameCube, Wii U, 3DS, Xbox, Xbox 360, PS1, PS2, PSP discs, PS3 discs and folders, PS4 and PS Vita folders, "
+              "PS5 folders and fake packages, and every other format.")
+
+
+def setup_row(cid):
+    return next((r for r in SETUP_ROWS if r["id"] == cid), None)
+
+
+def setup_name(cid):
+    r = setup_row(cid)
+    return r["name"] if r else cid
+
+
+def key_sources():
+    """{key name: (where it came from, the date it was added)} as the key store records them."""
+    try:
+        ents = json.loads(KEY_STORE.read_text("utf-8")).get("keys") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {k: (str(e.get("from") or ""), str(e.get("added") or "")) for k, e in ents.items() if isinstance(e, dict)}
+
+
+def find_prod_keys(path, quick=False):
+    """A Switch prod.keys from what the user chose or dropped: the file itself (any .keys or .txt), or one inside a folder (up to three
+    levels down, as in Ryujinx's portable/system) or a .zip. -> (its bytes, its path inside the folder or zip, or '' for the file itself),
+    or None. quick: only say whether there is one (a truthy value), without reading it, and only for a file named prod.keys (or a .keys
+    file given itself), so an emulator dropped anywhere on the window isn't taken for Switch keys. title.keys is never taken for it."""
+    import zipfile
+    p = Path(path)
+    ok = lambda n: n.lower() == "prod.keys" or (not quick and n.lower().endswith(".keys") and n.lower() != "title.keys")  # noqa: E731
+    try:
+        if p.is_file() and p.suffix.lower() == ".zip":
+            with zipfile.ZipFile(p) as z:
+                names = sorted((i for i in z.infolist() if not i.is_dir() and ok(i.filename.rsplit("/", 1)[-1]) and i.file_size < 1 << 20),
+                               key=lambda i: (i.filename.rsplit("/", 1)[-1].lower() != "prod.keys", i.filename.count("/")))
+                if not names:
+                    return None
+                return True if quick else (z.read(names[0]), names[0].filename)
+        if p.is_file():
+            if p.suffix.lower() not in ((".keys",) if quick else (".keys", ".txt")) or p.name.lower() == "title.keys" or p.stat().st_size >= 1 << 20:
+                return None
+            return True if quick else (p.read_bytes(), "")
+        if p.is_dir():
+            best = None
+            for depth, pattern in enumerate(("*", "*/*", "*/*/*", "*/*/*/*")):
+                for f in sorted(p.glob(pattern)):
+                    if f.is_file() and ok(f.name) and f.stat().st_size < 1 << 20:
+                        if f.name.lower() == "prod.keys":
+                            return True if quick else (f.read_bytes(), str(f.relative_to(p)))
+                        best = best or f
+                if best:
+                    return True if quick else (best.read_bytes(), str(best.relative_to(p)))
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return None
+    return None
+
+
+def harvest_report(found, source, programs=(), wanted=None):
+    """What one emulator release gave, in plain words -> (message, 'ok' or 'warn'). found: {key name: bytes}; programs: the program files
+    that were looked at (their names help say why nothing was found); wanted: the row it was picked from, if any."""
+    name = Path(str(source)).name or str(source)
+    if not found:
+        hay = (name + " " + " ".join(programs)).lower()
+        if "shadps4" in hay:
+            why = ("This shadPS4 is newer than 0.7.0 and no longer contains the PS4 package keys. Use shadPS4 0.7.0 or older, "
+                   "the ShadPs4Plus PkgExtractor, or SharpEmu.")
+        elif "kyty" in hay:
+            why = KYTY_NO_KEYS
+        elif "dolphin" in hay:
+            why = "No Wii keys were found in this Dolphin. Choose a complete Dolphin release: its folder, Dolphin.exe, or the .zip or .7z it came in."
+        elif "rpcs3" in hay or "vita3k" in hay or "ppsspp" in hay:
+            why = "No package keys were found in it. Choose a complete release: its folder, its program, or the .zip, .7z or AppImage it came in."
+        else:
+            why = ("No known keys were found in it. Choose a release of Dolphin, RPCS3, Vita3K, PPSSPP, or shadPS4 0.7.0 or older: its folder, "
+                   "its program file, or the .zip, .7z, AppImage or .dmg it came in.")
+        return f"{name}: {why}", "warn"
+    info = {**{k: v[1] for k, v in KEY_INFO.items()}, **{k: v[1] for k, v in RSA_KEY_INFO.items()}}
+    got = [info[k] for k in (*KEY_INFO, *RSA_KEY_INFO) if k in found]
+    ready = [r["id"] for r in SETUP_ROWS if any(k in found for k in r["keys"]) and console_ready(r["id"])]
+    msg = f"Found in {name}: " + ", ".join(got) + "."
+    tone = "ok"
+    if wanted and wanted not in ready:
+        msg += f" It has no keys for {setup_name(wanted)}" + (f" (that needs {setup_row(wanted)['source']})." if setup_row(wanted) else ".")
+        tone = "warn"
+    if ready:
+        first = [wanted] if wanted in ready else []
+        rest = [c for c in ready if c not in first]
+        msg += " Ready now: " + ", ".join(setup_name(c) for c in first + rest) + "."
+        if first and rest:
+            names = [setup_name(c) for c in rest]
+            msg += " (This one release covers " + (", ".join(names[:-1]) + " and " if len(names) > 1 else "") + names[-1] + " too.)"
+    if "wii_common" in found and "wii_korean" not in found and not stored_key("wii_korean"):
+        msg += " (No Korean Wii key in it: only Korean Wii discs need that one.)"
+    return msg, tone
 
 
 # --------------------------------------------------------------------------- Linux / macOS: what has to be installed, and why
@@ -10629,7 +15235,7 @@ DEFAULTS = {
     "exists": "Skip", "verify_after": True, "delete_src": False, "delete_forever": False, "auto_cue": True, "make_m3u": True, "space_check": True, "ps3_split": False, "ps3_update": False, "psp_drop_update": False,
     "extract_subfolder": False,
     "out_mode": "same", "out_dir": "", "keep_structure": False, "last_dir": "", "geometry": "",
-    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "dolphintool": "", "rpcs3": "", "pkg_key": "", "switch_keys": "", "wii_common_key": "", "wii_korean_key": "", "wii_warn_off": False, "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
+    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "switch_keys": "", "setup_help_off": False, "switch_keys_from": "", "vita_licences": "", "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
 }
 
 
@@ -10713,6 +15319,16 @@ class App:
         except Exception:  # noqa: BLE001
             pass
         moved = relocate_settings(self.settings)
+        try:
+            had_old = any(k in json.loads(SETTINGS_FILE.read_text("utf-8")) for k in OLD_KEY_SETTINGS)
+        except (OSError, ValueError, AttributeError):
+            had_old = False
+        old_folders, old_said = migrate_key_settings(self.settings) if had_old else ([], [])
+        if had_old:                                       # written back at once without them, so this happens only once
+            try:
+                SETTINGS_FILE.write_text(json.dumps({k: v for k, v in self.settings.items() if k not in OLD_KEY_SETTINGS}, indent=2), "utf-8")
+            except OSError:
+                pass
         CHDMAN = find_chdman(self.settings.get("chdman", ""))
         file_log(f"==== {APP_NAME} {APP_VER} started: {platform.platform()}, Python {platform.python_version()}, "
                  f"{'packaged exe' if FROZEN else 'source'}, chdman: {Path(CHDMAN).name if CHDMAN else 'NOT FOUND'}")
@@ -10741,7 +15357,11 @@ class App:
         self.latest = None
         self.refresh_suggestions()
         ensure_keys_dir()
-        self.refresh_wii()
+        for line in old_said:
+            self.log(line, "info")
+        if old_folders:
+            self.migrate_folders(old_folders)
+        self.refresh_keys()
         if initial_paths:
             self.root.after(400, lambda: self.handle_external([str(x) for x in initial_paths], auto_start, target))
         self.ipc_q, self.pending_start, self.start_due = queue.Queue(), [], 0.0
@@ -10756,7 +15376,7 @@ class App:
             self.root.after(2500, lambda: self.check_app_update_async(manual=False))
         if not silent:
             self.root.after(900, self.refresh_old_menu)
-            self.root.after(1200, self.wii_warning)
+            self.root.after(1200, self.setup_at_start)
             if os.name != "nt" and not CHDMAN and not self.v["linux_help_off"].get():
                 self.root.after(1800, lambda: self.show_linux_setup(auto=True))
 
@@ -10798,8 +15418,12 @@ class App:
         btn("Clear all", self.clear_all)
         self.more_btn = ttk.Button(bar, text="More  ▾", command=self.show_more_menu)
         self.more_btn.pack(side="right")
+        self.setup_btn = ttk.Button(bar, text="Console setup", command=self.show_console_setup)
+        self.setup_btn.pack(side="right", padx=(0, 8))
+        _Tip(self.setup_btn, lambda: "The keys a few conversions need (Wii, PS3, PSP, PS Vita and PS4 packages, Switch), from your own emulator")
         self.more_menu = tk.Menu(root, tearoff=0)
         self.more_menu.add_command(label="Settings…", command=lambda: self.open_settings("Convert"))
+        self.more_menu.add_command(label="Console setup…", command=self.show_console_setup)
         self.more_menu.add_separator()
         self.more_menu.add_command(label="Info about the selected disc…", command=self.info_selected)
         self.more_menu.add_command(label="Verify the selected CHD files", command=self.verify_selected)
@@ -10949,8 +15573,8 @@ class App:
         for key in ("compression", "custom_comp", "hunk", "threads", "verify_after", "low_priority", "delete_src", "delete_forever",
                     "exists", "out_mode", "out_dir", "auto_suggest"):
             self.v[key].trace_add("write", lambda *a: self.refresh_summary())
-        for key in ("dolphintool", "wii_common_key", "wii_korean_key", "wbfs_scrub", "rpcs3", "pkg_key", "switch_keys"):
-            self.v[key].trace_add("write", lambda *a: self.refresh_wii())
+        for key in ("wbfs_scrub", "switch_keys"):
+            self.v[key].trace_add("write", lambda *a: self.refresh_keys())
         PSP_DROP[0] = bool(self.v["psp_drop_update"].get())
         self.v["psp_drop_update"].trace_add("write", lambda *a: self.psp_drop_changed())
         self.style_widgets()
@@ -11111,9 +15735,6 @@ class App:
                      values=[32768, 65536, 131072, 262144, 524288, 1048576, 2097152]).grid(row=0, column=5, padx=4)
         ttk.Checkbutton(g3, text="WBFS: leave out data nothing uses (scrub)", variable=v["wbfs_scrub"]).grid(
             row=1, column=0, columnspan=6, sticky="w", pady=(6, 0))
-        ttk.Button(g3, text="Wii setup (Dolphin or your key)…", command=self.show_wii_setup).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        self.wii_status = ttk.Label(g3, text="", style="Muted.TLabel", wraplength=560, justify="left")
-        self.wii_status.grid(row=3, column=0, columnspan=6, sticky="w", pady=(4, 0))
 
         g5 = ttk.LabelFrame(f, text=" PSP (CSO, ZSO and CHD) ", padding=10)
         g5.grid(row=20, column=0, sticky="ew", pady=(8, 0))
@@ -11124,50 +15745,12 @@ class App:
                        "that gets compressed, which saves its size (usually tens of MB). Your original ISO is not changed. A few games are reported to "
                        "want that folder: if one misbehaves, convert it again with this off.").grid(row=1, column=0, sticky="w", pady=(4, 0))
 
-        g4 = ttk.LabelFrame(f, text=" PlayStation 3 (game folder ↔ ISO, .pkg packages) ", padding=10)
+        g4 = ttk.LabelFrame(f, text=" PlayStation 3 (game folder ↔ ISO) ", padding=10)
         g4.grid(row=4, column=0, sticky="ew", pady=(8, 0))
         ttk.Checkbutton(g4, text="Split ISOs of more than 4 GB into .iso.0, .iso.1 … parts (only for FAT32 drives on a real PS3; leave off for RPCS3)",
                         variable=v["ps3_split"]).grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(g4, text="Keep the PS3_UPDATE folder when making an ISO (a system update on real discs; no emulator uses it)",
                         variable=v["ps3_update"]).grid(row=1, column=0, sticky="w", pady=(6, 0))
-        if os.name == "nt":
-            ttk.Label(g4, text="To unpack .pkg packages (a game, with its updates merged in), Game Format Converter Enhanced uses your own RPCS3 and contains no keys.\n"
-                               "Show it where rpcs3.exe is (your RPCS3 and its games are never changed):").grid(row=2, column=0, sticky="w", pady=(10, 0))
-            pr = ttk.Frame(g4)
-            pr.grid(row=3, column=0, sticky="w", pady=(4, 0))
-            ttk.Entry(pr, textvariable=v["rpcs3"], width=44).grid(row=0, column=0)
-            ttk.Button(pr, text="Browse…", command=self.pick_rpcs3).grid(row=0, column=1, padx=4)
-            ttk.Label(g4, text="No RPCS3? Then give your own package key instead (32 letters and numbers, or a file that holds it).\n"
-                               "Game Format Converter Enhanced contains no keys and never downloads them. RPCS3 is used first when both are set.").grid(
-                row=4, column=0, sticky="w", pady=(10, 0))
-        else:
-            ttk.Label(g4, text="To unpack .pkg packages (a game, with its updates merged in), Game Format Converter Enhanced needs your own package key: RPCS3 can only be used\n"
-                               "from Windows. Give the key here (32 letters and numbers, or a file that holds it); Game Format Converter Enhanced contains no keys and never downloads them.").grid(
-                row=4, column=0, sticky="w", pady=(10, 0))
-        kf = ttk.Frame(g4)
-        kf.grid(row=5, column=0, sticky="w", pady=(4, 0))
-        self.pkg_key_entry = tk.StringVar()
-        ttk.Entry(kf, textvariable=self.pkg_key_entry, width=44, show="•").grid(row=0, column=0)
-        ttk.Button(kf, text="Use this key", command=self.take_pkg_key).grid(row=0, column=1, padx=4)
-        ttk.Button(kf, text="Choose key file…", command=self.pick_pkg_key_file).grid(row=0, column=2)
-        ttk.Button(kf, text="Forget the key", command=lambda: self.v["pkg_key"].set("")).grid(row=0, column=3, padx=4)
-        self.rpcs3_status = ttk.Label(g4, text="", style="Muted.TLabel", wraplength=560, justify="left")
-        self.rpcs3_status.grid(row=6, column=0, sticky="w", pady=(4, 0))
-
-        g5 = ttk.LabelFrame(f, text=" Nintendo Switch (NSP ↔ XCI) ", padding=10)
-        g5.grid(row=5, column=0, sticky="ew", pady=(8, 0))
-        ttk.Label(g5, text="Some Switch games are locked with a ticket, and turning them into an XCI needs your own keys (your prod.keys).\n"
-                           "Game Format Converter Enhanced contains no keys and never downloads them. Choose your prod.keys file, or open it in a text editor,\n"
-                           "copy everything and paste it here. Only the few keys this uses are kept; nothing else is stored.").grid(row=0, column=0, sticky="w")
-        self.sw_keys_box = tk.Text(g5, width=60, height=3, wrap="none")
-        self.sw_keys_box.grid(row=1, column=0, sticky="w", pady=(6, 0))
-        sf = ttk.Frame(g5)
-        sf.grid(row=2, column=0, sticky="w", pady=(4, 0))
-        ttk.Button(sf, text="Use these keys", command=self.take_switch_keys).grid(row=0, column=0)
-        ttk.Button(sf, text="Choose prod.keys file…", command=self.pick_switch_keys_file).grid(row=0, column=1, padx=4)
-        ttk.Button(sf, text="Forget the keys", command=lambda: self.v["switch_keys"].set("")).grid(row=0, column=2)
-        self.sw_status = ttk.Label(g5, text="", style="Muted.TLabel", wraplength=560, justify="left")
-        self.sw_status.grid(row=3, column=0, sticky="w", pady=(4, 0))
 
         # --- Output
         f = tab("Output")
@@ -11229,6 +15812,13 @@ class App:
         st.configure("Link.TLabel", foreground=t["g2"] if self.v["theme"].get() == "dark" else t["accent"],
                      font=("Segoe UI", 10, "underline"))
         st.configure("Empty.TLabel", foreground=t["muted"], background=t["panel"])
+        st.configure("Card.TFrame", background=t["panel"], bordercolor=t["border"], lightcolor=t["border"], darkcolor=t["border"],
+                     relief="solid", borderwidth=1)
+        st.configure("CardInner.TFrame", background=t["panel"], borderwidth=0, relief="flat")
+        st.configure("CardTitle.TLabel", background=t["panel"], foreground=t["fg"], font=("Segoe UI Semibold", 11))
+        st.configure("CardMuted.TLabel", background=t["panel"], foreground=t["muted"])
+        st.configure("CardLink.TLabel", background=t["panel"], foreground=t["g2"] if self.v["theme"].get() == "dark" else t["accent"],
+                     font=("Segoe UI", 9, "underline"))
         st.configure("TButton", background=t["btn"], foreground=t["fg"], borderwidth=0, padding=(10, 5), width=0,
                      focusthickness=0, relief="flat")
         st.map("TButton", background=[("disabled", t["bg"]), ("pressed", t["accent"]), ("active", t["btn_hover"])],
@@ -11239,6 +15829,12 @@ class App:
                foreground=[("disabled", t["muted"])])
         st.configure("Subtle.TButton", background=t["bg"], foreground=t["muted"], padding=(8, 3), font=("Segoe UI", 9))
         st.map("Subtle.TButton", background=[("active", t["btn"])], foreground=[("active", t["fg"]), ("disabled", t["muted"])])
+        st.configure("Card.TButton", background=t["accent"], foreground="#ffffff", padding=(14, 5), font=("Segoe UI Semibold", 10))
+        st.map("Card.TButton", background=[("disabled", t["btn"]), ("pressed", t["accent2"]), ("active", t["accent2"])],
+               foreground=[("disabled", t["muted"])])
+        st.configure("CardSubtle.TButton", background=t["btn"], foreground=t["fg"], padding=(12, 5))
+        st.map("CardSubtle.TButton", background=[("disabled", t["panel"]), ("pressed", t["accent"]), ("active", t["btn_hover"])],
+               foreground=[("disabled", t["muted"])])
         st.configure("SubtleWarn.TButton", background=t["bg"], foreground=t["warn"], padding=(8, 3), font=("Segoe UI Semibold", 9))
         st.map("SubtleWarn.TButton", background=[("active", t["btn"])], foreground=[("disabled", t["muted"])])
         st.configure("Treeview", background=t["panel"], fieldbackground=t["panel"], foreground=t["fg"], rowheight=31,
@@ -11379,6 +15975,12 @@ class App:
         self.apply_ttk_theme()
         self.style_widgets()
         self.restripe()
+        try:
+            if getattr(self, "setup_win", None) is not None and self.setup_win.winfo_exists():
+                self.setup_win.configure(bg=self.t["bg"])
+                self.render_setup_rows()                     # its badges are drawn in the theme's colours
+        except tk.TclError:
+            pass
 
     def tags_for(self, iid, job):
         tag = ("done" if job.status.startswith("Done") else
@@ -11451,47 +16053,56 @@ class App:
         if os.name != "nt":
             return self.enable_file_drop_tkdnd()
         try:
-            self.root.update_idletasks()
-            user32, shell32 = ctypes.windll.user32, ctypes.windll.shell32
-            hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
-            WM_DROPFILES, GWLP_WNDPROC = 0x0233, -4
-            WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-            user32.GetWindowLongPtrW.restype = ctypes.c_void_p
-            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-            user32.SetWindowLongPtrW.restype = ctypes.c_void_p
-            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
-            user32.CallWindowProcW.restype = ctypes.c_ssize_t
-            user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-            shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
-            shell32.DragQueryFileW.restype = wintypes.UINT
-            shell32.DragFinish.argtypes = [wintypes.HANDLE]
-            old_proc = user32.GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
-
-            def proc(h, msg, wparam, lparam):
-                if msg == WM_DROPFILES:
-                    paths = []
-                    try:
-                        count = shell32.DragQueryFileW(wparam, 0xFFFFFFFF, None, 0)
-                        for i in range(count):
-                            n = shell32.DragQueryFileW(wparam, i, None, 0)
-                            buf = ctypes.create_unicode_buffer(n + 1)
-                            shell32.DragQueryFileW(wparam, i, buf, n + 1)
-                            paths.append(buf.value)
-                    finally:
-                        shell32.DragFinish(wparam)
-                    if paths:
-                        self.root.after(10, lambda: self.on_files_dropped(paths))
-                    return 0
-                return user32.CallWindowProcW(old_proc, h, msg, wparam, lparam)
-
-            self._drop_proc = WNDPROC(proc)            # keep a reference or Python frees the callback
-            user32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ctypes.cast(self._drop_proc, ctypes.c_void_p).value)
-            shell32.DragAcceptFiles(hwnd, True)
-            for msg in (WM_DROPFILES, 0x0049, 0x004A):   # also accept drops when the sender runs at another privilege level
-                user32.ChangeWindowMessageFilterEx(hwnd, msg, 1, None)
-            self.drop_hwnd = hwnd
+            self.add_drop_target(self.root, self.on_files_dropped)
         except Exception as e:  # noqa: BLE001
             self.log(f"Drag and drop is unavailable: {e}", "warn")
+
+    def add_drop_target(self, win, callback):
+        """Files and folders dropped on the window win (the main window or one of its dialogs) are handed to callback(paths). Windows: through
+        the shell API; Linux and macOS: through tkdnd when it is there. False when dropping can't work here."""
+        if os.name != "nt":
+            return self.tkdnd_target(win, callback)
+        win.update_idletasks()
+        user32, shell32 = ctypes.windll.user32, ctypes.windll.shell32
+        hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+        WM_DROPFILES, GWLP_WNDPROC = 0x0233, -4
+        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.GetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        user32.CallWindowProcW.restype = ctypes.c_ssize_t
+        user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+        shell32.DragQueryFileW.restype = wintypes.UINT
+        shell32.DragFinish.argtypes = [wintypes.HANDLE]
+        old_proc = user32.GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
+
+        def proc(h, msg, wparam, lparam):
+            if msg == WM_DROPFILES:
+                paths = []
+                try:
+                    count = shell32.DragQueryFileW(wparam, 0xFFFFFFFF, None, 0)
+                    for i in range(count):
+                        n = shell32.DragQueryFileW(wparam, i, None, 0)
+                        buf = ctypes.create_unicode_buffer(n + 1)
+                        shell32.DragQueryFileW(wparam, i, buf, n + 1)
+                        paths.append(buf.value)
+                finally:
+                    shell32.DragFinish(wparam)
+                if paths:
+                    self.root.after(10, lambda: callback(paths))
+                return 0
+            return user32.CallWindowProcW(old_proc, h, msg, wparam, lparam)
+
+        cb = WNDPROC(proc)
+        self.__dict__.setdefault("_drop_procs", []).append(cb)     # kept for good: Windows may still call it while a closed dialog is torn down
+        self.__dict__.setdefault("_drop_hwnds", []).append(hwnd)
+        user32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ctypes.cast(cb, ctypes.c_void_p).value)
+        shell32.DragAcceptFiles(hwnd, True)
+        for msg in (WM_DROPFILES, 0x0049, 0x004A):   # also accept drops when the sender runs at another privilege level
+            user32.ChangeWindowMessageFilterEx(hwnd, msg, 1, None)
+        return True
 
     dnd_ok = False
 
@@ -11561,6 +16172,451 @@ class App:
         w.protocol("WM_DELETE_WINDOW", close)
         self.place_dialog(w)
 
+    # ------------------------------------------------------------------ Console setup: the keys some conversions need, from the user's own emulator
+    def setup_at_start(self):
+        """At start, while no console is set up yet: the Console setup window, unless the user asked not to see it at start."""
+        if self.v["setup_help_off"].get() or any(console_ready(r["id"]) for r in SETUP_ROWS):
+            return
+        self.show_console_setup()
+
+    def show_console_setup(self):
+        """One window, one card per console that needs keys (SETUP_ROWS): a badge saying whether it is ready, where its keys came from, and its
+        own Set up… (or Change… and Remove) button. Setting up takes the keys out of an emulator release the user already has, once; the
+        emulator is never run and nothing is downloaded. One release can fill several rows (RPCS3: PS3, PSP and PS Vita)."""
+        old = getattr(self, "setup_win", None)
+        try:
+            if old is not None and old.winfo_exists():
+                old.deiconify()
+                old.lift()
+                return old
+        except tk.TclError:
+            pass
+        w, fr = self.themed_dialog("Console setup")
+        try:
+            w.attributes("-alpha", 0.0)         # built unseen, then shown once in place (otherwise it flashes empty at the corner first)
+        except tk.TclError:
+            pass
+        self.setup_win = w
+        fr.columnconfigure(0, weight=1)
+        ttk.Label(fr, text="Console setup", font=("Segoe UI Semibold", 13)).grid(row=0, column=0, sticky="w")
+        ttk.Label(fr, justify="left", wraplength=640, text=(
+            "A few conversions need keys that Game Format Converter Enhanced doesn't contain and never downloads. They are taken once from an "
+            "emulator you already have: press a console's Set up… and choose the emulator's folder, its program file, or the .zip, .7z, "
+            "AppImage or .dmg it came in. The emulator is never run, and one release can set up several consoles.")).grid(
+            row=1, column=0, sticky="w", pady=(4, 0))
+        drop_lab = ttk.Label(fr, style="Muted.TLabel", text="")
+        drop_lab.grid(row=2, column=0, sticky="w", pady=(4, 0))
+        busy = ttk.Frame(fr)
+        busy.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        busy.columnconfigure(0, weight=1)
+        self._setup_status = ttk.Label(busy, text="", justify="left", wraplength=640)
+        self._setup_status.grid(row=0, column=0, columnspan=2, sticky="w")
+        self._setup_status.grid_remove()
+        self._setup_bar = ttk.Progressbar(busy, maximum=100, style="Accent.Horizontal.TProgressbar")
+        self._setup_cancel = ttk.Button(busy, text="Cancel", command=self.setup_cancel)
+        self._setup_rows = ttk.Frame(fr)
+        self._setup_rows.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        self._setup_rows.columnconfigure(0, weight=1)
+        bot = ttk.Frame(fr)
+        bot.grid(row=6, column=0, sticky="ew", pady=(14, 0))
+        dont = tk.BooleanVar(value=self.v["setup_help_off"].get())
+        ttk.Checkbutton(bot, text="Don't show at start", variable=dont).pack(side="left")
+
+        def close():
+            self.setup_cancel()
+            if dont.get() != self.v["setup_help_off"].get():
+                self.v["setup_help_off"].set(dont.get())
+                self.save_settings()
+            w.destroy()
+        ttk.Button(bot, text="Close", command=close).pack(side="right")
+        w.protocol("WM_DELETE_WINDOW", close)
+        w.bind("<Escape>", lambda _e: close())
+        self.render_setup_rows()
+        if not self.silent:
+            try:
+                if self.add_drop_target(w, self.setup_dropped):
+                    drop_lab.config(text="You can also drop an emulator release, or your prod.keys, onto a console's card (or anywhere on this window).")
+            except Exception as e:  # noqa: BLE001  (without dropping, each row's own button still works)
+                file_log(f"Console setup: drag and drop unavailable: {e}", "warn")
+        if not drop_lab.cget("text"):
+            drop_lab.grid_remove()
+        self.place_dialog(w)
+        w.update_idletasks()
+        try:
+            w.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
+        return w
+
+    @staticmethod
+    def _blend(fg, bg, a):
+        """The colour fg laid over bg at opacity a (both '#rrggbb')."""
+        f, b = [int(fg[i:i + 2], 16) for i in (1, 3, 5)], [int(bg[i:i + 2], 16) for i in (1, 3, 5)]
+        return "#" + "".join(f"{round(b[i] + (f[i] - b[i]) * a):02x}" for i in range(3))
+
+    def setup_badge(self, parent, state):
+        """A small rounded badge drawn on a Canvas: 'ready' (green, with a check mark), 'needs' (amber, a dot) or 'none' (muted, a dash)."""
+        t = self.t
+        col, text = {"ready": (t["ok"], "Ready"), "needs": (t["warn"], "Needs setup"), "partly": (t["warn"], "Partly set up"),
+                     "none": (t["muted"], "Not needed")}[state]
+        import tkinter.font as tkfont
+        fnt = tkfont.Font(root=self.root, family="Segoe UI Semibold", size=9)
+        h = fnt.metrics("linespace") + 8
+        tw = fnt.measure(text)
+        icon = h - 10
+        wd = 10 + icon + 6 + tw + 12
+        cv = tk.Canvas(parent, width=wd, height=h, bg=t["panel"], highlightthickness=0, bd=0)
+        fill, r = self._blend(col, t["panel"], 0.16), h / 2
+        cv.create_oval(0, 0, h, h, fill=fill, outline="")
+        cv.create_oval(wd - h, 0, wd, h, fill=fill, outline="")
+        cv.create_rectangle(r, 0, wd - r, h, fill=fill, outline="")
+        x0, y0 = 10, (h - icon) / 2
+        lw = max(2, round(icon / 6))
+        if state == "ready":
+            cv.create_line(x0, y0 + icon * 0.55, x0 + icon * 0.38, y0 + icon * 0.9, x0 + icon, y0 + icon * 0.15,
+                           fill=col, width=lw, capstyle="round", joinstyle="round")
+        elif state == "none":
+            cv.create_line(x0 + icon * 0.15, y0 + icon / 2, x0 + icon * 0.85, y0 + icon / 2, fill=col, width=lw, capstyle="round")
+        else:
+            d = icon * 0.55
+            cv.create_oval(x0 + (icon - d) / 2, y0 + (icon - d) / 2, x0 + (icon + d) / 2, y0 + (icon + d) / 2, fill=col, outline="")
+        cv.create_text(x0 + icon + 6, h / 2, text=text, anchor="w", fill=col, font=fnt)
+        return cv
+
+    def setup_card(self, row, title, state, lines, buttons=(), link=None, cid=None):
+        """One card of the Console setup window: name and badge on top, muted lines under them, the row's buttons on the right. cid: the
+        console the card is for, so a release dropped on it is taken as that card's Set up… (setup_drop_card)."""
+        card = ttk.Frame(self._setup_rows, style="Card.TFrame", padding=(14, 10))
+        card._setup_cid = cid
+        card.grid(row=row, column=0, sticky="ew", pady=(0, 8))
+        card.columnconfigure(0, weight=1)
+        top = ttk.Frame(card, style="CardInner.TFrame", padding=0)
+        top.grid(row=0, column=0, sticky="w")
+        ttk.Label(top, text=title, style="CardTitle.TLabel").pack(side="left")
+        self.setup_badge(top, state).pack(side="left", padx=(10, 0))
+        if lines:
+            ttk.Label(card, text="\n".join(lines), style="CardMuted.TLabel", justify="left", wraplength=440).grid(row=1, column=0, sticky="w",
+                                                                                                             pady=(4, 0))
+        af = ttk.Frame(card, style="CardInner.TFrame", padding=0)
+        af.grid(row=0, column=1, rowspan=2, sticky="e", padx=(16, 0))
+        made = []
+        for i, (text, cmd, primary) in enumerate(buttons):
+            b = ttk.Button(af, text=text, style="Card.TButton" if primary else "CardSubtle.TButton")
+            b.config(command=lambda c=cmd, bb=b: c(bb))
+            b.grid(row=0, column=i, padx=(6 if i else 0, 0))
+            made.append(b)
+        if link:
+            lab = ttk.Label(af, text="Open download page", style="CardLink.TLabel", cursor="hand2")
+            lab.grid(row=1, column=0, columnspan=max(1, len(buttons)), sticky="e", pady=(6, 0))
+            lab.bind("<Button-1>", lambda _e, u=link: webbrowser.open(u))
+            _Tip(lab, lambda u=link: f"Opens {u} in your browser. This program never downloads anything itself.")
+        return made
+
+    def render_setup_rows(self):
+        """(Re)draw the cards of the Console setup window from what is set up now: one per entry of SETUP_ROWS, then the formats that need nothing."""
+        box = getattr(self, "_setup_rows", None)
+        try:
+            if box is None or not box.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for c in box.winfo_children():
+            c.destroy()
+        src, busy, btns = key_sources(), bool(getattr(self, "_setup_job", None)), []
+        for i, row in enumerate(SETUP_ROWS):
+            cid, ready = row["id"], console_ready(row["id"])
+            lines, state = [], "ready" if ready else "needs"
+            if row["pick"] == "keys_file":
+                k = SWITCH_KEYS[0] or {}
+                if ready:
+                    lines.append(f"Keys from {self.v['switch_keys_from'].get() or 'your prod.keys'}, for games up to firmware {sw_fw(sw_level(k))}.")
+                elif k:
+                    state = "partly"
+                    lines.append("These keys have no header_key line, so they can't be used. Choose a complete prod.keys file.")
+                else:
+                    lines.append(f"For {row['what']}. Choose {row['source']}.")
+            elif ready:
+                first = next((src[k] for k in CONSOLE_KEYS.get(cid, ()) if k in src), None)
+                lines.append(f"Keys from {first[0] or 'your emulator'}" + (f", added {first[1]}" if first[1] else "") + "." if first
+                             else f"Key from the keys folder ({KEYS_DIR}).")
+                if cid == "wii":
+                    lines.append("Korean key found too." if WII_KEYS[1] else "No Korean key (only Korean Wii discs need it).")
+            else:
+                lines.append(f"For {row['what']}. Choose {row['source']}.")
+                if any(k in src for k in CONSOLE_KEYS.get(cid, ())):
+                    state = "partly"
+                    lines.append("Still missing: " + ", ".join(keys_missing(cid)) + ".")
+            if row.get("note") and (row.get("note_always") or not ready):
+                lines.append(row["note"])
+            if row.get("also") and ready:                     # keys for more conversions, which may come from another emulator
+                lines.append(row["also"][2] if all(stored_key(k) for k in row["also"][0]) else row["also"][1])
+            pick = (lambda b, c=cid: self.setup_switch_file()) if row["pick"] == "keys_file" else (lambda b, c=cid: self.setup_pick_menu(c, b))
+            if ready:
+                buttons = [("Change…", pick, False), ("Remove", lambda b, c=cid: self.setup_remove(c), False)]
+            else:
+                buttons = [("Set up…", pick, True)]
+            if row.get("list"):
+                lines.append(row["list"]["describe"](self.v[row["list"]["setting"]].get().strip()))
+                buttons.append((row["list"]["button"], lambda b, c=cid: self.setup_list_menu(c, b), False))
+            btns += self.setup_card(i, row["name"], state, lines, buttons, None if ready else row["url"] or None, cid)
+        self.setup_card(len(SETUP_ROWS), "Everything else", "none", ["No setup is needed for " + SETUP_NONE])
+        for b in btns:
+            b.state(["disabled"] if busy else ["!disabled"])
+        if os.name != "nt" and self.dnd_ok and not self.silent:
+            try:
+                self.tkdnd_target(box, self.setup_dropped)          # the cards were made anew: they take drops too
+            except tk.TclError:
+                pass
+
+    def setup_say(self, text, tone="info"):
+        """A line above the cards of the Console setup window (and in the log)."""
+        self.log(text, tone)
+        try:
+            self._setup_status.config(text=text, foreground=self.t.get(tone if tone in ("ok", "warn", "err") else "fg"))
+            self._setup_status.grid() if text else self._setup_status.grid_remove()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def setup_pick_menu(self, cid, btn):
+        """A row's Set up… or Change…: its emulator release, as a file (program, archive, AppImage, .dmg) or a folder."""
+        m = tk.Menu(self.setup_win, tearoff=0)
+        m.add_command(label="Choose file…  (program, .zip, .7z, AppImage, .dmg)", command=lambda: self.setup_choose("file", cid))
+        m.add_command(label="Choose folder…", command=lambda: self.setup_choose("folder", cid))
+        m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+
+    def setup_list_menu(self, cid, btn):
+        """A row's list button (PS Vita: Licence list…): choose a file or a folder, or stop using the one chosen."""
+        lst = setup_row(cid)["list"]
+        w = getattr(self, "setup_win", None)
+
+        def choose(kind):
+            if kind == "folder":
+                p = filedialog.askdirectory(parent=w, title=f"Choose the folder of your {lst['what']}")
+            else:
+                p = filedialog.askopenfilename(parent=w, title=f"Choose your {lst['what']}", filetypes=[lst["kinds"], ("All files", "*")])
+            if p:
+                self.setup_set_list(cid, p)
+        m = tk.Menu(w, tearoff=0)
+        m.add_command(label="Choose file…", command=lambda: choose("file"))
+        m.add_command(label="Choose folder…", command=lambda: choose("folder"))
+        if self.v[lst["setting"]].get().strip():
+            m.add_command(label=f"Stop using this {lst['what']}", command=lambda: self.setup_set_list(cid, ""))
+        m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+
+    def setup_set_list(self, cid, path):
+        """Keep the path of a row's list (only the path is saved), say what it holds, and look again at the items it may help."""
+        lst = setup_row(cid)["list"]
+        path = str(Path(path).resolve()) if path else ""
+        self.v[lst["setting"]].set(path)
+        self.save_settings()
+        self.refresh_keys()
+        if not path:
+            self.setup_say(f"The {lst['what']} is no longer used.", "info")
+        else:
+            n = len(licence_index(path))
+            self.setup_say(f"{setup_name(cid)}: {lst['describe'](path)}" + ("" if n else " Nothing usable was found in it."), "ok" if n else "warn")
+        for j in getattr(self, "jobs", []):
+            if j.container == "vitapkg" and not j.status.startswith("Done") and not self.running:
+                vita_licence_status(j)
+                self.refresh_job(j)
+        self.render_setup_rows()
+
+    def setup_choose(self, kind, cid=None):
+        w, row = getattr(self, "setup_win", None), setup_row(cid)
+        who = row["source"].replace("your ", "", 1) if row else "your emulator"
+        if kind == "folder":
+            p = filedialog.askdirectory(parent=w, title=f"Choose the folder of {who}")
+        else:
+            types = [("Emulator programs and downloads", "*.exe *.zip *.7z *.AppImage *.dmg *.tar.gz *.tar.xz"), ("All files", "*")]
+            p = filedialog.askopenfilename(parent=w, title=f"Choose {who}: its program, or the .zip, .7z, AppImage or .dmg it came in",
+                                           filetypes=types if os.name == "nt" else types[::-1])
+        if p:
+            self.setup_dropped([p], cid)
+
+    def setup_dropped(self, paths, wanted=None):
+        """Files or folders dropped onto the Console setup window, or chosen from a row: a prod.keys sets up the Switch, anything else is
+        searched for keys (wanted: the row it was chosen from, so the report can say whether that row got its keys)."""
+        paths = [str(p) for p in paths if str(p).strip()]
+        if wanted is None:                  # dropped: on a console's card it counts as that card's Set up…, elsewhere on the window as for any card
+            wanted = self.setup_drop_card()
+            row = setup_row(wanted) if wanted else None
+            if row and row.get("list") and len(paths) == 1 and (Path(paths[0]).suffix.lower() in LICENCE_TEXT + (".rif",)
+                                                               or (Path(paths[0]).is_dir() and licence_index(paths[0]))):
+                return self.setup_set_list(wanted, paths[0])     # a licence list dropped on its card
+        # Switch keys: a prod.keys itself, or a folder or .zip that holds one (as keys packs and Ryujinx's portable folder do). On the
+        # Switch card anything dropped is looked through for one; elsewhere only what holds a prod.keys goes this way.
+        keys = [p for p in paths if (wanted == "switch" or find_prod_keys(p, quick=True)) and find_prod_keys(p)]
+        if keys:
+            self.setup_switch_file(keys[0])
+        elif wanted == "switch":
+            self.setup_say("No prod.keys file was found there. Choose your prod.keys, or the folder or .zip it is in.", "warn")
+            return
+        rest = [p for p in paths if p not in keys]
+        if rest:
+            self.setup_harvest(rest, self._setup_status.cget("text") if keys else "", wanted)
+
+    def setup_drop_card(self):
+        """The console of the card under the mouse pointer (where a drop just landed) -> its id, or None off the cards. Read when the drop
+        arrives, while the pointer is still where the files were let go."""
+        try:
+            w = self.root.winfo_containing(*self.root.winfo_pointerxy())
+        except (tk.TclError, KeyError):
+            return None
+        while w is not None:
+            if hasattr(w, "_setup_cid"):
+                return w._setup_cid
+            w = w.master
+        return None
+
+    def setup_switch_file(self, path=None):
+        if path is None:
+            path = filedialog.askopenfilename(parent=getattr(self, "setup_win", None), title="Choose your prod.keys file",
+                                              filetypes=[("Key files", "*.keys *.txt"), ("All files", "*")])
+            if not path:
+                return
+        name = Path(path).name
+        try:
+            found = find_prod_keys(path)
+            if found is None:
+                raise OSError("there is no prod.keys file in it")
+            data, inner = found
+            if inner:
+                name = f"{inner} in {name}"
+            keys = parse_switch_keys(data)
+        except OSError as e:
+            self.setup_say(f"Couldn't read {name}: {e}", "err")
+            return
+        if not keys:
+            self.setup_say(f"{name} doesn't look like a prod.keys file: no Switch keys were found in it.", "warn")
+            return
+        self.v["switch_keys_from"].set(name)
+        self.v["switch_keys"].set(switch_keys_text(keys))
+        self.save_settings()
+        self.refresh_keys()
+        if "header_key" not in keys:
+            self.setup_say(f"{name} has no header_key line, so the Switch keys in it can't be used. Choose a complete prod.keys file.", "warn")
+        else:
+            self.setup_say(f"Switch keys taken from {name} (only the few this program uses are kept), for games up to firmware "
+                           f"{sw_fw(sw_level(keys))}. Ready now: Switch.", "ok")
+        self.render_setup_rows()
+
+    def setup_remove(self, cid):
+        name = setup_name(cid)
+        msg = f"Forget the keys for {name}? You can set it up again at any time."
+        if not self.silent and not messagebox.askyesno(APP_NAME, msg, parent=getattr(self, "setup_win", None)):
+            return
+        src = key_sources()
+        mine = {src[k][0] for k in setup_row(cid)["keys"] if k in src}
+        if setup_row(cid)["pick"] == "keys_file":
+            self.v["switch_keys_from"].set("")
+            self.v["switch_keys"].set("")
+            self.save_settings()
+        else:
+            forget_keys(setup_row(cid)["keys"])                # only this row's keys: a release that set up other rows too leaves them as they are
+        self.refresh_keys()
+        if console_ready(cid):
+            self.setup_say(f"The keys for {name} kept by this program were forgotten, but a key file in {KEYS_DIR} is still used. "
+                           "Delete that file to forget it too.", "warn")
+        else:
+            src = key_sources()
+            kept = [r["name"] for r in SETUP_ROWS if r["id"] != cid and console_ready(r["id"])
+                    and any(src.get(k, ("",))[0] in mine for k in r["keys"] if k in src)]
+            self.setup_say(f"The keys for {name} were forgotten." + (
+                f" {' and '.join(kept) if len(kept) < 3 else ', '.join(kept[:-1]) + ' and ' + kept[-1]}, set up from the same release, "
+                f"keep {'its' if len(kept) == 1 else 'their'} keys." if kept else ""), "info")
+        self.render_setup_rows()
+
+    def setup_harvest(self, paths, before="", wanted=None):
+        """Search emulator releases for keys in a worker thread, with progress and Cancel; what is found is kept when it has finished."""
+        if getattr(self, "_setup_job", None):
+            self.setup_say("Still looking at the last one: wait for it, or press Cancel.", "warn")
+            return
+        job = self._setup_job = {"stop": threading.Event(), "p": 0.0, "i": 0, "n": len(paths), "done": False, "results": [], "paths": list(paths),
+                                 "before": before, "wanted": wanted}   # before: what was just said (a prod.keys dropped with it), kept in the report
+
+        def work():
+            for i, p in enumerate(paths):
+                job["i"], job["p"], progs = i, 0.0, []
+                try:
+                    found = harvest_keys(p, progress=lambda x: job.__setitem__("p", x), stopped=job["stop"].is_set,
+                                         log=lambda s: progs.append(s.split(":", 1)[0]))
+                    if job["stop"].is_set():
+                        break
+                    job["results"].append((p, found, progs, None))
+                except Exception as e:  # noqa: BLE001  (each release says what went wrong with it; the others go on)
+                    if job["stop"].is_set():
+                        break
+                    if not isinstance(e, (UnpackError, OSError, subprocess.SubprocessError)):
+                        file_log(traceback.format_exc(), "err")
+                    job["results"].append((p, None, progs, e))
+            job["done"] = True
+
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            self._setup_bar.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+            self._setup_cancel.grid(row=1, column=1, padx=(8, 0), pady=(6, 0))
+            self._setup_bar.config(mode="indeterminate")
+            self._setup_bar.start(12)
+            self._setup_cancel.state(["!disabled"])
+        except (tk.TclError, AttributeError):
+            pass
+        self.setup_say(f"Looking for keys in {Path(paths[0]).name}…", "info")
+        self.render_setup_rows()
+        self.root.after(100, self.setup_poll)
+
+    def setup_cancel(self):
+        job = getattr(self, "_setup_job", None)
+        if job and not job["done"]:
+            job["stop"].set()
+            try:
+                self._setup_status.config(text="Cancelling…", foreground=self.t["fg"])
+                self._setup_cancel.state(["disabled"])
+            except (tk.TclError, AttributeError):
+                pass
+
+    def setup_poll(self):
+        job = getattr(self, "_setup_job", None)
+        if job is None:
+            return
+        if not job["done"]:
+            try:
+                if job["p"] > 0 or job["i"]:
+                    if str(self._setup_bar.cget("mode")) != "determinate":
+                        self._setup_bar.stop()
+                        self._setup_bar.config(mode="determinate")
+                    self._setup_bar["value"] = 100 * (job["i"] + job["p"]) / job["n"]
+                if not job["stop"].is_set():
+                    self._setup_status.config(text=f"Looking for keys in {Path(job['paths'][job['i']]).name}…"
+                                              + (f"  ({job['i'] + 1} of {job['n']})" if job["n"] > 1 else ""))
+            except (tk.TclError, AttributeError):
+                pass
+            self.root.after(100, self.setup_poll)
+            return
+        self._setup_job = None
+        try:
+            self._setup_bar.stop()
+            self._setup_bar.grid_remove()
+            self._setup_cancel.grid_remove()
+        except (tk.TclError, AttributeError):
+            pass
+        if job["stop"].is_set():
+            self.setup_say("Cancelled. Nothing was kept.", "info")
+            self.render_setup_rows()
+            return
+        said, tone = [job["before"]] if job["before"] else [], "ok"
+        for p, found, progs, err in job["results"]:
+            if err is not None:
+                text, t = f"{Path(p).name}: {sentence(err)}", "err"
+            else:
+                if found:
+                    save_keys(found, Path(p).name)
+                text, t = harvest_report(found, p, progs, job["wanted"])
+            said.append(text)
+            tone = "err" if "err" in (tone, t) else "warn" if "warn" in (tone, t) else tone
+        self.refresh_keys()
+        self.setup_say("\n".join(said), tone)
+        self.render_setup_rows()
+
     def enable_file_drop_tkdnd(self):
         """Linux and macOS: drag and drop through the 'tkdnd' Tcl package when the system has it (Debian/Ubuntu: sudo apt install
         tkdnd). Without it everything else works; only dragging is missing, and the log says how to get it."""
@@ -11575,20 +16631,28 @@ class App:
             return
         self.dnd_ok = True
         try:
-            cb = self.root.register(lambda data: self.root.after(10, lambda: self.on_files_dropped(list(tcl.splitlist(data)))))
-
-            def walk(w):
-                yield w
-                for c in w.winfo_children():
-                    if not isinstance(c, tk.Toplevel):
-                        yield from walk(c)
-
-            for w in walk(self.root):
-                path = str(w)
-                tcl.eval(f"tkdnd::drop_target register {path} DND_Files")
-                tcl.eval("bind %s <<Drop:DND_Files>> {%s %%D; return %%A}" % (path, cb))
+            self.tkdnd_target(self.root, self.on_files_dropped)
         except tk.TclError as e:
             self.log(f"Drag and drop is unavailable: {e}", "warn")
+
+    def tkdnd_target(self, win, callback):
+        """Linux and macOS: every widget of the window win (not its own dialogs) takes drops through tkdnd. False without tkdnd."""
+        if not self.dnd_ok:
+            return False
+        tcl = self.root.tk
+        cb = self.root.register(lambda data: self.root.after(10, lambda: callback(list(tcl.splitlist(data)))))
+
+        def walk(w):
+            yield w
+            for c in w.winfo_children():
+                if not isinstance(c, tk.Toplevel):
+                    yield from walk(c)
+
+        for w in walk(win):
+            path = str(w)
+            tcl.eval(f"tkdnd::drop_target register {path} DND_Files")
+            tcl.eval("bind %s <<Drop:DND_Files>> {%s %%D; return %%A}" % (path, cb))
+        return True
 
     def on_files_dropped(self, paths):
         self.log(f"Dropped {len(paths)} item(s).", "info")
@@ -11656,7 +16720,7 @@ class App:
         self.update_status_idle()
 
     GENERIC_TARGETS = (("chd", "→ CHD"), ("cue", "→ CUE/BIN"), ("iso", "→ ISO"), ("pbp", "→ PlayStation PBP"),
-                       ("cdi", "→ DiscJuggler CDI"), ("vcd", "→ POPStarter VCD"), ("cso", "→ CSO"), ("cso2", "→ CSO version 2 (real PSP only)"), ("zar", "→ ZAR (Xbox 360)"), ("folder", "→ Game folder (Xbox 360)"), ("zso", "→ ZSO"), ("ecm", "→ ECM"),
+                       ("cdi", "→ DiscJuggler CDI"), ("vcd", "→ POPStarter VCD"), ("cso", "→ CSO"), ("cso2", "→ CSO version 2 (real PSP only)"), ("zar", "→ ZAR (Xbox 360, PS4; PS3 experimental)"), ("folder", "→ Game folder (Xbox 360)"), ("zso", "→ ZSO"), ("ecm", "→ ECM"),
                        ("rvz", "→ RVZ (Wii / GameCube)"), ("wbfs", "→ WBFS (Wii)"), ("gcz", "→ GCZ"), ("wux", "→ WUX (Wii U)"), ("wud", "→ WUD (Wii U)"), ("verify", "Verify (CHD files)"),
                        ("recompress", "Recompress (CHD files)"))
 
@@ -12049,6 +17113,12 @@ class App:
                 cb.config(text="Copied")
             cb = ttk.Button(bt, text="Copy", command=copy)
             cb.pack(side="left", padx=(0, 8))
+            if any("Console setup" in r for _n, r in rows):
+
+                def setup():
+                    w.destroy()
+                    self.show_console_setup()
+                ttk.Button(bt, text="Console setup…", command=setup).pack(side="left", padx=(0, 8))
             ok = ttk.Button(bt, text="OK", style="Accent.TButton", command=w.destroy)
             ok.pack(side="left")
             w.bind("<Return>", lambda _e: w.destroy())
@@ -12109,6 +17179,12 @@ class App:
     def _add_paths(self, paths):
         found = []   # (path, root)
         picked = sheet_refs(p for p in map(Path, paths) if not p.is_dir())      # what the .cue/.gdi/.toc files picked here point to
+        seen_dirs = {}
+
+        def in_game(d):                                     # the PS3/PS4 game folder a picked file sits in, looked up once per folder
+            if d not in seen_dirs:
+                seen_dirs[d] = ps_game_folder_of(d / "x")
+            return seen_dirs[d]
         self.add_progress(0, 1, "Looking at what you added…")
         for p in map(Path, paths):
             hdr = god_redirect(p)
@@ -12135,11 +17211,21 @@ class App:
                                 f"Ignored {sum(ignored.values())} file(s) ({', '.join(sorted(ignored))}): keep an .mdf next to its .mds.")
             elif p.suffix.lower() not in (".cue", ".gdi", ".toc") and str(p).lower() in picked:
                 self.log(f"{p.name} belongs to {picked[str(p).lower()]}, so it is not added on its own.", "info")
+            elif p.name.lower() == "eboot.bin" or (p.suffix.lower() in SRC_EXTS and in_game(p.parent) is not None):
+                g = in_game(p.parent)                       # a game's program, or a file of a PS3/PS4 game folder: part of a game, not a disc image
+                why = ("this is a game's program file (from a PS3, PS4 or PS Vita game folder), not a disc image. Add the game's folder instead" if g is None else
+                       f"this file is part of the {g[0]} game folder {g[1].name}, not a disc image of its own, and PS4 games can't be converted yet"
+                       if g[0] == "PS4" and not PS4_FOLDER_TARGETS else
+                       f"this file is part of the {g[0]} game folder {g[1].name}, not a disc image of its own. Add the folder itself instead")
+                self.refuse(p.name, sentence(why), "warn", f"Skipped (part of a game folder, not a disc image): {p}")
             elif p.suffix.lower() in ARCHIVE_EXTS:
                 found.append((p, None))
             elif split_set(p) is not None:                  # one piece of a split PS3 disc image: the first piece stands for the whole set
                 if (split_first(p), None) not in found:
                     found.append((split_first(p), None))
+            elif p.suffix.lower() == ".pkg" and ps5_split_first(p) is not None:     # one piece of a PS5 package: likewise
+                if (ps5_split_first(p), None) not in found:
+                    found.append((ps5_split_first(p), None))
             elif p.suffix.lower() in SRC_EXTS | {".chd"} or (p.suffix.lower() in (".md", ".gen") and is_md_rom(p)) or (p.suffix.lower() in (".swc", ".fig") and is_snes_rom(p)) or (p.suffix.lower() == ".sgx" and is_pce_rom(p)):
                 found.append((image_primary(p), None))
             elif is_god_header(p):                          # a Games on Demand package: the header file; its .data folder stays beside it
@@ -12171,7 +17257,7 @@ class App:
         jobs_from = []   # (file, root, archive, folder it was unpacked into)
         known = {str(j.archive).lower() for j in self.jobs if j.archive}
         for f, root in found:
-            if f.suffix.lower() in ARCHIVE_EXTS:
+            if f.suffix.lower() in ARCHIVE_EXTS and not (f.suffix.lower() == ".zip" and vita_zip_info(f) is not None):     # a PS Vita dump's zip is read as it is
                 if str(f).lower() in known:
                     self.refuse(f.name, self.DUP_ARCHIVE, "info")
                     continue
@@ -12196,6 +17282,9 @@ class App:
                 job.analyze()
             except Exception as e:  # noqa: BLE001
                 self.refuse(f.name, plain_exc(e), "err", f"Could not read {f.name}: {e}")
+                continue
+            if job.no_target:                               # recognised (a PS4 game folder, say), but nothing it can become yet: said once, with what it is
+                self.refuse(f.name, sentence(f"{job.reason}. {job.no_target}"), "warn", f"Not added ({job.platform}, nothing it can become yet): {f.name}: {job.reason}")
                 continue
             if arc:
                 job.archive, job.extract_dir, job.home, job.src_files = arc, tmp, arc.parent / f.name, [arc]
@@ -12498,6 +17587,18 @@ class App:
                 games.append(Path(dp))                          # a PS3 game folder: taken whole
                 dn[:] = []
                 continue
+            if (any(x.upper() == "SCE_SYS" for x in dn) or VITA_DIR.fullmatch(os.path.basename(dp))) and vita_folder_info(Path(dp)) is not None:
+                games.append(Path(dp))                          # a PS Vita dump (or a folder of its DLC): taken whole
+                dn[:] = []
+                continue
+            if any(x.upper() == "SCE_SYS" for x in dn) and ps5_folder_info(Path(dp)) is not None:
+                games.append(Path(dp))                          # a PS5 game folder: taken whole, as a PS4 one is
+                dn[:] = []
+                continue
+            if (any(x.upper() == "SCE_SYS" for x in dn) or any(x.lower() == "eboot.bin" for x in fns)) and ps4_folder_info(Path(dp)) is not None:
+                games.append(Path(dp))                          # a PS4 game folder (as shadPS4 runs it): taken whole, so its eboot.bin is never taken for a disc
+                dn[:] = []
+                continue
             if psn_folder_info(Path(dp)) is not None:
                 games.append(Path(dp))                          # a PlayStation Store game folder (as RPCS3 keeps it): taken whole
                 dn[:] = []
@@ -12524,6 +17625,10 @@ class App:
                 if first not in pieces_seen:                # a split image counts once, however many of its pieces are in the folder
                     pieces_seen.add(first)
                     found.append(first)
+            elif e == ".pkg" and ps5_split_first(f) is not None:
+                if ps5_split_first(f) not in pieces_seen:       # a PS5 package in pieces counts once too
+                    pieces_seen.add(ps5_split_first(f))
+                    found.append(ps5_split_first(f))
             elif e == ".pkg" and stfs_kind(f) is not None:      # an Xbox 360 content file (a game's cache, say), not a PlayStation package: not a game on its own
                 continue
             elif e == ".chd" or e in (".cue", ".gdi", ".toc", ".iso", ".pbp", ".cdi", ".vcd", ".zar", ".mds", ".nrg", ".ccd", ".cso", ".zso", ".ecm",
@@ -12534,6 +17639,8 @@ class App:
                 found.append(f)
             elif e == "" and is_god_header(f):                  # a Games on Demand package (its .data folder is beside it)
                 found.append(f)
+            elif e == ".bin" and f.name.lower() == "eboot.bin":    # a game's program (PS3, PS4, PS Vita), never a disc track
+                continue
             elif e == ".bin" and str(f).lower() not in referenced:
                 found.append(f)
             elif e == ".img" and not f.with_suffix(".ccd").exists() and not f.with_suffix(".mds").exists():
@@ -12656,57 +17763,6 @@ class App:
         d = filedialog.askdirectory(title="Folder with one subfolder of artwork per game")
         if d:
             self.v["art_dir"].set(d)
-
-    def take_pkg_key(self, data=None):
-        key = parse_hex_key(self.pkg_key_entry.get() if data is None else data)
-        if not key:
-            messagebox.showerror(APP_NAME, "That isn't a key. A package key is 32 letters and numbers (0-9 and a-f).", parent=self.settings_win)
-            return
-        self.v["pkg_key"].set(key.hex())
-        self.pkg_key_entry.set("")
-        self.save_settings()
-
-    def pick_pkg_key_file(self):
-        p = filedialog.askopenfilename(parent=self.settings_win, title="Choose the file that holds your package key",
-                                       filetypes=[("Key files", "*.txt *.key *.bin *.hex"), ("All files", "*.*")])
-        if p:
-            try:
-                if Path(p).stat().st_size > 4096:
-                    raise OSError("that file is too big to be a key file")
-                self.take_pkg_key(Path(p).read_bytes())
-            except OSError as e:
-                messagebox.showerror(APP_NAME, f"Couldn't read that file: {e}", parent=self.settings_win)
-
-    def take_switch_keys(self, data=None):
-        keys = parse_switch_keys(self.sw_keys_box.get("1.0", "end") if data is None else data)
-        if not keys or "header_key" not in keys:
-            messagebox.showerror(APP_NAME, "That doesn't look like a prod.keys file (it has no header_key line). Copy the whole file, or choose it with the button.",
-                                 parent=self.settings_win)
-            return
-        self.v["switch_keys"].set(switch_keys_text(keys))
-        self.sw_keys_box.delete("1.0", "end")
-        self.save_settings()
-
-    def pick_switch_keys_file(self):
-        p = filedialog.askopenfilename(parent=self.settings_win, title="Choose your prod.keys file",
-                                       filetypes=[("Key files", "*.keys *.txt"), ("All files", "*.*")])
-        if p:
-            try:
-                if Path(p).stat().st_size > 1 << 20:
-                    raise OSError("that file is too big to be a key file")
-                self.take_switch_keys(Path(p).read_bytes())
-            except OSError as e:
-                messagebox.showerror(APP_NAME, f"Couldn't read that file: {e}", parent=self.settings_win)
-
-    def pick_rpcs3(self):
-        p = filedialog.askopenfilename(parent=self.settings_win, title="Find RPCS3: choose rpcs3.exe",
-                                       filetypes=[("RPCS3", "rpcs3.exe"), ("All programs", "*.exe")])
-        if p:
-            if Path(p).name.lower() != "rpcs3.exe":
-                messagebox.showerror(APP_NAME, "That isn't rpcs3.exe. Pick rpcs3.exe from your RPCS3 folder.", parent=self.settings_win)
-                return
-            self.v["rpcs3"].set(p)
-            self.save_settings()
 
     def pick_base_pbp(self):
         p = filedialog.askopenfilename(title="Choose a working PlayStation 1 .pbp",
@@ -12843,10 +17899,19 @@ class App:
         if self.adding:
             self.notify("Files are still being added. Wait for the bar at the bottom to finish, then press Start.")
             return
-        if not CHDMAN:
-            self.notify("chdman was not found, so nothing can be converted. Set it in Settings, Output page.", error=True)
-            return
         todo = [j for j in (only if only is not None else self.jobs) if not j.status.startswith("Done")]
+        if not CHDMAN and todo:                              # only the items that use chdman wait for it; the others go ahead
+            need = [j for j in todo if self.needs_chdman(j)]
+            for j in need:
+                j.status, j.result = "Failed (setup needed)", "this needs chdman, which wasn't found (Settings, Output page; cli: --chdman)"
+                self.refresh_job(j)
+                if len(need) < len(todo):
+                    self.log(f"{j.path.name}: {j.result}", "err")
+            if len(need) == len(todo):
+                self.notify("chdman was not found, so these can't be converted (they make, read or pass through a CHD). "
+                            "Set it in Settings, Output page.", error=True)
+                return
+            todo = [j for j in todo if j not in need]
         if not todo:
             self.status.config(text="Nothing to do - add files first.")
             if not self.jobs:
@@ -12961,6 +18026,18 @@ class App:
     def out_stem(self, job, o):
         """The output file's name: the source's, or built from the game ID and title when Settings, Formats says so."""
         fmt = (o.get("name_format") or "%FILENAME%").strip()
+        if job.container == "ps4folder":              # shadPS4 pairs a game with its patch by these names, so no other naming applies
+            return ps4_zar_stem(job.ps4, job.home.name)
+        if job.container == "ps4pkg":                 # likewise for a package: a ZAR named as above, a folder as shadPS4's installer names it
+            return ps4_zar_stem(job.ps4, job.home.stem) if (job.target or "").startswith("zar") else ps4_pkg_folder_stem(job.ps4, job.home.stem)
+        if job.container in VITA_TARGETS:             # a Vita dump: named by its title ID and kind, as a PS4 folder is
+            return vita_stem(job.vita, job.home.stem)
+        if job.container in PSN_PKG_TARGETS:          # a PSP or Vita package: its file name is a code; named as a dump of it, or as pkg2zip names it
+            return psn_pkg_stem(job)
+        if job.container == "ps5folder":              # a PS5 folder or package: named as a PS4 one (a package's folder as SharpEmu's installer names it)
+            return ps4_zar_stem(job.ps5, job.home.name)
+        if job.container == "ps5pkg":
+            return ps4_zar_stem(job.ps5, job.home.stem) if (job.target or "").startswith("zar") else ps5_pkg_folder_stem(job.ps5, job.home.stem)
         stem = job.home.name if job.container in ("xfolder", "ps3folder", "psnfolder", "swfolder") else job.split_stem if job.container == "ps3parts" else job.home.stem
         if job.container == "god":                    # the package's file name is a code: the game's own name (and its disc number, when it has several) is what a person looks for
             g = job.god
@@ -13017,6 +18094,23 @@ class App:
             base.mkdir(parents=True, exist_ok=True)
         return base / (stem + ext)
 
+    @staticmethod
+    def direct_extract(job, t):
+        """Whether an extract item (not from a CHD) is written straight from its source, without a temporary CHD on the way."""
+        ext = job.path.suffix.lower()
+        return (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
+            (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
+            (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts", "psppkg")) or (t in ("nup", "nup_raw") and job.container == "nup") or t in ("cue_fix", "art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
+
+    def needs_chdman(self, job):
+        """Whether this item's conversion runs chdman: making, reading or checking a CHD, or passing through one. The others work without it."""
+        t = (job.target or "").partition("_d")[0]
+        if job.kind in ("verify", "recompress") or t in ("chd", "verify", "recompress") or job.path.suffix.lower() == ".chd":
+            return True
+        if job.container == "disc":                          # GameCube, Wii and Wii U discs: this program's own code
+            return False
+        return job.kind == "convert" or not self.direct_extract(job, t)
+
     def space_needs(self, job, o):
         """[(folder, bytes)] this job will occupy at its peak: the finished file plus any temporary files, which are
         always written next to it. The ECM check also unpacks to the Windows temp folder."""
@@ -13028,23 +18122,17 @@ class App:
         final = job.size if t == "recompress" else job.nds["cap"] if t == "nds_untrim" else int(raw * SPACE_RATIO.get(t, 1.0))
         extra = 0
         if job.container == "disc":
-            if t == "wbfs" and job.platform == "Wii" and o["wbfs_scrub"] and not WII_KEYS[0]:
-                extra = raw                                  # the scrubbed ISO Dolphin makes first
+            pass
         elif ext == ".chd":
             if t in ("cso", "cso2", "zso", "ecm", "pbp", "cdi", "vcd", "zar", "folder", "cue_fix") or (t == "iso" and job.disc == "CD"):
                 extra = raw                                  # extracted to a temporary folder first
         elif job.kind == "convert":
             extra = raw if job.container else 0              # PBP / CDI / images are unpacked first
         else:
-            direct = (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
-                     (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
-                     (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts")) or (t in ("nup", "nup_raw") and job.container == "nup") or t in ("cue_fix","art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
-            if not direct:                                   # through a temporary uncompressed CHD
+            if not self.direct_extract(job, t):                                   # through a temporary uncompressed CHD
                 extra = raw + (raw if job.container else 0)
         if o.get("psp_drop_update") and job.platform == "PSP" and ext == ".iso" and t in ("chd", "cso", "cso2", "zso"):
             extra += raw                                     # the temporary copy without the firmware update
-        if job.container == "ps3pkg":
-            extra = 300 * 1024 * 1024                        # the throwaway copy of RPCS3's program files, if they can't be linked
         out = self.output_path(job, o, SPACE_EXT.get(t, ".x"), make=False).parent
         needs = [(out, final + extra)]
         if t == "ecm" and o["verify_after"]:
@@ -13527,6 +18615,8 @@ class App:
             return self.do_ps3_to_iso(job, o)
         if t == "iso" and job.container == "ps3parts":
             return self.do_join_ps3(job, o)
+        if job.container in PSN_PKG_TARGETS:
+            return self.do_psn_pkg(job, o)
         if t == "zar":
             return self.do_to_zar(job, o)
         if t == "pkg" and job.container == "psnfolder":
@@ -14254,11 +19344,25 @@ class App:
             part.unlink(missing_ok=True)
 
     def xbox_source(self, job):
-        """(entries, read, close) for the files of an Xbox 360 job: a ZAR, a game folder or an XISO."""
+        """(entries, read, close) for the files of an Xbox 360 job (a ZAR, a game folder or an XISO), or of a PS4 game folder."""
         if job.container == "zar":
             return zar_source(job.path)
         if job.container == "xfolder":
             return folder_source(job.path)
+        if job.container == "ps4folder":
+            return ps3_folder_source(job.path, True)
+        if job.container == "ps4pkg":
+            return ps4_pkg_source(job.path)
+        if job.container == "ps3folder":
+            return ps3_folder_source(job.path, bool(getattr(self, "cur_opts", {}).get("ps3_update")))
+        if job.container in VITA_TARGETS:
+            return vita_job_source(job.path, job.container)
+        if job.container == "vitapkg":
+            return vita_pkg_source(job.psn, job.vita, job.licence[0])
+        if job.container == "ps5folder":
+            return ps3_folder_source(job.path, True)
+        if job.container == "ps5pkg":
+            return ps5_pkg_source(job.path)
         return iso_source(job.path)
 
     def verify_wanted(self):
@@ -14296,7 +19400,9 @@ class App:
         prog(1.0)
 
     def xbox_to_zar(self, job, dest, prog, iso=None):
-        """An Xbox 360 XISO (job's own, or the one just made from a CHD), or a game folder -> a ZAR at dest."""
+        """An Xbox 360 XISO (job's own, or the one just made from a CHD), or a game folder (Xbox 360, PS4, or a PS3 disc's) -> a ZAR at dest.
+        A folder's contents go at the archive's top, as they are: for a PS3 disc PS3_DISC.SFB and PS3_GAME, which RPCS3's ZAR support
+        (still only in test builds, PR 19437) looks for there."""
         verify = self.verify_wanted()
         stop = lambda: self.stop_flag  # noqa: E731
         if iso is not None or self.xbox_job_is_iso(job):
@@ -14322,7 +19428,7 @@ class App:
         prog(1.0)
 
     def xbox_job_is_iso(self, job):
-        return job.container not in ("zar", "xfolder")
+        return job.container not in ("zar", "xfolder", "ps4folder", "ps4pkg", "ps3folder", "vitazip", "vitafolder", "vitapkg", "ps5folder", "ps5pkg")
 
     def do_zar_to_iso(self, job, o):
         ext = ".xiso.iso" if job.target == "xiso" else ".iso"
@@ -14360,12 +19466,26 @@ class App:
             self.remove_sources(job, o)
 
     def do_to_zar(self, job, o):
-        """An Xbox 360 ISO or game folder -> a ZAR (what Xenia reads)."""
+        """An Xbox 360 ISO or game folder -> a ZAR (what Xenia reads); a PS4 game folder -> a ZAR (what shadPS4 0.17 reads)."""
         out, _, skip = self.handle_exists(job, self.output_path(job, o, ".zar"), o)
         if skip:
             return
         part = out.with_name(out.name + ".part")
-        self.post("log", f"\n{job.path.name}  [Xbox 360 → ZAR]", "info")
+        what = (f"PS4 {job.ps4['kind']} folder" if job.container == "ps4folder" else f"PS4 {job.ps4['kind']} package" if job.container == "ps4pkg"
+                else "PS3 game folder" if job.container == "ps3folder"
+                else f"PS5 {job.ps5['kind']} {'package' if job.container == 'ps5pkg' else 'folder'}" if job.container in ("ps5pkg", "ps5folder")
+                else f"PS Vita {job.vita['kind']} {'zip' if job.container == 'vitazip' else 'folder'}" if job.container in VITA_TARGETS
+                else f"PS Vita {job.vita['kind']} package" if job.container == "vitapkg" else "Xbox 360")
+        self.post("log", f"\n{job.path.name}  [{what} → ZAR]", "info")
+        if job.container == "ps3folder":
+            self.post("log", f"{job.path.name}: a PS3 ZAR is experimental. Only RPCS3 test builds read one (pull request 19437, not merged yet); "
+                             "released RPCS3 doesn't.", "warn")
+            if not o.get("ps3_update") and _child(job.path, "PS3_UPDATE") is not None:
+                self.post("log", f"{job.path.name}: the files in PS3_UPDATE (a system update that no emulator uses) are left out; the folder is kept, empty. "
+                                 "Settings, Formats can keep them.", "info")
+        if job.container in VITA_TARGETS or job.container == "vitapkg":
+            self.post("log", f"{job.path.name}: no PS Vita emulator or decompilation tool reads a ZAR yet. It keeps the dump's files as they are, "
+                             "and Game Format Converter Enhanced turns it back into the folder.", "info")
         try:
             self.xbox_to_zar(job, part, self.cso_progress(job, "Making ZAR"))
             os.replace(part, out)
@@ -14475,89 +19595,46 @@ class App:
         if o["delete_src"]:
             self.remove_sources(job, o)
 
-    def do_pkg_to_folder(self, job, o):
-        """PS3 packages (a game, then its updates) -> the game's folder. The packages are installed by the user's own RPCS3 into a throwaway
-        copy of its program files, and the finished game folder is moved out of that copy. The real RPCS3 and its library are not touched."""
-        exe = find_rpcs3(o.get("rpcs3", ""))
-        key = parse_hex_key(o.get("pkg_key", ""))
-        if not exe and not key:
-            job.status, job.result = "Failed (setup needed)", (("this needs your own RPCS3 or your own package key: Settings, Formats, PlayStation 3, "
-                                                                "and show it where rpcs3.exe is, or give it your key") if os.name == "nt" else
-                                                               ("this needs your own package key (RPCS3 can only be used from Windows): "
-                                                                "Settings, Formats, PlayStation 3, and give it your key"))
-            self.post("log", f"{job.path.name}: {job.result}", "err")
-            return
-        only_updates = all(i["patch"] for i in job.pkgs)
-        if only_updates:                                    # RPCS3 itself installs these without the game, so they are unpacked too
-            self.post("log", f"{job.path.name}: only updates were added, so the result holds just the files the updates carry, not the whole game. "
-                             "Add the game's own package as well to get the whole game.", "warn")
+    def do_psn_pkg(self, job, o):
+        """A PSP or PS Vita package, unpacked as pkg2zip does: a Vita game, patch or DLC -> its NoNpDrm folder (app/, patch/ or addcont/)
+        or a ZAR of the game's folder; a PSP or PS1 package -> its EBOOT.PBP folder (pspemu/PSP/GAME/ID). A Vita game or DLC whose licence
+        isn't found is skipped, with the reason in its row."""
+        t = (job.target or "").partition("_d")[0]
+        if job.container == "vitapkg":
+            why = vita_licence_missing(job)
+            if why:
+                job.status, job.result = "Skipped (licence missing)", why
+                self.post("log", f"{job.path.name}: skipped, {why}.", "warn")
+                return
+            if job.licence[1]:
+                self.post("log", f"{job.path.name}: licence for {job.vita['content_id']} from {job.licence[1]}.", "info")
+            if t == "zar":
+                return self.do_to_zar(job, o)
+        if t == "iso":
+            return self.do_psp_iso(job, o)
         out, skip = self.folder_target(job, o)
         if skip:
             return
-        if not exe:
-            return self.pkg_own_unpack(job, o, out, key)
-        work = out.parent / f".{out.name[:40]}.chdm_rpcs3"
-        shutil.rmtree(work, ignore_errors=True)
-        n = len(job.pkgs)
-        self.post("log", f"\n{job.path.name}  [PS3 package{'s' if n != 1 else ''} → game folder, installed by your RPCS3]", "info")
+        what = f"PS Vita {job.vita['kind']} package" if job.container == "vitapkg" else f"{job.psp.get('type', 'PSP')} package"
+        self.post("log", f"\n{job.path.name}  [{what} → folder, as pkg2zip unpacks it, opened with your own keys]", "info")
         ok = False
         try:
-            wexe = rpcs3_workdir(exe, work)
-            seen = []
-            for k, info in enumerate(job.pkgs):
-                log = work / "log" / "RPCS3.log"
-                log.unlink(missing_ok=True)
-                cmd = [str(wexe), "--allow-any-location", "--headless", "--installpkg", str(info["path"])]
-                self.post("log", f"Installing {k + 1} of {n}: {info['path'].name}" + ("  (update)" if info["patch"] else "  (DLC)" if info["dlc"] else ""), "info")
-                si = None
-                if os.name == "nt":                         # RPCS3 crashes at start-up with no console at all, so it gets one that is hidden
-                    si = subprocess.STARTUPINFO()
-                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                    si.wShowWindow = 0
-                proc = subprocess.Popen(cmd, cwd=str(work), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                                        **({"startupinfo": si} if si else {}))
-                self.proc, last, t0 = proc, -1, time.time()
-                while proc.poll() is None:
-                    time.sleep(0.2)
-                    if self.stop_flag:
-                        proc.kill()
-                        raise UnpackError("stopped")
-                    if time.time() - t0 > 3 * 3600:
-                        proc.kill()
-                        raise UnpackError("RPCS3 took far too long to install this package, so it was stopped")
-                    try:
-                        made = log.read_bytes().count(b"PKG: Created file") if log.exists() else 0
-                    except OSError:
-                        made = 0
-                    pct = min(99, int(100 * made / max(1, info["files"])))
-                    if pct != last:
-                        last = pct
-                        job.status = f"Installing {k + 1}/{n} {pct}%" if n > 1 else f"Installing {pct}%"
-                        self.post("job", job)
-                        self.post("progress", (k * 100 + pct) / n)
-                text = log.read_bytes().decode("utf-8", "replace") if log.exists() else ""
-                m = re.search(r"Successfully installed .*?\(title_id=(\w+)", text)
-                if not m:
-                    self.post("log", f"RPCS3 exited with code {proc.returncode}. The end of its own log:" if text else
-                                     f"RPCS3 exited with code {proc.returncode} and wrote no log.", "warn")
-                    for ln in text.splitlines()[-6:]:
-                        self.post("log", "  " + ln[:200], "info")
-                    why = re.findall(r"^·[EF] .*$", text, re.M)
-                    detail = (why[-1].split("}", 1)[-1].strip() if why else "")[:160]
-                    raise UnpackError("your RPCS3 could not install " + info["path"].name + (f": {detail}" if detail else
-                                      ". (Is this RPCS3 recent enough, and is the package complete?)"))
-                seen.append(m.group(1))
-            games = work / "dev_hdd0" / "game"
-            ids = sorted(d.name for d in games.iterdir() if d.is_dir() and d.name.replace("＄", "$") != "$locks" and d.name != "TEST12345")
-            if not ids:
-                raise UnpackError("RPCS3 said it installed the package, but no game folder appeared")
-            if len(ids) == 1:
-                os.replace(games / ids[0], out)
-            else:                                           # the packages put files in more than one place: each gets a folder of its own
-                out.mkdir(parents=True)
-                for x in ids:
-                    os.replace(games / x, out / x)
+            out.mkdir(parents=True, exist_ok=True)
+            if job.container == "vitapkg":
+                ents, read, close = vita_pkg_source(job.psn, job.vita, job.licence[0], job.vita["prefix"])
+            else:
+                ents, read, close = psp_folder_source(job.psn, job.psp)
+            try:
+                self.unpack_entries(job, ents, read, out, self.cso_progress(job, "Unpacking"), "utf-8", lambda r: ps3_folder_source(r, True))
+            finally:
+                close()
             ok = True
+        except PsnKeyNeeded as e:
+            job.status, job.result = "Failed (setup needed)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+        except PkgKeyError as e:
+            job.status, job.result = "Failed (wrong key)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
         except UnpackError as e:
             if self.stop_flag:
                 job.status = "Stopped"
@@ -14568,14 +19645,75 @@ class App:
             job.status, job.result = "Failed (disk)", str(e)
             self.post("log", f"{job.path.name}: {e}", "err")
         finally:
-            shutil.rmtree(work, ignore_errors=True)
             if not ok:
                 shutil.rmtree(out, ignore_errors=True)
         if ok:
-            job.note = "; ".join(x for x in (f"{n} packages merged" if n > 1 else "", "updates only: not the whole game" if only_updates else "") if x)
             self.folder_finish(job, out)
-            self.post("log", "The package sources were kept (a package has no checksum to prove the copy against). No licence (RAP) is needed to unpack; "
-                             "keep yours for playing.", "info")
+            if job.container == "vitapkg":
+                self.post("log", "The files stay encrypted as in the package (the NoNpDrm layout pkg2zip writes): NoNpDrm on a Vita, or Vita3K, runs "
+                                 "them with sce_sys/package/work.bin" + (" (a patch needs none)." if job.vita["kind"] == "patch" else "."), "info")
+            if o["delete_src"]:
+                self.remove_sources(job, o)
+
+    def do_psp_iso(self, job, o):
+        """A PSP game's package -> the game image inside its EBOOT.PBP, as pkg2zip makes it (with the PSP's own keys, from the user's PPSSPP)."""
+        keys = {k: stored_key(k) for k in PSP_ISO_KEYS}
+        if not all(keys.values()):
+            job.status, job.result = "Failed (setup needed)", ("making an ISO of a PSP game needs the PSP's own keys: Console setup, PSP packages, and "
+                                                               "choose your PPSSPP (the EBOOT.PBP folder needs none of them)")
+            self.post("log", f"{job.path.name}: {job.result}", "err")
+            return
+        out, _, skip = self.handle_exists(job, self.output_path(job, o, ".iso"), o)
+        if skip:
+            return
+        part = out.with_name(out.name + ".part")
+        self.post("log", f"\n{job.path.name}  [{job.psp.get('type', 'PSP')} package → ISO, as pkg2zip makes it, opened with your own keys]", "info")
+        try:
+            with open(part, "wb") as g:
+                psp_iso_write(job.psn, keys, g, self.cso_progress(job, "Making ISO"), lambda: self.stop_flag)
+            with open(part, "rb") as g:
+                g.seek(16 * 2048 + 1)
+                if g.read(5) != b"CD001":
+                    raise UnpackError("the game image came out without a disc header (CD001); it was discarded")
+            os.replace(part, out)
+        except (PsnKeyNeeded, PkgKeyError) as e:
+            job.status, job.result = "Failed (setup needed)" if isinstance(e, PsnKeyNeeded) else "Failed (wrong key)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        except UnpackError as e:
+            if self.stop_flag:
+                job.status = "Stopped"
+            else:
+                job.status, job.result = "Failed (can't unpack)", str(e)
+                self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        except OSError as e:
+            job.status, job.result = "Failed (disk)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        finally:
+            part.unlink(missing_ok=True)
+        job.out_path, job.out_size = out, out.stat().st_size
+        job.status, job.result = "Done", f"→ {out.name}"
+        self.post("log", f"OK  {out}  ({fmt_size(job.size)} → {fmt_size(job.out_size)})", "ok")
+        if o["delete_src"]:
+            self.remove_sources(job, o)
+
+    def do_pkg_to_folder(self, job, o):
+        """PS3 packages (a game, then its updates) -> the game's folder, opened with the package key from the key store."""
+        key = pkg_key_for(o)
+        if not key:
+            job.status, job.result = "Failed (setup needed)", "this needs the PS3 package key: Console setup, PS3 packages, and choose your RPCS3"
+            self.post("log", f"{job.path.name}: {job.result}", "err")
+            return
+        only_updates = all(i["patch"] for i in job.pkgs)
+        if only_updates:                                    # unpacked too: the result holds just what the updates carry
+            self.post("log", f"{job.path.name}: only updates were added, so the result holds just the files the updates carry, not the whole game. "
+                             "Add the game's own package as well to get the whole game.", "warn")
+        out, skip = self.folder_target(job, o)
+        if skip:
+            return
+        return self.pkg_own_unpack(job, o, out, key)
 
     def pkg_own_unpack(self, job, o, out, key):
         """The packages (game, then its updates) -> the game folder, opened by this program with the user's own key."""
@@ -14635,9 +19773,9 @@ class App:
 
     def do_folder_to_pkg(self, job, o):
         """A PSN game folder -> a package that RPCS3 installs, sealed with the user's own key."""
-        key = parse_hex_key(o.get("pkg_key", ""))
+        key = pkg_key_for(o)
         if not key:
-            job.status, job.result = "Failed (setup needed)", "making a package needs your own package key (Settings, Formats, PlayStation 3: give it your key)"
+            job.status, job.result = "Failed (setup needed)", "making a package needs the PS3 package key (Console setup, PS3 packages: choose your RPCS3)"
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         out, _, skip = self.handle_exists(job, self.output_path(job, o, ".pkg"), o)
@@ -14702,8 +19840,8 @@ class App:
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         if any(i["ticketed"] for i in infos) and not keys:
-            job.status, job.result = "Failed (setup needed)", ("this game needs your own keys to be converted: Settings, Formats, Nintendo Switch, "
-                                                               "and choose your prod.keys file or paste it in")
+            job.status, job.result = "Failed (setup needed)", ("this game needs your own keys to be converted: Console setup, Switch, "
+                                                               "and choose your prod.keys file")
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         out, _, skip = self.handle_exists(job, self.output_path(job, o, ".xci"), o)
@@ -14754,7 +19892,7 @@ class App:
         try:
             if len(job.nsps) > 1 and any(t["kind"] == "" for i in job.nsps for t in i["titles"]):
                 raise UnpackError("to put several files together, Game Format Converter Enhanced has to tell the game, its updates and its extra content apart, and that needs your own keys "
-                                  "(Settings, Formats, Nintendo Switch)")
+                                  "(Console setup, Switch)")
             for i, t in sw_select(job.nsps)[1]:
                 self.post("log", f"{i['path'].name}: the {t['kind'] or 'title'} version {t['version']} was left out, because a newer one is in the list.", "info")
             files = sw_nsp_files(job.nsps)
@@ -14784,8 +19922,8 @@ class App:
         user's own keys, then packed. Experimental."""
         keys = parse_switch_keys(o.get("switch_keys", ""))
         if not keys:
-            job.status, job.result = "Failed (setup needed)", ("a NUP holds a game's decrypted files, so this needs your own keys: Settings, Formats, "
-                                                               "Nintendo Switch, and choose your prod.keys file or paste it in")
+            job.status, job.result = "Failed (setup needed)", ("a NUP holds a game's decrypted files, so this needs your own keys: Console setup, "
+                                                               "Switch, and choose your prod.keys file")
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         infos = job.nsps
@@ -14852,8 +19990,8 @@ class App:
         (PrimeRecomp, for one, only takes this). Extra content goes to dlc/<id>/<n>/ beside base/. Uses the user's own keys."""
         keys = parse_switch_keys(o.get("switch_keys", ""))
         if not keys:
-            job.status, job.result = "Failed (setup needed)", ("a Switch game's files are encrypted, so unpacking them needs your own keys: Settings, Formats, "
-                                                               "Nintendo Switch, and choose your prod.keys file or paste it in")
+            job.status, job.result = "Failed (setup needed)", ("a Switch game's files are encrypted, so unpacking them needs your own keys: Console setup, "
+                                                               "Switch, and choose your prod.keys file")
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         infos = job.nsps
@@ -14976,8 +20114,8 @@ class App:
                 nup_verify_plan(part, plan, lambda x: prog(0.5 + x * 0.5), stop)
             os.replace(part, out)
         except SwitchKeyError as e:
-            job.status, job.result = "Failed (setup needed)", (f"{e}. Extra content that is still encrypted needs your own keys: Settings, Formats, "
-                                                              "Nintendo Switch (a decrypted package needs none)")
+            job.status, job.result = "Failed (setup needed)", (f"{e}. Extra content that is still encrypted needs your own keys: Console setup, "
+                                                              "Switch (a decrypted package needs none)")
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         except (UnpackError, ValueError) as e:
@@ -15037,7 +20175,7 @@ class App:
         """A Switch XCI or NSP that holds several titles -> a folder with one NSP for the game, one for the update and one for each extra content."""
         if any(t["kind"] == "" for i in job.nsps for t in i["titles"]):
             job.status, job.result = "Failed (setup needed)", ("to tell the game, its update and its extra content apart, this needs your own keys: "
-                                                               "Settings, Formats, Nintendo Switch")
+                                                               "Console setup, Switch")
             self.post("log", f"{job.path.name}: {job.result}", "err")
             return
         out, skip = self.folder_target(job, o)
@@ -15171,6 +20309,15 @@ class App:
         """The files of a disc image (or a ZAR) -> a game folder: Xbox 360, PlayStation 3, or any other plain ISO 9660 disc."""
         if iso is None and job.container in ("zar", "xfolder"):
             return self.xbox_to_folder(job, dest, prog)
+        if iso is None and job.container in ("pszar", "ps4pkg", "vitazip", "ps5pkg"):     # a PS4, PS3, PS5 or PS Vita ZAR, a PS4 or PS5 package, or a Vita dump's zip: names are UTF-8
+            ents, read, close = (zar_source(job.path) if job.container == "pszar" else ps4_pkg_source(job.path) if job.container == "ps4pkg"
+                                 else ps5_pkg_source(job.path) if job.container == "ps5pkg" else vita_job_source(job.path, job.container))
+            try:
+                self.unpack_entries(job, ents, read, dest, prog, "utf-8", lambda r: ps3_folder_source(r, True))
+            finally:
+                close()
+            prog(1.0)
+            return
         path = iso or (job.src_files if job.container == "ps3parts" else job.path)
         if ps3_iso_kind(path) is not None:
             return self.ps3_to_folder(job, dest, prog, path)
@@ -15406,45 +20553,36 @@ class App:
             shutil.rmtree(tmp, ignore_errors=True)
             out.with_name(out.name + ".part").unlink(missing_ok=True)
 
-    # ---- Wii keys and Dolphin
-    def refresh_wii(self):
-        RPCS3[0] = find_rpcs3(self.v["rpcs3"].get().strip())
-        PKG_KEY[0] = parse_hex_key(self.v["pkg_key"].get())
+    # ---- keys
+    def refresh_keys(self):
+        """Read the keys again (key store, keys folder, the Switch keys in the settings) and update what the list offers."""
+        apply_stored_keys()
         SWITCH_KEYS[0] = parse_switch_keys(self.v["switch_keys"].get())
-        if hasattr(self, "sw_status"):
-            k = SWITCH_KEYS[0]
-            self.sw_status.config(text=(f"✓ Keys are set ({len(k)} kept). They open games made for Switch firmware up to {sw_fw(sw_level(k))}." +
-                                        ("" if "header_key" in k else " The header_key line is missing, so they can't be used.")) if k
-                                  else "Keys: not set. Games without a ticket convert without them.")
-        if hasattr(self, "rpcs3_status"):
-            if os.name != "nt":
-                self.rpcs3_status.config(text=("✓ A package key is set." if PKG_KEY[0] else "Package key: not set. Without it, .pkg packages can be added but not unpacked."))
-            else:
-                self.rpcs3_status.config(text=(f"✓ RPCS3 found: {RPCS3[0]}" if RPCS3[0] else "RPCS3: not set yet.") + "   " +
-                                         ("✓ A package key is set." if PKG_KEY[0] else "Package key: not set.") +
-                                         ("" if RPCS3[0] or PKG_KEY[0] else "  Without either, .pkg packages can be added but not unpacked."))
-        load_wii_keys(self.v["wii_common_key"].get(), self.v["wii_korean_key"].get())
-        WII_TOOL[0] = find_dolphintool(self.v["dolphintool"].get().strip())
+        VITA_LICENCES[0] = self.v["vita_licences"].get().strip()
         WII_SCRUB[0] = bool(self.v["wbfs_scrub"].get())
-        if hasattr(self, "wii_status"):
-            self.wii_status.config(text=self.wii_status_text())
         for j in getattr(self, "jobs", []):
             if j.container == "disc" and not j.status.startswith("Done") and j.target not in [k for k, _ in j.available_targets()]:
                 j.set_target(j.default_target())
         if hasattr(self, "tree"):
             self.update_action_labels()
 
-    def wii_status_text(self):
-        if not (WII_KEYS[0] or WII_TOOL[0]):
-            return "Not set up yet: needs Dolphin, or your Wii key (use the Wii setup button)"
-        return "Ready: " + " and ".join(x for x in ("Dolphin found" if WII_TOOL[0] else "", "Wii key found" if WII_KEYS[0] else "") if x)
-
-    def open_keys_folder(self):
-        ensure_keys_dir()
-        try:
-            os.startfile(KEYS_DIR)
-        except OSError as e:
-            messagebox.showerror(APP_NAME, f"Couldn't open {KEYS_DIR}: {e}")
+    def migrate_folders(self, folders):
+        """Once, after an update: the keys from the Dolphin and RPCS3 folders the old settings pointed to (searched in the background)."""
+        def work():
+            for f in folders:
+                try:
+                    found = harvest_and_save(f)
+                    info = {**{k: v[1] for k, v in KEY_INFO.items()}, **{k: v[1] for k, v in RSA_KEY_INFO.items()}}
+                    if found:
+                        self.post("log", f"Keys taken from {f}, which your earlier settings pointed to (Console setup has them now): "
+                                         + ", ".join(info[k] for k in sorted(found)) + ".", "info")
+                except Exception as e:  # noqa: BLE001  (a folder that can't be read is only mentioned; Console setup can still do it)
+                    self.post("log", f"Keys from {f} (your earlier settings): {e}", "warn")
+            self.post("keys")
+        if self.silent:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True).start()
 
     def themed_dialog(self, title):
         w = tk.Toplevel(self.root)
@@ -15462,151 +20600,6 @@ class App:
         y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - w.winfo_reqheight()) // 3)
         w.geometry(f"+{x}+{y}")
 
-    def show_wii_setup(self):
-        """One window for everything Wii: show where Dolphin is, or give your key (pick the file, or paste it)."""
-        old = getattr(self, "wii_win", None)
-        try:
-            if old is not None and old.winfo_exists():
-                old.lift()
-                return
-        except tk.TclError:
-            pass
-        w, fr = self.themed_dialog("Wii setup")
-        self.wii_win = w
-        ttk.Label(fr, justify="left", wraplength=470, font=("Segoe UI Semibold", 10),
-                  text="To turn a Wii disc into RVZ, WIA or WBFS, Game Format Converter Enhanced needs ONE of these two things:").grid(
-            row=0, column=0, sticky="w")
-        o1 = ttk.LabelFrame(fr, text=" Option 1: Dolphin (the easy way) ", padding=10)
-        o1.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-        ttk.Label(o1, justify="left", wraplength=450, text="If Dolphin is on this PC, just show Game Format Converter Enhanced where it is. "
-                  "That is all it needs; no key is required.").grid(row=0, column=0, columnspan=2, sticky="w")
-        d_stat = ttk.Label(o1, text="", wraplength=300, justify="left")
-        d_stat.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=(8, 0))
-        o2 = ttk.LabelFrame(fr, text=" Option 2: your own Wii key ", padding=10)
-        o2.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-        ttk.Label(o2, justify="left", wraplength=450, text="Choose the file that holds your key, or paste the key "
-                  "(32 letters and numbers). Game Format Converter Enhanced contains no keys and never downloads them.").grid(row=0, column=0, columnspan=3, sticky="w")
-        k_stat = ttk.Label(o2, text="", wraplength=300, justify="left")
-        k_stat.grid(row=1, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=(8, 0))
-        pasted = tk.StringVar()
-        ttk.Label(o2, text="Or paste the key here:").grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
-        ttk.Entry(o2, textvariable=pasted, width=38).grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        ttk.Label(fr, justify="left", wraplength=470, style="Muted.TLabel", text="Without either, a Wii disc can still become an ISO, "
-                  "GCZ or CISO. GameCube and Wii U discs and every other format never need any of this.").grid(
-            row=3, column=0, sticky="w", pady=(10, 0))
-
-        def refresh():
-            d_stat.config(text=f"✓ Found: {WII_TOOL[0]}" if WII_TOOL[0] else "Not set yet")
-            k_stat.config(text="✓ A key is set" if WII_KEYS[0] else "Not set yet")
-            self.wii_status.config(text=self.wii_status_text())
-
-        def find_dolphin():
-            nt = os.name == "nt"
-            p = filedialog.askopenfilename(parent=w, title="Find Dolphin: choose Dolphin.exe (or DolphinTool.exe)" if nt else "Find Dolphin: choose dolphin-tool (or dolphin-emu)",
-                                           filetypes=[("Dolphin", "Dolphin.exe DolphinTool.exe"), ("All programs", "*.exe")] if nt else [("All files", "*")])
-            if not p:
-                return
-            p = dolphin_tool_beside(p)
-            if p is None:
-                messagebox.showerror(APP_NAME, ("That isn't Dolphin, or this Dolphin has no DolphinTool.exe next to it. "
-                                                "Pick Dolphin.exe from the Dolphin folder (a recent Dolphin download).") if nt else
-                                     ("That isn't Dolphin's dolphin-tool, or there is none next to it. Pick the file called dolphin-tool "
-                                      "(Debian and Ubuntu keep it in /usr/games), or dolphin-emu if dolphin-tool is in the same folder. "
-                                      "A Flatpak or AppImage Dolphin can't be used this way; give your own Wii key instead."), parent=w)
-                return
-            self.v["dolphintool"].set(str(p))
-            self.save_settings()
-            refresh()
-
-        def take_key(data, name=""):
-            keys = parse_wii_keys(data, name)
-            if not keys[0] and not keys[1]:
-                messagebox.showerror(APP_NAME, "No key found there. A key is 32 letters and numbers (0-9 and a-f).", parent=w)
-                return
-            if keys[0]:
-                self.v["wii_common_key"].set(keys[0].hex())
-            if keys[1]:
-                self.v["wii_korean_key"].set(keys[1].hex())
-            self.save_settings()
-            pasted.set("")
-            refresh()
-
-        def choose_key():
-            p = filedialog.askopenfilename(parent=w, title="Choose the file that holds your Wii key",
-                                           filetypes=[("Key files", "*.txt *.key *.bin *.hex"), ("All files", "*.*")])
-            if not p:
-                return
-            try:
-                if Path(p).stat().st_size > 4096:
-                    raise OSError("that file is too big to be a key file")
-                take_key(Path(p).read_bytes(), Path(p).name)
-            except OSError as e:
-                messagebox.showerror(APP_NAME, f"Couldn't read that file: {e}", parent=w)
-
-        ttk.Button(o1, text="Find Dolphin…", style="Accent.TButton", command=find_dolphin).grid(row=1, column=0, sticky="w", pady=(8, 0))
-        ttk.Button(o2, text="Choose key file…", style="Accent.TButton", command=choose_key).grid(row=1, column=0, sticky="w", pady=(8, 0))
-        ttk.Button(o2, text="Use this key", command=lambda: take_key(pasted.get().strip().encode("ascii", "ignore"))).grid(
-            row=3, column=2, padx=(8, 0), pady=(4, 0))
-        bf = ttk.Frame(fr)
-        bf.grid(row=4, column=0, sticky="e", pady=(14, 0))
-        ttk.Button(bf, text="Open the keys folder", command=self.open_keys_folder).pack(side="left", padx=(0, 16))
-        ttk.Button(bf, text="Done", command=w.destroy).pack(side="left")
-        refresh()
-        self.place_dialog(w)
-
-    def wii_warning(self):
-        """At start: say that Wii to RVZ/WIA/WBFS is switched off until Dolphin or a key is set up."""
-        if WII_KEYS[0] or WII_TOOL[0] or self.v["wii_warn_off"].get():
-            return
-        w, fr = self.themed_dialog("Wii keys needed")
-        ttk.Label(fr, justify="left", wraplength=430, text=(
-            "Turning a Wii disc into RVZ, WIA or WBFS needs Dolphin on this PC, or your own Wii key. Neither was found, "
-            "so those conversions are switched off for now.\n\n"
-            "Everything else works without it: GameCube and Wii U discs and every other format, and Wii discs can still "
-            "become ISO, GCZ or CISO.\n\nSet it up now? It takes a moment: just show it where Dolphin is, or give it your key.")
-                  ).grid(row=0, column=0, columnspan=2, sticky="w")
-        dont = tk.BooleanVar(value=False)
-        ttk.Checkbutton(fr, text="Don't show this again", variable=dont).grid(row=1, column=0, sticky="w", pady=(14, 0))
-
-        def close(setup):
-            if dont.get():
-                self.v["wii_warn_off"].set(True)
-                self.save_settings()
-            w.destroy()
-            if setup:
-                self.show_wii_setup()
-        bf = ttk.Frame(fr)
-        bf.grid(row=1, column=1, sticky="e", pady=(14, 0))
-        ttk.Button(bf, text="Not now", command=lambda: close(False)).pack(side="left", padx=4)
-        ttk.Button(bf, text="Set up…", style="Accent.TButton", command=lambda: close(True)).pack(side="left")
-        w.protocol("WM_DELETE_WINDOW", lambda: close(False))
-        self.place_dialog(w)
-
-    def dolphin_convert(self, job, o, t, part, method, scrub=False):
-        """Wii disc -> RVZ/WIA (or a scrubbed ISO) with the user's own DolphinTool.exe, used when there is no Wii key. True on success."""
-        tool = find_dolphintool(o.get("dolphintool", ""))
-        if not tool:
-            job.status, job.result = "Failed (setup needed)", "this needs Dolphin or your Wii key (Settings, Formats, Set up…)"
-            self.post("log", f"{job.path.name}: {job.result}", "err")
-            return False
-        udir = Path(tempfile.mkdtemp(prefix="chdm_dolphin_"))
-        try:
-            cmd = [tool, "convert", "-i", str(job.path), "-o", str(part), "-f", t, "-u", str(udir)]
-            if t == "iso":
-                cmd += ["-s"] if scrub else []
-            else:
-                name = {v: k for k, v in self.RVZ_METHODS.items()}[method]
-                cmd += ["-b", str(o["rvz_chunk"] if t == "rvz" else 0x200000), "-c", name, "-l", str(o["rvz_level"])]
-            self.post("log", "No Wii key, so Dolphin's own tool does the work:", "info")
-            self.post("log", "$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd), "cmd")
-            rc = self.run_proc(cmd, job, "Converting with Dolphin")
-        finally:
-            shutil.rmtree(udir, ignore_errors=True)
-        if self.stop_flag or rc != 0 or not part.exists():
-            job.status = "Stopped" if self.stop_flag else f"Failed (code {rc})"
-            return False
-        return True
-
     # ---- GameCube / Wii discs (Dolphin's formats)
     DISC_EXT = {"iso": ".iso", "rvz": ".rvz", "wia": ".wia", "gcz": ".gcz", "ciso": ".ciso", "wbfs": ".wbfs", "wud": ".wud",
                 "wux": ".wux"}
@@ -15623,7 +20616,11 @@ class App:
         self.post("log", f"\n{job.path.name}  [{job.platform}: {fmt} → {t.upper()}]", "info")
         prog = self.cso_progress(job, "Converting")
         stop = lambda: self.stop_flag  # noqa: E731
-        src = vsrc = tmpiso = None
+        src = None
+        if job.platform == "Wii" and not WII_KEYS[0] and (t in ("rvz", "wia") or (t == "wbfs" and o["wbfs_scrub"])):
+            job.status, job.result = "Failed (setup needed)", "this needs the Wii key: Console setup, Wii, and choose your Dolphin"
+            self.post("log", f"{job.path.name}: {job.result}", "err")
+            return
         try:
             src = open_disc(job.path)
             if t in ("iso", "wud"):
@@ -15634,25 +20631,15 @@ class App:
                 write_gcz(src, part, prog, stop)
             elif t == "ciso":
                 write_ciso(src, part, prog, stop)
-            elif t == "wbfs" and job.platform == "Wii" and o["wbfs_scrub"] and not WII_KEYS[0]:
-                tmpiso = out.with_name(f".{out.stem[:40]}.chdm_scrub.iso")
-                if not self.dolphin_convert(job, o, "iso", tmpiso, 0, scrub=True):
-                    return
-                vsrc = open_disc(tmpiso)
-                write_wbfs(vsrc, part, prog, stop, scrub=False)
             elif t == "wbfs":
                 write_wbfs(src, part, prog, stop, scrub=bool(o["wbfs_scrub"]))
             else:
                 method = self.RVZ_METHODS.get(str(o["rvz_method"]).lower(), 5)
                 if t == "wia" and method == 5:
                     self.post("log", "WIA can't use zstd; using LZMA2 instead.", "info")
-                if job.platform == "Wii" and not WII_KEYS[0]:
-                    if not self.dolphin_convert(job, o, t, part, method):
-                        return
-                else:
-                    write_rvz(src, part, prog, stop, rvz=t == "rvz", method=method, level=o["rvz_level"], chunk=o["rvz_chunk"])
+                write_rvz(src, part, prog, stop, rvz=t == "rvz", method=method, level=o["rvz_level"], chunk=o["rvz_chunk"])
             if o["verify_after"] and t not in ("iso", "wud"):
-                if not verify_disc_file(part, vsrc or src, t, self.cso_progress(job, "Verifying"), stop):
+                if not verify_disc_file(part, src, t, self.cso_progress(job, "Verifying"), stop):
                     job.status, job.result = "Verify failed", "the finished file didn't match the disc it was made from; it was discarded."
                     self.post("log", f"{job.path.name}: {job.result}", "err")
                     return
@@ -15661,7 +20648,7 @@ class App:
             if self.stop_flag:
                 job.status = "Stopped"
             else:
-                job.status, job.result = "Failed (can't convert)", str(e)
+                job.status, job.result = "Failed (setup needed)" if isinstance(e, KeyNeeded) else "Failed (can't convert)", str(e)
                 self.post("log", f"{job.path.name}: {e}", "err")
             return
         except (OSError, struct.error, zlib.error, lzma.LZMAError) as e:
@@ -15669,12 +20656,9 @@ class App:
             self.post("log", f"{job.path.name}: {e}", "err")
             return
         finally:
-            for d in (src, vsrc):
-                if d:
-                    d.close()
-            for f in (part, tmpiso):
-                if f:
-                    f.unlink(missing_ok=True)
+            if src:
+                src.close()
+            part.unlink(missing_ok=True)
         job.out_size = out.stat().st_size
         job.status, job.result = "Done", f"→ {out.name}"
         self.post("log", f"OK  {out}  ({fmt_size(job.size)} → {fmt_size(job.out_size)})", "ok")
@@ -16742,6 +21726,9 @@ class App:
                         self.echo(ev[1], "label")
                 elif kind == "info":
                     self.show_info(ev[1], ev[2])
+                elif kind == "keys":
+                    self.refresh_keys()
+                    self.render_setup_rows()
                 elif kind == "upd_info":
                     self.on_update_info(ev[1], ev[2], ev[3])
                 elif kind == "upd_progress":
@@ -16825,6 +21812,7 @@ examples:
   Game Format Converter Enhanced cli game.chd --to pbp --level 9 -o D:\\psp
   Game Format Converter Enhanced cli D:\\roms --to chd --exists overwrite --log convert.txt
   Game Format Converter Enhanced cli game.chd game2.iso --list
+  Game Format Converter Enhanced cli --setup D:\\Downloads\\dolphin-2509-x64.7z    (Console setup: the keys, taken once)
 
 targets (--list shows which ones a given file can become):
 """ + "\n".join(f"  {k:<11}{v}" for k, v in TARGET_LABELS.items()) + """
@@ -16876,11 +21864,12 @@ def cli_main(argv):
     ap.add_argument("--hunk", metavar="BYTES", help="CHD hunk size")
     ap.add_argument("--threads", type=int, default=0, metavar="N", help="CHD processors (default: all)")
     ap.add_argument("--level", type=int, choices=range(10), metavar="0-9", help="PBP compression (default 6)")
-    ap.add_argument("--wii-key", metavar="HEX", help="your Wii common key (32 hex characters); or put it in the keys folder")
-    ap.add_argument("--rpcs3", metavar="EXE", help="your rpcs3.exe, used to unpack PS3 .pkg packages")
-    ap.add_argument("--pkg-key", metavar="HEX", help="your own PS3 package key (32 hex characters), used to unpack .pkg packages when there is no RPCS3")
     ap.add_argument("--switch-keys", metavar="FILE", help="your own prod.keys, used to turn Switch NSP files that have tickets into XCI, and to unpack Switch games (NUP, game folder)")
-    ap.add_argument("--dolphintool", metavar="EXE", help="your DolphinTool.exe, used for Wii RVZ/WIA when there is no key")
+    ap.add_argument("--licences", metavar="PATH", help="PS Vita packages: a licence list (a NoPayStation .tsv, a text file of zRIFs, or a folder "
+                    "of work.bin/.rif files) to look in, besides the licences next to each package (default: the one chosen in Console setup)")
+    ap.add_argument("--setup", "--keys-from", dest="keys_from", metavar="PATH", action="append",
+                    help="Console setup: take the keys from your own emulator release (Dolphin, RPCS3, Vita3K, PPSSPP, shadPS4 0.7.0 or older; its folder, "
+                         "program file, .zip, .7z, AppImage or .dmg) and keep them in the keys folder; nothing is run (can be given more than once)")
     ap.add_argument("--rvz-method", choices=("zstd", "lzma", "lzma2", "bzip2", "none"), help="RVZ/WIA compression (default zstd)")
     ap.add_argument("--rvz-level", type=int, choices=range(1, 10), metavar="1-9", help="RVZ/WIA compression level (default 5)")
     ap.add_argument("--rvz-block", type=int, metavar="KIB", help="RVZ block size in KiB, 32 to 2048 (default 128)")
@@ -16896,7 +21885,28 @@ def cli_main(argv):
     ap.add_argument("--log", metavar="FILE", help="also write the full log to this file")
     ap.add_argument("-v", "--verbose", action="store_true", help="show the full log, including chdman's output")
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VER}")
+    gone = {"--dolphintool": "Dolphin is no longer run: its keys are taken from it once with --setup <your Dolphin's folder, program or download>",
+            "--rpcs3": "RPCS3 is no longer run: its keys are taken from it once with --setup <your RPCS3's folder, program or download>",
+            "--wii-key": "keys are no longer given by hand: take them from your own Dolphin once with --setup <its folder, program or download>",
+            "--pkg-key": "keys are no longer given by hand: take them from your own RPCS3 once with --setup <its folder, program or download>"}
+    for arg in argv:
+        flag = arg.split("=", 1)[0]
+        if flag in gone:
+            print(f"{flag} was removed: {gone[flag]}.")
+            return 2
     a = ap.parse_args(argv)
+    for src in a.keys_from or []:                          # keys from the user's own emulator: found, checked, kept; the emulator is never run
+        try:
+            t0 = time.time()
+            found = harvest_and_save(src)
+        except (UnpackError, OSError, subprocess.SubprocessError) as e:
+            print(f"Keys from {src}: {e}")
+            return 1
+        names = {**{k: v[1] for k, v in KEY_INFO.items()}, **{k: v[1] for k, v in RSA_KEY_INFO.items()}}
+        print(f"Keys from {src}: " + (", ".join(names[k] for k in sorted(found)) + f" (checked and kept, {time.time() - t0:.1f} s)" if found
+                                      else "no known keys were found in it"))
+    if a.keys_from and not a.inputs:
+        return 0
     if not a.inputs:
         ap.print_usage()
         print("nothing to do: give at least one file, folder or archive (or --help)")
@@ -16925,7 +21935,7 @@ def cli_main(argv):
     code = 1
     try:
         for k, d in DEFAULTS.items():                    # only the machine's own paths come from the saved settings
-            if k in app.v and k not in ("base_pbp", "art_dir", "dolphintool", "rpcs3", "pkg_key", "switch_keys", "wii_common_key", "wii_korean_key"):
+            if k in app.v and k not in ("base_pbp", "art_dir", "switch_keys", "switch_keys_from", "vita_licences"):
                 app.v[k].set(d)
         v = app.v
         if a.output:
@@ -16945,14 +21955,6 @@ def cli_main(argv):
         v["threads"].set(a.threads)
         if a.level is not None:
             v["pbp_level"].set(a.level)
-        if a.wii_key:
-            v["wii_common_key"].set(a.wii_key)
-        if a.dolphintool:
-            v["dolphintool"].set(a.dolphintool)
-        if a.rpcs3:
-            v["rpcs3"].set(a.rpcs3)
-        if a.pkg_key:
-            v["pkg_key"].set(a.pkg_key)
         if a.switch_keys:
             try:
                 ks = parse_switch_keys(Path(a.switch_keys).read_bytes())
@@ -16963,6 +21965,9 @@ def cli_main(argv):
                 print(f"{a.switch_keys} doesn't look like a prod.keys file")
                 return 1
             v["switch_keys"].set(switch_keys_text(ks))
+        if a.licences:
+            v["vita_licences"].set(str(Path(a.licences).resolve()))
+            app.refresh_keys()
         if a.rvz_method:
             v["rvz_method"].set(a.rvz_method)
         if a.rvz_level:
@@ -17016,7 +22021,7 @@ def cli_main(argv):
         for j in app.jobs:
             ok = [k for k, _ in j.available_targets()]
             if a.to and a.to not in ok:
-                hint = ("; RVZ, WIA and WBFS from a Wii disc need your Wii key (--wii-key, or the keys folder) or DolphinTool.exe (--dolphintool)"
+                hint = ("; RVZ, WIA and WBFS from a Wii disc need the Wii key: take it once from your own Dolphin with --setup PATH"
                         if j.platform == "Wii" and a.to in ("rvz", "wia", "wbfs") else "")
                 say(f"FAIL {j.path.name}: can't become '{a.to}' (it can become: {', '.join(ok) or 'nothing'}){hint}")
                 bad += 1
@@ -17090,4 +22095,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()            # PS5 packages decode in worker processes; a frozen build must let them start
     main()
