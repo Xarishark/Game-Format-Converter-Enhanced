@@ -22,7 +22,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - id: v
         name: Tag matches APP_VER, release notes exist
         run: |
@@ -45,8 +45,8 @@ jobs:
           - { name: x64, os: windows-latest }
           - { name: ARM64, os: windows-11-arm }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Build (build.ps1)
@@ -84,7 +84,7 @@ jobs:
           - { name: x86_64, os: ubuntu-latest }
           - { name: aarch64, os: ubuntu-24.04-arm }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Downloads and chdman from earlier builds
         uses: actions/cache@v4
         with:
@@ -116,7 +116,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           path: files

@@ -4,6 +4,7 @@ They use no games, no keys and no network: every input is made here, in a tempor
 Run:  python tests/ci_smoke.py   (from the repository's folder; exits non-zero on the first failure)
 """
 import hashlib
+import importlib.machinery
 import importlib.util
 import os
 import re
@@ -17,7 +18,8 @@ PROGRAM = ROOT / "CHD_Manager.pyw"
 
 
 def load_program():
-    spec = importlib.util.spec_from_file_location("gfce", PROGRAM)
+    # an explicit loader: outside Windows, Python doesn't load a .pyw file by its name alone
+    spec = importlib.util.spec_from_loader("gfce", importlib.machinery.SourceFileLoader("gfce", str(PROGRAM)))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

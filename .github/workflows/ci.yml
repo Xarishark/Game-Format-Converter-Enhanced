@@ -30,8 +30,8 @@ jobs:
           - { name: Linux ARM64, os: ubuntu-24.04-arm }
           - { name: macOS ARM64, os: macos-latest }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Install zstandard
@@ -53,7 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Shell scripts parse
         run: sh -n build-appimage.sh && sh -n chd-manager.sh
       - name: build.ps1 parses
