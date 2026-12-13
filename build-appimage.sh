@@ -65,7 +65,7 @@ if [ -n "${UBUNTU_MIRROR:-}" ]; then      # e.g. UBUNTU_MIRROR=http://mirrors.ed
 fi
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends build-essential python3 curl ca-certificates file icoutils \
-    pkg-config libsdl2-dev libfontconfig-dev tk8.6-dev libxss1 >/dev/null 2>&1   # (MAME's project generator asks for SDL even when only its tools are built)
+    pkg-config libsdl2-dev libfontconfig-dev tk8.6-dev libxss1 patchelf >/dev/null 2>&1   # (MAME's project generator asks for SDL even when only its tools are built)
 
 get() {   # get URL FILE SHA256: download into the cache (once) and check it
     if [ ! -f "$cache/$2" ]; then
@@ -144,6 +144,11 @@ rm -rf "$lib/test" "$lib/idlelib" "$lib/ensurepip" "$lib/lib2to3" "$lib/turtlede
 find "$app/usr/python" -name __pycache__ -type d -prune -exec rm -rf {} +
 cp "$root/CHD_Manager.pyw" "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.txt" "$root/README.md" "$cache/gameInfo.db" "$share/"
 cp "$chdman" "$share/chdman"
+# MAME links SDL2 even into its tools, so chdman needs libSDL2, which many systems (a plain Ubuntu, for one) don't have.
+# It is bundled, and chdman is told to look for libraries in the AppImage's usr/lib first.
+cp -L "/usr/lib/$ARCH-linux-gnu/libSDL2-2.0.so.0" "$app/usr/lib/"
+mkdir -p "$app/usr/share/doc/libsdl2-2.0-0" && cp /usr/share/doc/libsdl2-2.0-0/copyright "$app/usr/share/doc/libsdl2-2.0-0/"
+patchelf --set-rpath '$ORIGIN/../../lib' "$share/chdman"
 cat > "$app/AppRun" <<EOF
 #!/bin/sh
 here=\$(dirname "\$(readlink -f "\$0")")
@@ -167,6 +172,10 @@ cp "$(ls -S "$work"/icons/*.png | head -1)" "$app/$ID.png"        # the largest 
 ln -sf "$ID.png" "$app/.DirIcon"
 
 echo "== Test run inside the build"
+if ldd "$share/chdman" | grep -E "not found|libSDL2.* => /usr/lib"; then
+    echo "chdman doesn't load only the bundled SDL2." >&2; exit 1
+fi
+"$share/chdman" --help 2>&1 | head -1
 "$app/AppRun" cli --version
 env -i "$py" -I -c "import _tkinter, zstandard; print('Tk', _tkinter.TK_VERSION, '+ zstandard', zstandard.__version__)"
 ldd "$lib"/lib-dynload/_tkinter*.so | grep -E "not found|=> /usr/lib/$ARCH" && { echo "The Tk bridge doesn't load only the bundled Tk." >&2; exit 1; } || true

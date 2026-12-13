@@ -1371,7 +1371,7 @@ against their fingerprints. SharpEmu is not affiliated with this project.
 
 
 ==============================================================================
-Linux AppImage  (Game-Format-Converter-Enhanced-<version>-x86_64.AppImage)
+Linux AppImage  (Game-Format-Converter-Enhanced-<version>-x86_64.AppImage and -aarch64.AppImage)
 ==============================================================================
 
 The AppImage holds, besides the program:
@@ -1385,6 +1385,8 @@ The AppImage holds, besides the program:
                     the desktop's fonts; Tcl/Tk license (BSD-style), as in section 3.
   libXft, libXss,   from Ubuntu 22.04 (X.Org, MIT/X11-style licenses).
   libXrender
+  SDL2              libSDL2 from Ubuntu 22.04 (https://www.libsdl.org), which chdman is
+                    linked with; zlib license, as in its copyright file.
   gameInfo.db       from the PSXPackager project (MIT), as in the Windows zip.
   AppImage runtime  the small program at the start of the file that opens it
                     (https://github.com/AppImage/type2-runtime), MIT license below.
