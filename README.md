@@ -59,7 +59,7 @@ This fork's first release of its own on top of 2.1.1 (see [What this fork adds](
 - **PS Vita and PSP packages** unpacked as pkg2zip does: a Vita game to its NoNpDrm folder or a ZAR, its licence found by itself; a PSP game to its `EBOOT.PBP` folder or an ISO.
 - **Fix:** a PS4 game folder (and its patch) is added as one item; its `eboot.bin` is no longer taken for a disc image.
 - **Fix (Linux AppImage):** chdman inside the AppImage no longer needs SDL2 installed on the system. Before, every CHD conversion failed with *code 127* on a Linux without SDL2 (a plain Ubuntu, for one); Bazzite and SteamOS have it, so they weren't affected.
-- **ARM64 builds:** Windows on ARM (`-win-arm64.zip`) and ARM64 Linux (`-aarch64.AppImage`, experimental). Each copy updates to its own build.
+- **ARM64 builds (beta):** Windows on ARM (`-win-arm64.zip`) and ARM64 Linux (`-aarch64.AppImage`). Built and checked automatically, but not yet tried on real ARM hardware. Each copy updates to its own build.
 - **Automatic checks and builds:** every pull request is tested on Windows, Linux and macOS (x64 and ARM64), and releases are built by GitHub Actions. See [How releases are made](#how-releases-are-made).
 
 ## What's new in 2.1.1
@@ -164,9 +164,11 @@ How it was checked: CHD, CSO and ZSO were taken from ISO and back to ISO on made
 
 ## Download and use
 
+> **Beta:** the Windows on ARM and ARM64 Linux builds are built and pass their checks on GitHub's machines, and on macOS (from source) the program is only seen to start there. None of them has been tried on a real ARM PC, ARM Linux device or Mac yet. Please report what you find.
+
 ### Windows
 
-1. Get `Game-Format-Converter-Enhanced-<version>-win64.zip` from the [Releases](../../releases) page and unzip it anywhere. On a Windows on ARM PC, get `...-win-arm64.zip` instead (the x64 one also runs there, under Windows' emulation, but slower).
+1. Get `Game-Format-Converter-Enhanced-<version>-win64.zip` from the [Releases](../../releases) page and unzip it anywhere. On a Windows on ARM PC, get `...-win-arm64.zip` instead (**beta**: not yet tried on a real ARM PC; the x64 one also runs there, under Windows' emulation, but slower).
 2. Run **Game Format Converter Enhanced.exe**.
 3. Click **Add Files** or **Add Folder** (or drag them in), check the Action column, and press **Start**.
 
@@ -178,11 +180,13 @@ Windows 10/11, 64-bit (x64), or Windows 11 on ARM. Python is not needed. Setting
 
 ### Linux (experimental)
 
-**AppImage (the easy way):** download `Game-Format-Converter-Enhanced-<version>-x86_64.AppImage` (or `...-aarch64.AppImage` on ARM64 Linux, such as a Raspberry Pi 4 or 5 with a 64-bit system; experimental), allow it to run (`chmod +x`, or *Properties, Allow executing as program*), and start it. Everything it needs is inside: Python with Tk, chdman (MAME 0.289) and the game list, so nothing has to be installed. That makes it the way to go on image-based systems such as Bazzite and SteamOS, which don't have tkinter or chdman. It needs an x86_64 or ARM64 Linux from 2022 or later (glibc 2.35+) and a desktop session (X11 or Wayland). Settings, keys and the log are kept next to the AppImage file, like the Windows exe, or in `~/.local/share/game-format-converter-enhanced` if that folder can't be written to. The right-click menu points at the AppImage file, so keep it where it is once the menu is added (add the menu again after moving it). It updates itself: the new AppImage is downloaded beside it, checked against its SHA-256, test-run, then put in place under the same name, and the old one is kept as `<name>.previous`. The command line works too: `./Game-Format-Converter-Enhanced-<version>-x86_64.AppImage cli ...` (it needs a desktop session, like the window).
+**AppImage (the easy way):** download `Game-Format-Converter-Enhanced-<version>-x86_64.AppImage` (or `...-aarch64.AppImage` on ARM64 Linux, such as a Raspberry Pi 4 or 5 with a 64-bit system; **beta**, not yet tried on a real ARM device), allow it to run (`chmod +x`, or *Properties, Allow executing as program*), and start it. Everything it needs is inside: Python with Tk, chdman (MAME 0.289) and the game list, so nothing has to be installed. That makes it the way to go on image-based systems such as Bazzite and SteamOS, which don't have tkinter or chdman. It needs an x86_64 or ARM64 Linux from 2022 or later (glibc 2.35+) and a desktop session (X11 or Wayland). Settings, keys and the log are kept next to the AppImage file, like the Windows exe, or in `~/.local/share/game-format-converter-enhanced` if that folder can't be written to. The right-click menu points at the AppImage file, so keep it where it is once the menu is added (add the menu again after moving it). It updates itself: the new AppImage is downloaded beside it, checked against its SHA-256, test-run, then put in place under the same name, and the old one is kept as `<name>.previous`. The command line works too: `./Game-Format-Converter-Enhanced-<version>-x86_64.AppImage cli ...` (it needs a desktop session, like the window).
 
 **From source:** download `Game-Format-Converter-Enhanced-<version>-source.zip`, unzip it, and run `./chd-manager.sh`. It needs `python3` with tkinter and a `chdman` (for example the `mame-tools` package); if something is missing the launcher says what, why, and the exact command, and asks before running anything. Optional: `tkdnd` for drag and drop, `python3-zstandard` for RVZ, ZSO, ZAR, NUP and the 3DS compressed formats. The Windows-only parts are replaced or switched off (your desktop's trash instead of the Recycle Bin, no chdman updater). Settings, the log and the right-click menu (a KDE Dolphin service menu, GNOME Files scripts and an "Open with" entry, all inside your own `~/.local/share`) work on Linux; see *More, What to install (and why)* in the app.
 
-I could only test Linux on Ubuntu 24.04 under WSL2. It has **not** been tried on a Steam Deck, on macOS, or in a real Dolphin, GNOME Files or Thunar right-click menu. Treat it as experimental and please report what you find.
+I could only test Linux on Ubuntu 24.04 under WSL2. It has **not** been tried on a Steam Deck or ARM64 Linux hardware, or in a real Dolphin, GNOME Files or Thunar right-click menu. Treat it as experimental and please report what you find.
+
+**macOS (beta):** run it from the source zip like on Linux (`./chd-manager.sh`, with your own Python with Tk and chdman). It has never been run on a Mac; GitHub's automatic checks only see it start.
 
 ## Coming from CHD Manager?
 
