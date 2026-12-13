@@ -6,7 +6,9 @@
 
 A friendly app that converts game disc images and game files from one format to another, and the front end for MAME's `chdman`. Add your files, pick what each one should become, and press Start. It works out what each file is, only offers conversions that can work, checks there is room on the drive before it starts, and verifies what it wrote.
 
-It covers **CHD, PBP, CDI, VCD, CSO/ZSO, ECM, ISO, CUE/BIN, GDI** (PlayStation, Dreamcast, Saturn, Sega CD, PSP), **RVZ, WIA, WBFS, GCZ, CISO, WUX/WUD** (GameCube, Wii, Wii U), **ZAR, ISO and game folders** (Xbox 360), **trimmed `.xiso.iso`** (original Xbox), **ISO, game folders and `.pkg`** (PlayStation 3), **ZAR, game folders and fake `.pkg`** (PS4, for shadPS4), **ZAR, game folders and fake `.pkg`** (PS5, for KytyPS5 and SharpEmu), **ZAR and game folders** (PS Vita dumps, zipped or loose), **NSP, XCI and NUP** (Nintendo Switch and Switch 2), **`.zcci`, `.cia`, `.3ds`** (Nintendo 3DS), **`.z64`, `.v64`, `.n64`** (Nintendo 64 byte orders), **SNES, Mega Drive, PC Engine and Nintendo DS ROM tools** (copier headers, shuffled layouts, trimming, checks) and **Games on Demand packages** (Xbox 360, to ISO).
+It covers **CHD, PBP, CDI, VCD, CSO/ZSO, ECM, ISO, CUE/BIN, GDI** (PlayStation, Dreamcast, Saturn, Sega CD, PSP), **RVZ, WIA, WBFS, GCZ, CISO, WUX/WUD** (GameCube, Wii, Wii U), **ZAR, ISO and game folders** (Xbox 360), **trimmed `.xiso.iso`** (original Xbox), **ISO, game folders and `.pkg`** (PlayStation 3), **ZAR, game folders and fake `.pkg`** (PS4, for shadPS4), **ZAR, game folders and fake `.pkg`** (PS5, for KytyPS5 and SharpEmu), **ZAR and game folders** (PS3 disc folders, experimental; PS Vita dumps, zipped or loose), **game folders, ZAR and ISO from `.pkg`** (PS Vita and PSP, as pkg2zip unpacks them), **NSP, XCI and NUP** (Nintendo Switch and Switch 2), **`.zcci`, `.cia`, `.3ds`** (Nintendo 3DS), **`.z64`, `.v64`, `.n64`** (Nintendo 64 byte orders), **SNES, Mega Drive, PC Engine and Nintendo DS ROM tools** (copier headers, shuffled layouts, trimming, checks) and **Games on Demand packages** (Xbox 360, to ISO).
+
+> **No keys are in this repository or in any release:** no encryption or decryption keys, no firmware, no BIOS files and no games, and the program never downloads any. The source holds only SHA-256 fingerprints, which can recognise a key but can't be turned back into one. The few conversions that need keys read them from an emulator you already have; see [Keys](#keys-and-what-the-program-does-not-contain).
 
 It is portable: one folder, nothing installed. CHD conversions are done by `chdman` from the [MAME](https://github.com/mamedev/mame) project; every other format is handled by the program's own code.
 
@@ -27,7 +29,13 @@ It is portable: one folder, nothing installed. CHD conversions are done by `chdm
 
 ## What this fork adds
 
-Everything in this section is by Xarishark and is not in the original project. The Switch unpacking needs your own `keys`; no keys are included or downloaded.
+Everything in this section is by Xarishark and is not in the original project. **No keys are included or downloaded**; the conversions that need them read them from an emulator you already have (see [Keys](#keys-and-what-the-program-does-not-contain)).
+
+- **Console setup:** one window with a card per console that needs keys (Wii, PS3, PSP, PS Vita, PS4 fake packages, Switch). Each card has its own *Set up…* button, or you drop an emulator release onto it (its folder, program, `.zip`, `.7z`, AppImage or `.dmg`). The keys are found by fingerprint, checked and kept; the emulator is never run. Dolphin, DolphinTool and RPCS3 are no longer run for any conversion, and chdman is only needed for the formats that use it.
+- **PS4 and PS5 fake packages to a game folder or ZAR,** with no other tool: PS4 needs keys from your shadPS4 0.7.0 or older, the ShadPs4Plus PkgExtractor or SharpEmu; PS5 needs none. Retail packages are refused.
+- **PS3, PS4, PS5 and PS Vita game folders to ZAR,** named as decompilation and recompilation projects look for them (`CUSA12345.zar`, `-UPDATE.zar`, `-DLC-<label>.zar`), and back to folders. PS3 ZAR is experimental.
+- **PS Vita and PSP packages,** unpacked as pkg2zip does: a Vita game, patch or DLC to its NoNpDrm folder or a ZAR, its licence found by itself; a PSP game to its `EBOOT.PBP` folder or an ISO; a PS1 classic to its `EBOOT.PBP`.
+- **PS Vita dumps** (zipped or loose) to ZAR and back to folders.
 
 - **Switch games to a game folder:** the game's `exefs` and `romfs` with its newest update merged in, and its DLC in folders of its own beside it. This is the layout emulators and static recompilations read; PrimeRecomp, for one, only takes this.
 - **Switch games to NUP (experimental):** the base game, its newest update merged into the game's files, and its DLC, in one file. A file that is the same in the game and in its update is stored once. NUP works for Switch 1 games too, not only Switch 2. **NUP, uncompressed** stores every file as it is, so a program can read any part of a file straight from the NUP without unpacking it first; the file is bigger.
@@ -127,7 +135,7 @@ How it was checked: CHD, CSO and ZSO were taken from ISO and back to ISO on made
 
 - **Drag and drop** files or folders onto the window or the exe, or use Add Files / Add Folder. Folders are searched recursively.
 - **One Action choice per file.** Click the cell to change it, or the *Action* heading to set it for every file that can do it.
-- **Detected automatically:** CD or DVD for CHD, and the platform (PS1, PS2, PSP, Dreamcast, Saturn, Sega CD, GameCube, Wii, Wii U, Xbox, Xbox 360, PS3, Switch, 3DS). Right-click to force CD or DVD.
+- **Detected automatically:** CD or DVD for CHD, and the platform (PS1, PS2, PSP, Dreamcast, Saturn, Sega CD, GameCube, Wii, Wii U, Xbox, Xbox 360, PS3, PS4, PS5, PS Vita, Switch, 3DS). Right-click to force CD or DVD.
 - **Any format to any format it can produce.** Where there is no direct route the program goes through a temporary, uncompressed CHD.
 - **Plain refusals.** A file that can't be converted is not silently skipped: a window lists each one and says why (damaged, encrypted, not a disc, the wrong kind of package, a missing piece).
 - **Safety.** Optional verify after each conversion (read the result back and compare it with the source). Optional "send sources to the Recycle Bin", only after a verified result; the program won't overwrite the file it is converting from, and two items with the same output name are numbered instead of overwriting each other.
@@ -136,6 +144,7 @@ How it was checked: CHD, CSO and ZSO were taken from ISO and back to ISO on made
 - **Save to:** next to each original, or one folder of your choice, chosen on the main window.
 - **Suggested settings** fill in thread count and compression; they never overwrite a choice you made yourself.
 - **File names** from the game's title, ID or region, using PlayStation game data, PARAM.SFO, the name stored on a GameCube/Wii disc, or the title, game code and region in a Nintendo 64 ROM's header (the ROM's own title is at most 20 characters, so it is often shortened).
+- **Console setup** for the few conversions that need keys: one card per console, ready once you point it at an emulator you already have. See [Keys](#keys-and-what-the-program-does-not-contain).
 - **Command line** (`chdm`): the same conversions without a window. See [Command line](#command-line).
 - **Updates.** The two version buttons at the bottom of the window (chdman on the left, the program on the right) are also the update buttons. Updates are checksum-verified, test-run, and never installed without you confirming.
 - **Log file and support report.** The program writes `chd_manager.log` next to its settings file (it keeps about 1 MB and rolls over once). *More, Copy a report for support* copies the version, system details and the recent log with your user name hidden. **The log contains the names of the files you converted**, so look before you post it.
@@ -164,7 +173,7 @@ I could only test Linux on Ubuntu 24.04 under WSL2. It has **not** been tried on
 
 ## Coming from CHD Manager?
 
-This is the same program under a new name and a new repository address. An older CHD Manager (2.0.x) can't find this release by itself, so download it once from the [Releases](../../releases) page and unzip it anywhere; you can then delete the old folder. Your settings don't carry over: for the optional features that need them (Wii, PlayStation 3 and Switch keys, the base PBP, the artwork folder and so on), put them in again under *Settings*.
+This is the same program under a new name and a new repository address. An older CHD Manager (2.0.x) can't find this release by itself, so download it once from the [Releases](../../releases) page and unzip it anywhere; you can then delete the old folder. Your settings don't carry over: set the consoles that need keys up again in **Console setup** (Wii, PlayStation 3, Switch and others), and put the base PBP, the artwork folder and so on in again under *Settings*.
 
 ## Keys, and what the program does not contain
 
@@ -177,10 +186,13 @@ The program contains **no keys, no firmware, no BIOS files, no games and no decr
 - **PS5 fake packages** need no keys, so PS5 needs no setup.
 - **Switch:** your own `prod.keys` file (only the few keys used are kept). Games without a ticket, and XCI to NSP, need none; a Switch game to a NUP or a game folder always does, unless it is a decrypted NSP.
 - Every card except Switch has an *Open download page* link to the emulator's official page, opened in your browser only when you click it.
-- Nothing else needs setting up: GameCube, Wii U, 3DS, Xbox, Xbox 360, PS1, PS2, PSP discs, PS3 discs and folders, and PS4 and PS Vita folders.
+- Nothing else needs setting up: GameCube, Wii U, 3DS, Xbox, Xbox 360, PS1, PS2, PSP discs, PS3 discs and folders, PS4 and PS Vita folders, and PS5 folders and fake packages.
+
+- **Nintendo 3DS:** nothing is decrypted. A `.3ds` or CIA must already be decrypted, and the program refuses encrypted ones and says so. Nothing from Nintendo, including certificates, is embedded in the files it builds.
 
 Keys pasted into Settings by an older version, and the Dolphin and RPCS3 it was pointed at, are moved into the key store at the first start; the program no longer runs DolphinTool or RPCS3.
-- **Nintendo 3DS:** nothing is decrypted. A `.3ds` or CIA must already be decrypted, and the program refuses encrypted ones and says so. Nothing from Nintendo, including certificates, is embedded in the files it builds.
+
+Only SHA-256 fingerprints of the keys are in the source code, never the keys; a fingerprint lets the program recognise and check a key, and can't be turned back into one.
 
 The keys are kept in `keys/gfce_keys.json` (the Switch keys in `chd_manager_settings.json`) next to the program, so **don't share those files**. It is never part of the release zip.
 
