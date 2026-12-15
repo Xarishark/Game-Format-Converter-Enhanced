@@ -14335,6 +14335,37 @@ def flatpak_emulators():
     return out
 
 
+def mac_emulator_apps(roots=None):
+    """macOS: [(app name, its .app folder)] for the apps in /Applications and ~/Applications (where Homebrew casks go too) whose program
+    (Contents/MacOS) is an emulator keys can come from. roots: other folders to look in instead."""
+    if roots is None:
+        if sys.platform != "darwin":
+            return []
+        roots = [Path("/Applications"), Path.home() / "Applications"]
+    out, seen = [], set()
+    for root in roots:
+        try:
+            apps = sorted((a for a in Path(root).iterdir() if a.suffix.lower() == ".app"), key=lambda a: a.name.lower())
+        except OSError:
+            continue
+        for a in apps:
+            try:
+                names = {n.lower() for n in os.listdir(a / "Contents" / "MacOS")}
+            except OSError:
+                continue
+            if a.name not in seen and names & EMU_PROGRAMS:
+                seen.add(a.name)
+                out.append((a.stem, a))
+    return out
+
+
+def installed_emulators():
+    """[(menu label, path)] of the emulators installed the usual way on this system, offered under Console setup's Set up…: Flatpaks on
+    Linux, apps in the Applications folders on macOS (Windows has no one place for them)."""
+    return ([(f"Installed Flatpak: {app}", d) for app, d in flatpak_emulators()]
+            + [(f"Installed app: {name}", a) for name, a in mac_emulator_apps()])
+
+
 class EmulatorFiles:
     """with EmulatorFiles(path) as files: the emulator's program files (Paths, smallest tools first), taken out of whatever the user pointed at.
     Anything taken out goes to a temporary folder that is removed when the with block ends, also after an error."""
@@ -16741,7 +16772,8 @@ class App:
         ttk.Label(fr, justify="left", wraplength=640, text=(
             "A few conversions need keys that Game Format Converter Enhanced doesn't contain and never downloads. They are taken once from an "
             "emulator you already have: press a console's Set up… and choose the emulator's folder, its program file, or the .zip, .7z, "
-            "AppImage or .dmg it came in" + (" (an emulator installed as a Flatpak is listed there too)" if flatpak_installations() else "")
+            "AppImage or .dmg it came in" + (" (an emulator installed as a Flatpak is listed there too)" if flatpak_installations()
+                                              else " (an emulator in your Applications folder is listed there too)" if sys.platform == "darwin" else "")
             + ". The emulator is never run, and one release can set up several consoles.")).grid(
             row=1, column=0, sticky="w", pady=(4, 0))
         drop_lab = ttk.Label(fr, style="Muted.TLabel", text="")
@@ -16918,16 +16950,16 @@ class App:
             pass
 
     def setup_pick_menu(self, cid, btn):
-        """A row's Set up… or Change…: its emulator release, as a file (program, archive, AppImage, .dmg) or a folder, or (Linux) one of the
-        emulators installed as a Flatpak."""
+        """A row's Set up… or Change…: its emulator release, as a file (program, archive, AppImage, .dmg) or a folder, or one of the emulators
+        installed on this system (Flatpaks on Linux, apps on macOS)."""
         m = tk.Menu(self.setup_win, tearoff=0)
         try:
-            flat = flatpak_emulators()
+            found = installed_emulators()
         except OSError:
-            flat = []
-        for app, d in flat:
-            m.add_command(label=f"Installed Flatpak: {app}", command=lambda d=d: self.setup_dropped([str(d)], cid))
-        if flat:
+            found = []
+        for label, d in found:
+            m.add_command(label=label, command=lambda d=d: self.setup_dropped([str(d)], cid))
+        if found:
             m.add_separator()
         m.add_command(label="Choose file…  (program, .zip, .7z, AppImage, .dmg)", command=lambda: self.setup_choose("file", cid))
         m.add_command(label="Choose folder…", command=lambda: self.setup_choose("folder", cid))
