@@ -14276,6 +14276,65 @@ def _emu_pick(names):
     return known or other, nested
 
 
+# ---- Linux Flatpaks (Flathub's Dolphin, PPSSPP, RPCS3...): an installed app's own files are in <installation>/app/<app id>/current/active/files,
+# readable by everyone, so they are read there like any folder. The app's command and menu entry (exports/bin/<app id>, <app id>.desktop)
+# only start it with 'flatpak run', so either one is followed to the files of the app it starts. Nothing is run.
+FLATPAK_ID = re.compile(r"[A-Za-z][\w-]*(?:\.[A-Za-z_][\w-]*){2,}")
+
+
+def flatpak_installations():
+    """The Flatpak installations on this computer that have apps: the user's own (~/.local/share/flatpak), then the system's."""
+    if not sys.platform.startswith("linux"):
+        return []
+    dirs = [Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "flatpak",
+            Path(os.environ.get("FLATPAK_SYSTEM_DIR") or "/var/lib/flatpak")]
+    return [d for d in dirs if (d / "app").is_dir()]
+
+
+def flatpak_app_dir(app_id):
+    """The folder of the installed Flatpak app_id (the user's installation first) -> Path, or None."""
+    for inst in flatpak_installations():
+        d = inst / "app" / app_id
+        if (d / "current" / "active" / "files").is_dir():
+            return d
+    return None
+
+
+def flatpak_launcher_app(p):
+    """The folder of the Flatpak that a launcher starts (a Flatpak's exported command, or its .desktop file: 'flatpak run ... <app id>'),
+    or None when p isn't one."""
+    try:
+        if p.stat().st_size > 1 << 16:
+            return None
+        text = p.read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return None
+    for m in re.finditer(r"flatpak\s+run\b([^\n]*)", text):
+        app = next((t for t in m.group(1).split() if not t.startswith(("-", "@", "%", '"', "'")) and FLATPAK_ID.fullmatch(t)), None)
+        if app and flatpak_app_dir(app):
+            return flatpak_app_dir(app)
+    return None
+
+
+def flatpak_emulators():
+    """[(app id, its folder)] for the installed Flatpaks that hold an emulator keys can come from (a program named in EMU_PROGRAMS)."""
+    out, seen = [], set()
+    for inst in flatpak_installations():
+        try:
+            apps = sorted((inst / "app").iterdir(), key=lambda d: d.name.lower())
+        except OSError:
+            continue
+        for d in apps:
+            try:
+                names = {n.lower() for n in os.listdir(d / "current" / "active" / "files" / "bin")}
+            except OSError:
+                continue
+            if d.name not in seen and names & EMU_PROGRAMS:
+                seen.add(d.name)
+                out.append((d.name, d))
+    return out
+
+
 class EmulatorFiles:
     """with EmulatorFiles(path) as files: the emulator's program files (Paths, smallest tools first), taken out of whatever the user pointed at.
     Anything taken out goes to a temporary folder that is removed when the with block ends, also after an error."""
@@ -14315,7 +14374,11 @@ class EmulatorFiles:
     def _open(self, p, depth):
         if depth > 2:
             return []
+        if not p.exists() and FLATPAK_ID.fullmatch(str(p)) and flatpak_app_dir(str(p)):
+            p = flatpak_app_dir(str(p))                          # a Flatpak's app id (cli --setup org.DolphinEmu.dolphin-emu)
         if p.is_dir():
+            if (p / "current" / "active" / "files").is_dir():   # a Flatpak app's folder: only the version in use
+                return self._folder(p / "current" / "active" / "files", depth)
             return self._folder(p, depth)
         if not p.is_file():
             raise UnpackError(f"{p} isn't there")
@@ -14368,7 +14431,12 @@ class EmulatorFiles:
             return self._dmg(p, depth)
         if program_kind(head):
             return [p]
-        raise UnpackError(f"{p.name} isn't an emulator's program, a folder, or a .zip, .7z, .tar, AppImage or .dmg it came in")
+        if head[:2] == b"#!" or low.endswith(".desktop"):
+            app = flatpak_launcher_app(p)                        # a Flatpak's command or menu entry: the app it starts
+            if app:
+                return self._folder(app / "current" / "active" / "files", depth)
+        raise UnpackError(f"{p.name} isn't an emulator's program, a folder, or a .zip, .7z, .tar, AppImage or .dmg it came in"
+                          + (", or an installed Flatpak" if flatpak_installations() else ""))
 
     def _folder(self, root, depth):
         found, other, nested = [], [], []
@@ -16673,7 +16741,8 @@ class App:
         ttk.Label(fr, justify="left", wraplength=640, text=(
             "A few conversions need keys that Game Format Converter Enhanced doesn't contain and never downloads. They are taken once from an "
             "emulator you already have: press a console's Set up… and choose the emulator's folder, its program file, or the .zip, .7z, "
-            "AppImage or .dmg it came in. The emulator is never run, and one release can set up several consoles.")).grid(
+            "AppImage or .dmg it came in" + (" (an emulator installed as a Flatpak is listed there too)" if flatpak_installations() else "")
+            + ". The emulator is never run, and one release can set up several consoles.")).grid(
             row=1, column=0, sticky="w", pady=(4, 0))
         drop_lab = ttk.Label(fr, style="Muted.TLabel", text="")
         drop_lab.grid(row=2, column=0, sticky="w", pady=(4, 0))
@@ -16849,8 +16918,17 @@ class App:
             pass
 
     def setup_pick_menu(self, cid, btn):
-        """A row's Set up… or Change…: its emulator release, as a file (program, archive, AppImage, .dmg) or a folder."""
+        """A row's Set up… or Change…: its emulator release, as a file (program, archive, AppImage, .dmg) or a folder, or (Linux) one of the
+        emulators installed as a Flatpak."""
         m = tk.Menu(self.setup_win, tearoff=0)
+        try:
+            flat = flatpak_emulators()
+        except OSError:
+            flat = []
+        for app, d in flat:
+            m.add_command(label=f"Installed Flatpak: {app}", command=lambda d=d: self.setup_dropped([str(d)], cid))
+        if flat:
+            m.add_separator()
         m.add_command(label="Choose file…  (program, .zip, .7z, AppImage, .dmg)", command=lambda: self.setup_choose("file", cid))
         m.add_command(label="Choose folder…", command=lambda: self.setup_choose("folder", cid))
         m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
@@ -22417,7 +22495,8 @@ def cli_main(argv):
                     "of work.bin/.rif files) to look in, besides the licences next to each package (default: the one chosen in Console setup)")
     ap.add_argument("--setup", "--keys-from", dest="keys_from", metavar="PATH", action="append",
                     help="Console setup: take the keys from your own emulator release (Dolphin, RPCS3, Vita3K, PPSSPP, shadPS4 0.7.0 or older; its folder, "
-                         "program file, .zip, .7z, AppImage or .dmg) and keep them in the keys folder; nothing is run (can be given more than once)")
+                         "program file, .zip, .7z, AppImage or .dmg, or on Linux a Flatpak's app id such as net.rpcs3.RPCS3) and keep them in the "
+                         "keys folder; nothing is run (can be given more than once)")
     ap.add_argument("--rvz-method", choices=("zstd", "lzma", "lzma2", "bzip2", "none"), help="RVZ/WIA compression (default zstd)")
     ap.add_argument("--rvz-level", type=int, choices=range(1, 10), metavar="1-9", help="RVZ/WIA compression level (default 5)")
     ap.add_argument("--rvz-block", type=int, metavar="KIB", help="RVZ block size in KiB, 32 to 2048 (default 128)")
