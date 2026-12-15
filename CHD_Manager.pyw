@@ -97,7 +97,7 @@ def scrub_private(text):
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 CD_MAX_BYTES = 737_280_000          # 80-minute CD: 360,000 sectors * 2048 bytes
-SRC_EXTS = {".cue", ".gdi", ".toc", ".iso", ".bin", ".pbp", ".cdi", ".vcd", ".zar", ".mds", ".mdf", ".nrg", ".ccd", ".img", ".sub", ".m3u", ".cso", ".zso", ".ecm", ".pkg", ".nsp", ".xci", ".nup", ".gcm", ".gcz", ".rvz", ".wia", ".wbfs", ".ciso", ".wux", ".wud", ".3ds", ".cci", ".cxi", ".3dsx", ".zcci", ".zcxi", ".z3dsx", ".cia", ".z64", ".v64", ".n64", ".smc", ".sfc", ".smd", ".pce", ".tg16", ".nds", ".dsi"}
+SRC_EXTS = {".cue", ".gdi", ".toc", ".iso", ".bin", ".pbp", ".cdi", ".vcd", ".zar", ".mds", ".mdf", ".nrg", ".ccd", ".img", ".sub", ".m3u", ".cso", ".zso", ".ecm", ".pkg", ".nsp", ".xci", ".nup", ".gcm", ".gcz", ".rvz", ".wia", ".wbfs", ".ciso", ".wux", ".wud", ".3ds", ".cci", ".cxi", ".3dsx", ".zcci", ".zcxi", ".z3dsx", ".cia", ".z64", ".v64", ".n64", ".smc", ".sfc", ".smd", ".pce", ".tg16", ".nds", ".dsi", ".squashfs"}
 ARCHIVE_EXTS = {".zip", ".7z", ".rar", ".tar", ".gz", ".tgz"}
 CHDMAN = None                        # path to chdman.exe, set at startup
 
@@ -2003,8 +2003,9 @@ def files_equal(a, b):
                 return True
 
 
-def lz4_decompress(src, size):
-    """One LZ4 block -> exactly `size` bytes (extra bytes after the block are ignored)."""
+def lz4_decompress(src, size, exact=True):
+    """One LZ4 block -> exactly `size` bytes (extra bytes after the block are ignored). With exact=False the block may end sooner: it is
+    read to its end, and gives at most `size` bytes."""
     out, i = bytearray(), 0
     try:
         while len(out) < size:
@@ -2020,7 +2021,7 @@ def lz4_decompress(src, size):
                         break
             out += src[i:i + ll]
             i += ll
-            if len(out) >= size:
+            if len(out) >= size or (not exact and i >= len(src)):
                 break
             off = src[i] | src[i + 1] << 8
             i += 2
@@ -4438,7 +4439,7 @@ TARGET_LABELS = {"chd": "→ CHD", "cue": "→ CUE/BIN", "cue_split": "→ CUE/B
                  "nds_check": "Check DS ROM (header and size)", "nds_trim": "→ .nds (trimmed: the padding removed)", "nds_untrim": "→ .nds (full size: padded with 0xFF)",
                  "pce_strip": "→ .pce (copier header removed)", "pce_add": "→ .pce (copier header added)", "pce_check": "Check PC Engine ROM (structure only)",
                  "md_normal": "→ .md (normal layout)", "md_smd": "→ .smd (shuffled, with header)", "md_check": "Check Mega Drive ROM (checksum only)",
-                 "god_iso": "→ ISO (Xbox 360 disc image, for Xenia)"}
+                 "god_iso": "→ ISO (Xbox 360 disc image, for Xenia)", "squashfs": "→ SquashFS (PS3, for Batocera)"}
 PSP_DROP = [False]          # the setting that leaves the firmware UPDATE folder out of PSP images (it makes the result differ from the original)
 
 
@@ -4464,7 +4465,7 @@ def job_target_label(job, key):
 TARGET_NOTE = {"chd": "exact copy", "recompress": "exact copy", "cso": "exact copy", "cso2": "exact copy", "zso": "exact copy", "ecm": "exact copy",
                "rvz": "exact copy", "wia": "exact copy", "gcz": "exact copy", "ciso": "exact copy", "z3ds": "exact copy", "unz3ds": "exact copy",
                "wbfs": "trimmed by default", "zar": "files only", "cia": "repacked", "cci": "repacked", "xci": "repacked", "nsp": "repacked",
-               "split": "repacked", "pkg": "repacked", "nup": "repacked", "nup_raw": "repacked", "god_iso": "repacked"}
+               "split": "repacked", "pkg": "repacked", "nup": "repacked", "nup_raw": "repacked", "god_iso": "repacked", "squashfs": "files only"}
 # how the CHD extraction code names each target
 TARGET_FMT = {"cue": "auto", "cue_split": "split", "cue_single": "single", "iso": "iso", "gdi": "auto", "pbp": "pbp",
               "cdi": "cdi", "vcd": "vcd", "cso": "cso", "cso2": "cso2", "zar": "zar", "folder": "folder", "auto": "auto", "cue_fix": "fix", "zso": "zso", "ecm": "ecm"}
@@ -4506,7 +4507,7 @@ SPACE_RATIO = {"z3ds": 0.8, "chd": 0.7, "cso": 0.95, "cso2": 0.95, "zar": 0.95, 
 SPACE_EXT = {"xiso": ".xiso.iso", "cia": ".cia", "cci": ".3ds", "z3ds": ".zcci", "unz3ds": ".cci", "chd": ".chd", "recompress": ".chd", "cue": ".cue", "cue_split": ".cue", "cue_single": ".cue", "iso": ".iso",
              "gdi": ".gdi", "pbp": ".pbp", "cdi": ".cdi", "vcd": ".vcd", "zar": ".zar", "pkg": ".pkg", "nup": ".nup", "nup_raw": ".nup", "xci": ".xci", "nsp": ".nsp", "cso": ".cso", "cso2": ".cso", "zso": ".zso", "ecm": ".ecm", "rvz": ".rvz",
              "wia": ".wia", "gcz": ".gcz", "ciso": ".ciso", "wbfs": ".wbfs", "wux": ".wux", "wud": ".wud",
-             "n64_z64": ".z64", "n64_v64": ".v64", "n64_n64": ".n64", "snes_strip": ".sfc", "snes_add": ".smc", "md_normal": ".md", "md_smd": ".smd", "pce_strip": ".pce", "pce_add": ".pce", "nds_trim": ".nds", "nds_untrim": ".nds", "god_iso": ".iso"}
+             "n64_z64": ".z64", "n64_v64": ".v64", "n64_n64": ".n64", "snes_strip": ".sfc", "snes_add": ".smc", "md_normal": ".md", "md_smd": ".smd", "pce_strip": ".pce", "pce_add": ".pce", "nds_trim": ".nds", "nds_untrim": ".nds", "god_iso": ".iso", "squashfs": ".squashfs"}
 
 
 def chd_logical_size(path):
@@ -4613,7 +4614,7 @@ class Job:
                 return sum(chd_logical_size(c) or c.stat().st_size * 3 for c in self.m3u_chds)
             if self.container == "cso":
                 return read_cso_header(p)[0]
-            if self.container in ("psnfolder", "swfolder", "nup", "pszar", "ps4pkg", "vitazip", "vitafolder", "vitapkg", "psppkg", "ps5pkg", "ps5folder"):
+            if self.container in ("psnfolder", "swfolder", "nup", "pszar", "ps3sqfs","ps4pkg", "vitazip", "vitafolder", "vitapkg", "psppkg", "ps5pkg", "ps5folder"):
                 return self.zar_raw
             if self.container in ("z3ds", "cia3ds"):
                 return self.z3_raw
@@ -4737,8 +4738,10 @@ class Job:
         if self.platform == "Xbox" and self.path.suffix.lower() == ".iso" and self.container != "disc":
             # an original Xbox disc image: a CHD of it, its files, or (for a full dump) a trimmed ISO that holds just the game
             return [(k, target_label(k)) for k in ("chd",) + (("xiso",) if self.xiso_base else ()) + ("folder",)]
-        if self.container == "ps3folder":           # a PS3 game folder: a disc image of it (RPCS3 loads those), a CHD of one, or (experimental) a ZAR
-            return [(k, job_target_label(self, k)) for k in ("iso", "chd") + (("zar",) if self.ps3_info.get("sfb") else ())]
+        if self.container == "ps3folder":           # a PS3 game folder: a disc image of it (RPCS3 loads those), a CHD of one, a SquashFS for Batocera, or (experimental) a ZAR
+            return [(k, job_target_label(self, k)) for k in ("iso", "chd", "squashfs") + (("zar",) if self.ps3_info.get("sfb") else ())]
+        if self.container == "ps3sqfs":             # a PS3 game in a SquashFS image (Batocera): its folder back, or a disc image of it
+            return [(k, target_label(k)) for k in ("folder", "iso")]
         if self.container == "psnfolder":           # a PSN game folder: a package of it that RPCS3 can install
             return [("pkg", target_label("pkg"))]
         if self.container == "ps3pkg":              # PS3 packages: the game's files, with its updates merged in
@@ -4765,9 +4768,9 @@ class Job:
             keys += ["nup", "nup_raw", "folder"]
             return [(k, target_label(k)) for k in keys]
         if self.container == "ps3parts":            # a PS3 disc image kept in pieces: joined into one ISO, a CHD of it, or its files
-            return [(k, target_label(k)) for k in (("iso", "chd") if self.ps3_info.get("encrypted") else ("iso", "chd", "folder"))]
-        if self.ps3:                                # a PS3 disc image: a CHD of it, or its files (not while they are still encrypted)
-            return [(k, target_label(k)) for k in (("chd",) if self.ps3_info.get("encrypted") else ("chd", "folder"))]
+            return [(k, target_label(k)) for k in (("iso", "chd") if self.ps3_info.get("encrypted") else ("iso", "chd", "folder", "squashfs"))]
+        if self.ps3:                                # a PS3 disc image: a CHD of it, or its files, loose or in a SquashFS (not while they are still encrypted)
+            return [(k, target_label(k)) for k in (("chd",) if self.ps3_info.get("encrypted") else ("chd", "folder", "squashfs"))]
         if self.xbox:                               # an Xbox 360 ISO: a CHD of it, or Xenia's ZAR
             return [(k, target_label(k)) for k in ("chd", "zar", "folder")]
         if self.container == "disc":                # GameCube / Wii: Dolphin's formats (a CHD of these runs nowhere)
@@ -5204,6 +5207,29 @@ class Job:
             self.disc, self.platform, self.disc_count = "CD", "PS1", len(self.m3u_chds)
             self.src_files = [p] + self.m3u_chds
             self.size = sum(f.stat().st_size for f in self.src_files)
+            return
+        if ext == ".squashfs":                      # a SquashFS image, as Batocera keeps PS3 games: the game folder's files at its top
+            try:
+                s = SquashFs(p)
+            except UnpackError as e:
+                raise ValueError(str(e)) from None
+            try:
+                ents = s.entries()
+                files = {tuple(x.upper() for x in pp): (o, sz) for pp, f, o, sz in ents if f}
+                o, sz = files.get((b"PS3_GAME", b"PARAM.SFO"), (None, 0))
+                if o is None:
+                    raise ValueError("this SquashFS image doesn't hold a PS3 game (there is no PS3_GAME/PARAM.SFO at its top level); "
+                                     "only PS3 games are read from SquashFS")
+                info = ps3_sfo_info(read_sfo(b"".join(s.read(o, sz)))) if sz < 1 << 20 else {}
+            except UnpackError as e:
+                raise ValueError(str(e)) from None
+            finally:
+                s.close()
+            self.container, self.platform, self.types = "ps3sqfs", "PS3", ["MODE1"]
+            self.ps3_info = dict(info, encrypted=False)
+            self.size, self.src_files = p.stat().st_size, [p]
+            self.zar_raw = sum(sz for _p, f, _o, sz in ents if f)
+            self.auto_type, self.reason = "DVD", "PS3 SquashFS image (Batocera): " + (info.get("title") or "title unknown")
             return
         if ext == ".zar":
             z = ZarArchive(p)
@@ -13233,6 +13259,437 @@ def write_zar(out_path, entries, read, progress=lambda x: None, stopped=lambda: 
     progress(1.0)
 
 
+# --------------------------------------------------------------------------- SquashFS (PS3 games for Batocera)
+# Batocera runs a PS3 game kept as a SquashFS image ('Game.squashfs' in roms/ps3): it mounts the image and RPCS3 boots the game folder
+# inside, so PS3_GAME and PS3_DISC.SFB sit at the image's top. Its wiki makes one with a plain 'mksquashfs "Game.ps3" "Game.squashfs"',
+# which is what this writes: SquashFS 4.0, gzip (zlib) at level 9, 128 KiB blocks, the ends of all files packed together in fragments, a
+# block of zeros stored as a hole, owner root, no extended attributes. The reader takes any SquashFS 4.0 image (gzip, xz, lzma, lz4,
+# and zstd when the 'zstandard' package is there).
+SQFS_MAGIC = 0x73717368
+SQFS_BLOCK = 1 << 17
+SQFS_META = 8192
+SQFS_NONE = 0xFFFFFFFF
+SQFS_RAW = 1 << 24                      # a data block's size with this bit set: stored as it is
+SQFS_COMPRESSORS = {1: "gzip", 2: "lzma", 3: "lzo", 4: "xz", 5: "lz4", 6: "zstd"}
+
+
+class _SqfsMeta:
+    """A SquashFS metadata table being written: 8 KiB pieces, each compressed (or kept as it is when that is no smaller)."""
+
+    def __init__(self, level):
+        self.out, self.buf, self.level, self.starts = bytearray(), bytearray(), level, []
+
+    def ref(self):
+        """Where the next byte goes: (offset of its block in the table) << 16 | (offset inside the block)."""
+        return (len(self.out) << 16) | len(self.buf)
+
+    def add(self, b):
+        self.buf += b
+        while len(self.buf) >= SQFS_META:
+            self._flush(SQFS_META)
+
+    def _flush(self, n):
+        raw = bytes(self.buf[:n])
+        del self.buf[:n]
+        self.starts.append(len(self.out))
+        c = zlib.compress(raw, self.level)
+        self.out += struct.pack("<H", len(c)) + c if len(c) < len(raw) else struct.pack("<H", len(raw) | 0x8000) + raw
+
+    def finish(self):
+        if self.buf:
+            self._flush(len(self.buf))
+        return bytes(self.out)
+
+
+def write_squashfs(out_path, entries, read, progress=lambda x: None, stopped=lambda: False, level=9, mtime=None):
+    """Write a SquashFS 4.0 image of `entries` [(path parts as bytes, is_file, src, size)]; read(src, size) yields each file's bytes.
+    The entries' top level is the image's top level."""
+    from concurrent.futures import ThreadPoolExecutor
+    BS = SQFS_BLOCK
+    mtime = int(time.time()) & 0xFFFFFFFF if mtime is None else mtime
+
+    class N:
+        __slots__ = ("name", "is_file", "kids", "src", "size", "num", "ref", "start", "sizes", "frag", "foff", "sparse")
+
+        def __init__(self, name, is_file, src=None, size=0):
+            self.name, self.is_file, self.src, self.size, self.kids = name, is_file, src, size, {}
+            self.num = self.ref = self.start = self.sparse = self.foff = 0
+            self.sizes, self.frag = [], SQFS_NONE
+
+    root = N(b"", False)
+
+    def where(parts):
+        return "/".join(x.decode("utf-8", "replace") for x in parts) or "the top folder"
+
+    def make_dir(parts):
+        node = root
+        for i, nm in enumerate(parts):
+            kid = node.kids.get(nm)
+            if kid is None:
+                kid = node.kids[nm] = N(nm, False)
+            elif kid.is_file:
+                raise UnpackError(f"{where(parts[:i + 1])} is both a file and a folder")
+            node = kid
+        return node
+
+    files = []
+    for parts, is_file, src, size in entries:
+        for nm in parts:
+            if not nm or nm in (b".", b"..") or b"/" in nm or b"\0" in nm or len(nm) > 256:
+                raise UnpackError(f"the name {nm[:60].decode('utf-8', 'replace')!r} can't be stored in a SquashFS image")
+        if not is_file:
+            make_dir(parts)
+            continue
+        parent = make_dir(parts[:-1])
+        if parts[-1] in parent.kids:
+            raise UnpackError(f"{where(parts)} is in the list twice")
+        node = parent.kids[parts[-1]] = N(parts[-1], True, src, size)
+        files.append(node)
+    total = sum(n.size for n in files) or 1
+
+    def pack(raw, hole=True):
+        if hole and raw.count(0) == len(raw):
+            return b"", 0
+        c = zlib.compress(raw, level)
+        return (c, len(c)) if len(c) < len(raw) else (raw, len(raw) | SQFS_RAW)
+
+    frags, frag_buf = [], bytearray()
+    with open(out_path, "wb") as out, ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
+        out.write(bytes(96))
+        pos = 96
+
+        def put_blocks(node, blocks):
+            nonlocal pos
+            for raw, (c, field) in zip(blocks, pool.map(pack, blocks)):
+                if not field:
+                    node.sparse += len(raw)
+                out.write(c)
+                pos += len(c)
+                node.sizes.append(field)
+
+        def put_frag():
+            nonlocal pos, frag_buf
+            c, field = pack(bytes(frag_buf), hole=False)
+            frags.append((pos, field))
+            out.write(c)
+            pos += len(c)
+            frag_buf = bytearray()
+
+        done = 0
+        for node in files:
+            node.start, got, batch = pos, 0, []
+            buf = bytearray()
+            for piece in read(node.src, node.size):
+                buf += piece
+                got += len(piece)
+                done += len(piece)
+                while len(buf) >= BS:
+                    batch.append(bytes(buf[:BS]))
+                    del buf[:BS]
+                if len(batch) >= 32:
+                    put_blocks(node, batch)
+                    batch = []
+                progress(done / total * 0.98)
+                if stopped():
+                    raise UnpackError("stopped")
+            if got != node.size:
+                raise UnpackError(f"{node.name.decode('utf-8', 'replace')} came out {'shorter' if got < node.size else 'longer'} than it should")
+            if batch:
+                put_blocks(node, batch)
+            if buf:                                            # the end of the file, shorter than a block: into the fragment being filled
+                if len(frag_buf) + len(buf) > BS:
+                    put_frag()
+                node.frag, node.foff = len(frags), len(frag_buf)
+                frag_buf += buf
+        if frag_buf:
+            put_frag()
+
+        # numbers: children before their folder, the top folder last (as mksquashfs does); the inodes are written in the same order
+        order = []
+
+        def number(node):
+            for nm in sorted(node.kids):
+                kid = node.kids[nm]
+                if kid.is_file:
+                    order.append(kid)
+                else:
+                    number(kid)
+            order.append(node)
+        number(root)
+        for i, node in enumerate(order, 1):
+            node.num = i
+        count = len(order)
+        parent_of = {root.num: count + 1}
+        for node in order:
+            if not node.is_file:
+                for kid in node.kids.values():
+                    parent_of[kid.num] = node.num
+
+        inodes, dirs = _SqfsMeta(level), _SqfsMeta(level)
+        for node in order:
+            node.ref = inodes.ref()
+            if node.is_file:
+                ext = node.start >= 1 << 32 or node.size >= 1 << 32 or node.sparse
+                inodes.add(struct.pack("<HHHHII", 9 if ext else 2, 0o644, 0, 0, mtime, node.num))
+                if ext:
+                    inodes.add(struct.pack("<QQQIIII", node.start, node.size, node.sparse, 1, node.frag, node.foff, SQFS_NONE))
+                else:
+                    inodes.add(struct.pack("<IIII", node.start, node.frag, node.foff, node.size))
+                inodes.add(struct.pack(f"<{len(node.sizes)}I", *node.sizes))
+                continue
+            listing = bytearray()
+            kids = [node.kids[nm] for nm in sorted(node.kids)]
+            i = 0
+            while i < len(kids):                               # a header, then up to 256 entries whose inodes share its metadata block
+                blk, base = kids[i].ref >> 16, kids[i].num
+                run = [k for k in kids[i:i + 256]]
+                n = 0
+                while n < len(run) and run[n].ref >> 16 == blk and -32768 <= run[n].num - base <= 32767:
+                    n += 1
+                listing += struct.pack("<III", n - 1, blk, base)
+                for k in run[:n]:
+                    listing += struct.pack("<HhHH", k.ref & 0xFFFF, k.num - base, 2 if k.is_file else 1, len(k.name) - 1) + k.name
+                i += n
+            at = dirs.ref()
+            dirs.add(bytes(listing))
+            links = 2 + sum(1 for k in kids if not k.is_file)
+            if len(listing) + 3 <= 0xFFFF:
+                inodes.add(struct.pack("<HHHHII", 1, 0o755, 0, 0, mtime, node.num) +
+                           struct.pack("<IIHHI", at >> 16, links, len(listing) + 3, at & 0xFFFF, parent_of[node.num]))
+            else:
+                inodes.add(struct.pack("<HHHHII", 8, 0o755, 0, 0, mtime, node.num) +
+                           struct.pack("<IIIIHHI", links, len(listing) + 3, at >> 16, parent_of[node.num], 0, at & 0xFFFF, SQFS_NONE))
+
+        def put(b):
+            nonlocal pos
+            out.write(b)
+            pos += len(b)
+
+        def table(meta):                                       # metadata blocks, then the list of where each one starts
+            start = pos
+            blob = meta.finish()
+            put(blob)
+            at = pos
+            put(struct.pack(f"<{len(meta.starts)}Q", *(start + s for s in meta.starts)))
+            return at
+
+        inode_at = pos
+        put(inodes.finish())
+        dir_at = pos
+        put(dirs.finish())
+        frag_at = pos
+        if frags:
+            fm = _SqfsMeta(level)
+            for start, field in frags:
+                fm.add(struct.pack("<QII", start, field, 0))
+            frag_at = table(fm)
+        im = _SqfsMeta(level)
+        im.add(struct.pack("<I", 0))
+        id_at = table(im)
+        used = pos
+        put(bytes(-pos % 4096))                                # padded to 4 KiB, as mksquashfs does, for loop devices
+        out.seek(0)
+        out.write(struct.pack("<IIIIIHHHHHHQQQQQQQQ", SQFS_MAGIC, count, mtime, BS, len(frags), 1, 17, 0x0220, 1, 4, 0,
+                              root.ref, used, id_at, 0xFFFFFFFFFFFFFFFF, inode_at, dir_at, frag_at, 0xFFFFFFFFFFFFFFFF))
+    progress(1.0)
+
+
+class SquashFs:
+    """A SquashFS 4.0 image, read: entries() lists its folders and files, read() gives a file's bytes."""
+
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        try:
+            sb = self.f.read(96)
+            if len(sb) < 96:
+                raise UnpackError("this file is too short to be a SquashFS image")
+            (magic, self.count, _t, self.bs, self.nfrags, comp, blog, self.flags, _ids, major, minor, self.root, self.used, _id, _x,
+             self.itab, self.dtab, self.ftab, _e) = struct.unpack("<IIIIIHHHHHHQQQQQQQQ", sb)
+            if magic != SQFS_MAGIC:
+                raise UnpackError("this isn't a SquashFS image (it doesn't start with 'hsqs')")
+            if (major, minor) != (4, 0) or self.bs != 1 << blog or not 4096 <= self.bs <= 1 << 20:
+                raise UnpackError(f"this SquashFS image is version {major}.{minor} or has a block size this program doesn't read; only 4.0 is read")
+            self.dec = self._decompressor(comp)
+            self.cache = {}
+            self.frags = []
+            if self.nfrags:
+                n = (self.nfrags * 16 + SQFS_META - 1) // SQFS_META
+                self.f.seek(self.ftab)
+                ptrs = struct.unpack(f"<{n}Q", self.f.read(8 * n))
+                raw = b"".join(self._meta(p)[0] for p in ptrs)
+                self.frags = [struct.unpack_from("<QI", raw, i * 16) for i in range(self.nfrags)]
+        except BaseException:
+            self.f.close()
+            raise
+
+    @staticmethod
+    def _decompressor(comp):
+        name = SQFS_COMPRESSORS.get(comp, f"number {comp}")
+        if comp == 1:
+            return lambda b, n: zlib.decompress(b)
+        if comp == 4:
+            return lambda b, n: lzma.decompress(b, lzma.FORMAT_XZ)
+        if comp == 2:
+            return lambda b, n: lzma.decompress(b, lzma.FORMAT_ALONE)
+        if comp == 5:
+            return lambda b, n: lz4_decompress(b, n, exact=False)
+        if comp == 6:
+            try:
+                import zstandard
+            except ImportError:
+                raise UnpackError("this SquashFS image is compressed with zstd, and reading it needs the 'zstandard' package") from None
+            d = zstandard.ZstdDecompressor()
+            return lambda b, n: d.decompress(b, max_output_size=n)
+        raise UnpackError(f"this SquashFS image is compressed with {name}, which this program doesn't read (gzip, xz, lzma, lz4 and zstd are)")
+
+    def _meta(self, pos):
+        """The metadata block at pos -> (its bytes, where the next one starts)."""
+        hit = self.cache.get(pos)
+        if hit is None:
+            self.f.seek(pos)
+            h = self.f.read(2)
+            if len(h) < 2:
+                raise UnpackError("the SquashFS image ends too early (it is damaged or was cut short)")
+            n = struct.unpack("<H", h)[0]
+            raw = self.f.read(n & 0x7FFF)
+            if len(raw) != (n & 0x7FFF):
+                raise UnpackError("the SquashFS image ends too early (it is damaged or was cut short)")
+            try:
+                data = raw if n & 0x8000 else self.dec(raw, SQFS_META)
+            except Exception:
+                raise UnpackError("a part of the SquashFS image's file table can't be unpacked (it is damaged)") from None
+            if len(self.cache) > 4096:
+                self.cache.clear()
+            hit = self.cache[pos] = (data, pos + 2 + (n & 0x7FFF))
+        return hit
+
+    def _meta_read(self, table, ref, n):
+        """n bytes of a metadata table, starting at ref (block << 16 | offset) -> (bytes, the ref just after them)."""
+        blk, off = table + (ref >> 16), ref & 0xFFFF
+        out = bytearray()
+        while len(out) < n:
+            data, nxt = self._meta(blk)
+            if off >= len(data):
+                if off > len(data) or nxt >= self.used:
+                    raise UnpackError("the SquashFS image's file table points outside itself (it is damaged)")
+                blk, off = nxt, 0
+                continue
+            take = data[off:off + n - len(out)]
+            out += take
+            off += len(take)
+            if off >= len(data) and len(out) < n:
+                blk, off = nxt, 0
+        return bytes(out), ((blk - table) << 16) | off
+
+    def _inode(self, ref):
+        h, at = self._meta_read(self.itab, ref, 16)
+        kind = struct.unpack_from("<H", h)[0]
+        if kind == 1:
+            b, _ = self._meta_read(self.itab, at, 16)
+            blk, _n, size, off, _p = struct.unpack("<IIHHI", b)
+            return {"dir": True, "blk": blk, "off": off, "size": size}
+        if kind == 8:
+            b, _ = self._meta_read(self.itab, at, 24)
+            _n, size, blk, _p, _c, off, _x = struct.unpack("<IIIIHHI", b)
+            return {"dir": True, "blk": blk, "off": off, "size": size}
+        if kind in (2, 9):
+            if kind == 2:
+                b, at = self._meta_read(self.itab, at, 16)
+                start, frag, foff, size = struct.unpack("<IIII", b)
+            else:
+                b, at = self._meta_read(self.itab, at, 40)
+                start, size, _s, _n, frag, foff, _x = struct.unpack("<QQQIIII", b)
+            nb = size // self.bs if frag != SQFS_NONE else (size + self.bs - 1) // self.bs
+            sizes = struct.unpack(f"<{nb}I", self._meta_read(self.itab, at, 4 * nb)[0]) if nb else ()
+            if frag != SQFS_NONE and frag >= len(self.frags):
+                raise UnpackError("a file in the SquashFS image points at a fragment that isn't there (it is damaged)")
+            return {"dir": False, "start": start, "size": size, "sizes": sizes, "frag": frag, "foff": foff}
+        what = "a link" if kind in (3, 10) else "a device, pipe or socket"
+        raise UnpackError(f"the SquashFS image holds {what}, which a game folder can't have; it was not read")
+
+    def _listing(self, ino):
+        n = ino["size"] - 3
+        if n <= 0:
+            return []
+        b, _ = self._meta_read(self.dtab, (ino["blk"] << 16) | ino["off"], n)
+        out, i = [], 0
+        while i < n:
+            cnt, blk, _base = struct.unpack_from("<III", b, i)
+            i += 12
+            for _ in range(cnt + 1):
+                off, _d, _t, ln = struct.unpack_from("<HhHH", b, i)
+                i += 8
+                out.append((b[i:i + ln + 1], (blk << 16) | off))
+                i += ln + 1
+        return out
+
+    def entries(self):
+        """[(path parts as bytes, is_file, inode, size)], folders before what is in them."""
+        out, seen = [], set()
+
+        def walk(ino, parts, depth):
+            if depth > 64:
+                raise UnpackError("the SquashFS image's folders go too deep (it is damaged)")
+            for nm, ref in self._listing(ino):
+                if ref in seen:
+                    raise UnpackError("the SquashFS image's folders loop back on themselves (it is damaged)")
+                seen.add(ref)
+                kid = self._inode(ref)
+                p = parts + (nm,)
+                out.append((p, not kid["dir"], kid, 0 if kid["dir"] else kid["size"]))
+                if kid["dir"]:
+                    walk(kid, p, depth + 1)
+        top = self._inode(self.root)
+        if not top["dir"]:
+            raise UnpackError("the SquashFS image's top isn't a folder")
+        walk(top, (), 0)
+        return out
+
+    def _block(self, pos, field, n):
+        if not field:
+            return bytes(n)
+        ln = field & ~SQFS_RAW & 0xFFFFFFFF
+        self.f.seek(pos)
+        raw = self.f.read(ln)
+        if len(raw) != ln:
+            raise UnpackError("the SquashFS image ends too early (it is damaged or was cut short)")
+        if field & SQFS_RAW:
+            return raw
+        try:
+            return self.dec(raw, self.bs)
+        except Exception:
+            raise UnpackError("a block of the SquashFS image can't be unpacked (it is damaged)") from None
+
+    def read(self, ino, size, chunk=1 << 20):
+        left, pos = ino["size"], ino["start"]
+        for field in ino["sizes"]:
+            want = min(self.bs, left)
+            b = self._block(pos, field, want)
+            if len(b) != want:
+                raise UnpackError("a block of the SquashFS image came out the wrong size (it is damaged)")
+            pos += field & ~SQFS_RAW & 0xFFFFFFFF
+            left -= want
+            yield b
+        if left > 0:
+            start, field = self.frags[ino["frag"]]
+            b = self._block(start, field, self.bs)
+            if len(b) < ino["foff"] + left:
+                raise UnpackError("a fragment of the SquashFS image is shorter than the files that use it (it is damaged)")
+            yield b[ino["foff"]:ino["foff"] + left]
+
+    def close(self):
+        self.f.close()
+
+
+def squashfs_source(path):
+    s = SquashFs(path)
+    try:
+        return s.entries(), s.read, s.close
+    except BaseException:
+        s.close()
+        raise
+
+
 # --------------------------------------------------------------------------- keys from the user's own emulator
 # Some conversions need a console's keys (the Wii's common key, the PS3 package key, ...). This program contains none of them and never downloads
 # them, nor any emulator. Instead the user points it once at an emulator release they already have (its folder, its program file, or the .zip,
@@ -16731,7 +17188,7 @@ class App:
         self.update_status_idle()
 
     GENERIC_TARGETS = (("chd", "→ CHD"), ("cue", "→ CUE/BIN"), ("iso", "→ ISO"), ("pbp", "→ PlayStation PBP"),
-                       ("cdi", "→ DiscJuggler CDI"), ("vcd", "→ POPStarter VCD"), ("cso", "→ CSO"), ("cso2", "→ CSO version 2 (real PSP only)"), ("zar", "→ ZAR (Xbox 360, PS4; PS3 experimental)"), ("folder", "→ Game folder (Xbox 360)"), ("zso", "→ ZSO"), ("ecm", "→ ECM"),
+                       ("cdi", "→ DiscJuggler CDI"), ("vcd", "→ POPStarter VCD"), ("cso", "→ CSO"), ("cso2", "→ CSO version 2 (real PSP only)"), ("zar", "→ ZAR (Xbox 360, PS4; PS3 experimental)"), ("squashfs", "→ SquashFS (PS3, for Batocera)"), ("folder", "→ Game folder (Xbox 360)"), ("zso", "→ ZSO"), ("ecm", "→ ECM"),
                        ("rvz", "→ RVZ (Wii / GameCube)"), ("wbfs", "→ WBFS (Wii)"), ("gcz", "→ GCZ"), ("wux", "→ WUX (Wii U)"), ("wud", "→ WUD (Wii U)"), ("verify", "Verify (CHD files)"),
                        ("recompress", "Recompress (CHD files)"))
 
@@ -17644,7 +18101,7 @@ class App:
                 continue
             elif e == ".chd" or e in (".cue", ".gdi", ".toc", ".iso", ".pbp", ".cdi", ".vcd", ".zar", ".mds", ".nrg", ".ccd", ".cso", ".zso", ".ecm",
                                     ".gcm", ".gcz", ".rvz", ".wia", ".wbfs", ".ciso", ".wux", ".wud", ".pkg", ".nsp", ".xci", ".nup",
-                                    ".3ds", ".cci", ".cxi", ".3dsx", ".zcci", ".zcxi", ".z3dsx", ".cia", ".z64", ".v64", ".n64", ".smc", ".sfc", ".pce", ".tg16", ".nds", ".dsi"):
+                                    ".3ds", ".cci", ".cxi", ".3dsx", ".zcci", ".zcxi", ".z3dsx", ".cia", ".z64", ".v64", ".n64", ".smc", ".sfc", ".pce", ".tg16", ".nds", ".dsi", ".squashfs"):
                 found.append(f)
             elif (e in (".md", ".gen", ".smd") and is_md_rom(f)) or (e in (".swc", ".fig") and is_snes_rom(f)) or (e == ".sgx" and is_pce_rom(f)):   # names shared with other kinds of file: the contents decide
                 found.append(f)
@@ -18036,7 +18493,16 @@ class App:
 
     def out_stem(self, job, o):
         """The output file's name: the source's, or built from the game ID and title when Settings, Formats says so."""
-        fmt = (o.get("name_format") or "%FILENAME%").strip()
+        stem = self._out_stem(job, o)
+        t = (job.target or "").partition("_d")[0]
+        if job.container == "ps3folder" and t == "squashfs" and stem.lower().endswith(".ps3"):
+            stem = stem[:-4]                          # Batocera's game folder 'Game.ps3' becomes 'Game.squashfs', as its wiki names it
+        elif job.container == "ps3sqfs" and t == "folder" and not stem.lower().endswith(".ps3"):
+            stem += ".ps3"                            # and back: Batocera knows a PS3 game folder by its '.ps3' ending
+        return stem
+
+    def _out_stem(self, job, o):
+        fmt =(o.get("name_format") or "%FILENAME%").strip()
         if job.container == "ps4folder":              # shadPS4 pairs a game with its patch by these names, so no other naming applies
             return ps4_zar_stem(job.ps4, job.home.name)
         if job.container == "ps4pkg":                 # likewise for a package: a ZAR named as above, a folder as shadPS4's installer names it
@@ -18111,7 +18577,7 @@ class App:
         ext = job.path.suffix.lower()
         return (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
             (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
-            (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts", "psppkg")) or (t in ("nup", "nup_raw") and job.container == "nup") or t in ("cue_fix", "art", "zar", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
+            (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts", "psppkg", "ps3sqfs")) or (t in ("nup", "nup_raw") and job.container == "nup") or t in ("cue_fix", "art", "zar", "squashfs", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
 
     def needs_chdman(self, job):
         """Whether this item's conversion runs chdman: making, reading or checking a CHD, or passing through one. The others work without it."""
@@ -18622,7 +19088,9 @@ class App:
             return self.do_cso_to_iso(job, o)
         if t == "xiso" or (t == "iso" and job.container in ("zar", "xfolder")):
             return self.do_zar_to_iso(job, o)
-        if t == "iso" and job.container == "ps3folder":
+        if t == "squashfs":
+            return self.do_to_squashfs(job, o)
+        if t == "iso" and job.container in ("ps3folder", "ps3sqfs"):
             return self.do_ps3_to_iso(job, o)
         if t == "iso" and job.container == "ps3parts":
             return self.do_join_ps3(job, o)
@@ -19519,6 +19987,57 @@ class App:
         if o["delete_src"]:
             self.remove_sources(job, o)
 
+    def do_to_squashfs(self, job, o):
+        """A PS3 game folder or decrypted disc image -> a SquashFS image of the game's files, as Batocera runs PS3 games ('Game.squashfs' in
+        roms/ps3): PS3_GAME and PS3_DISC.SFB at its top, made as 'mksquashfs "Game.ps3" "Game.squashfs"' makes it. With 'verify' on, the image is
+        read back against the source."""
+        out, _, skip = self.handle_exists(job, self.output_path(job, o, ".squashfs"), o)
+        if skip:
+            return
+        part = out.with_name(out.name + ".part")
+        what = "game folder" if job.container == "ps3folder" else "disc image"
+        self.post("log", f"\n{job.path.name}  [PS3 {what} → SquashFS, for Batocera]", "info")
+        prog, verify, stop = self.cso_progress(job, "Making SquashFS"), self.verify_wanted(), lambda: self.stop_flag
+        try:
+            if job.ps3_info.get("encrypted"):
+                raise UnpackError("this PS3 disc image is still encrypted, so its files would go into the SquashFS unreadable. Decrypt it first")
+            ents, read, close = self.ps3_job_source(job, bool(o.get("ps3_update")))
+            try:
+                if not any(e[1] and [x.upper() for x in e[0]] == [b"PS3_GAME", b"USRDIR", b"EBOOT.BIN"] for e in ents):
+                    self.post("log", f"{job.path.name}: PS3_GAME/USRDIR/EBOOT.BIN is missing, so RPCS3 may not find the game to start.", "warn")
+                write_squashfs(part, ents, read, lambda x: prog(x * (0.6 if verify else 1.0)), stop)
+                if verify:
+                    self.post("log", "Reading the new SquashFS image back against the source…", "info")
+                    e2, r2, c2 = squashfs_source(part)
+                    try:
+                        if not entries_match((ents, read), (e2, r2), lambda x: prog(0.6 + x * 0.4), stop):
+                            raise UnpackError("the SquashFS image that was built didn't match what it came from; it was discarded")
+                    finally:
+                        c2()
+            finally:
+                close()
+            prog(1.0)
+            os.replace(part, out)
+        except UnpackError as e:
+            if self.stop_flag:
+                job.status = "Stopped"
+            else:
+                job.status, job.result = "Failed (can't build)", str(e)
+                self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        except OSError as e:
+            job.status, job.result = "Failed (disk)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        finally:
+            part.unlink(missing_ok=True)
+        job.out_path, job.out_size = out, out.stat().st_size
+        job.status, job.result = "Done", f"→ {out.name}"
+        self.post("log", f"OK  {out}  ({fmt_size(job.size)} → {fmt_size(job.out_size)})", "ok")
+        self.post("log", f"{out.name}: put it in Batocera's roms/ps3 folder as it is; Batocera opens it and RPCS3 runs the game inside.", "info")
+        if o["delete_src"]:
+            self.remove_sources(job, o)
+
     def rm_parts(self, base):
         """Delete base and base.0, base.1 ... (the leftovers of a PS3 image that did not finish)."""
         base = Path(base)
@@ -19529,13 +20048,30 @@ class App:
         except OSError:
             pass
 
+    def ps3_job_source(self, job, keep):
+        """(entries, read, close) of a PS3 game's files: its folder, its SquashFS image, or its disc image (one file or its pieces). The files in
+        PS3_UPDATE (a system update that no emulator uses) are left out unless keep; the folder itself stays. Says so in the log when it does."""
+        if job.container == "ps3folder":
+            ents, read, close = ps3_folder_source(job.path, keep)
+            dropped = not keep and _child(job.path, "PS3_UPDATE") is not None
+        else:
+            ents, read, close = (squashfs_source(job.path) if job.container == "ps3sqfs"
+                                 else ps3_iso_source(job.src_files if job.container == "ps3parts" else job.path))
+            inside = [len(e[0]) > 1 and e[0][0].upper() == b"PS3_UPDATE" for e in ents]
+            dropped = not keep and any(e[1] and i for e, i in zip(ents, inside))
+            ents = [e for e, i in zip(ents, inside) if not (dropped and i)]
+        if dropped:
+            self.post("log", f"{job.path.name}: the files in PS3_UPDATE (a system update that no emulator uses) are left out; the folder is kept, empty. "
+                             "Settings, Formats can keep them.", "info")
+        return ents, read, close
+
     def ps3_to_iso(self, job, dest, prog, split=False):
-        """The files of a PS3 game folder -> a PS3 disc image at dest (or parts dest.0, dest.1 ...). Returns the files written. With
-        'verify' on, the finished image is read back against the folder."""
+        """The files of a PS3 game folder (or SquashFS image) -> a PS3 disc image at dest (or parts dest.0, dest.1 ...). Returns the files written.
+        With 'verify' on, the finished image is read back against the source."""
         verify = self.verify_wanted()
         stop = lambda: self.stop_flag  # noqa: E731
         keep = bool(getattr(self, "cur_opts", {}).get("ps3_update"))
-        ents, read, close = ps3_folder_source(job.path, keep)
+        ents, read, close = self.ps3_job_source(job, keep)
         try:
             sfo = next((e for e in ents if e[1] and [x.upper() for x in e[0]] == [b"PS3_GAME", b"PARAM.SFO"]), None)
             info = ps3_sfo_info(read_sfo(b"".join(read(sfo[2], sfo[3])))) if sfo is not None and sfo[3] < 1 << 20 else {}
@@ -19543,9 +20079,6 @@ class App:
                 self.post("log", f"{job.path.name}: PS3_GAME\\PARAM.SFO is missing or unreadable, so the image is made without a game ID in its header.", "warn")
             if not any(e[1] and [x.upper() for x in e[0]] == [b"PS3_DISC.SFB"] for e in ents):
                 self.post("log", f"{job.path.name}: PS3_DISC.SFB is missing. The image is made anyway: RPCS3 doesn't need that file, a real PS3 does.", "warn")
-            if not keep and _child(job.path, "PS3_UPDATE") is not None:
-                self.post("log", f"{job.path.name}: the files in PS3_UPDATE (a system update that no emulator uses) are left out; the folder is kept, empty. "
-                                 "Settings, Formats can keep them.", "info")
             files = build_ps3_iso(ents, dest, read, info.get("id", ""), lambda x: prog(x * (0.55 if verify else 1.0)), stop, split=split)
             if verify:
                 self.post("log", "Reading the new disc image back against the folder…", "info")
@@ -19572,7 +20105,7 @@ class App:
         if skip:
             return
         part = out.with_name(out.name + ".part")
-        self.post("log", f"\n{job.path.name}  [PS3 game folder → ISO]" + ("  (split into 4 GB parts)" if split else ""), "info")
+        self.post("log", f"\n{job.path.name}  [PS3 {'SquashFS image' if job.container == 'ps3sqfs' else 'game folder'} → ISO]" + ("  (split into 4 GB parts)" if split else ""), "info")
         try:
             files = self.ps3_to_iso(job, part, self.cso_progress(job, "Building ISO"), split=split)
             for old in [out] + [out.with_name(out.name + f".{i}") for i in range(200)]:      # leftovers of an earlier run that is being replaced
@@ -20320,8 +20853,9 @@ class App:
         """The files of a disc image (or a ZAR) -> a game folder: Xbox 360, PlayStation 3, or any other plain ISO 9660 disc."""
         if iso is None and job.container in ("zar", "xfolder"):
             return self.xbox_to_folder(job, dest, prog)
-        if iso is None and job.container in ("pszar", "ps4pkg", "vitazip", "ps5pkg"):     # a PS4, PS3, PS5 or PS Vita ZAR, a PS4 or PS5 package, or a Vita dump's zip: names are UTF-8
-            ents, read, close = (zar_source(job.path) if job.container == "pszar" else ps4_pkg_source(job.path) if job.container == "ps4pkg"
+        if iso is None and job.container in ("pszar", "ps3sqfs", "ps4pkg", "vitazip", "ps5pkg"):     # a PS4, PS3, PS5 or PS Vita ZAR, a PS3 SquashFS, a PS4 or PS5 package, or a Vita dump's zip: names are UTF-8
+            ents, read, close = (zar_source(job.path) if job.container == "pszar" else squashfs_source(job.path) if job.container == "ps3sqfs"
+                                 else ps4_pkg_source(job.path) if job.container == "ps4pkg"
                                  else ps5_pkg_source(job.path) if job.container == "ps5pkg" else vita_job_source(job.path, job.container))
             try:
                 self.unpack_entries(job, ents, read, dest, prog, "utf-8", lambda r: ps3_folder_source(r, True))
@@ -21887,7 +22421,7 @@ def cli_main(argv):
     ap.add_argument("--no-m3u", action="store_true", help="don't write .m3u playlists for multi-disc games")
     ap.add_argument("--no-space-check", action="store_true", help="don't check for enough free disk space before each conversion")
     ap.add_argument("--ps3-split", action="store_true", help="PS3: split ISOs of more than 4 GB into .iso.0, .iso.1 ... parts (for FAT32 drives)")
-    ap.add_argument("--ps3-update", action="store_true", help="PS3: keep the PS3_UPDATE folder when making an ISO")
+    ap.add_argument("--ps3-update", action="store_true", help="PS3: keep the PS3_UPDATE folder when making an ISO, ZAR or SquashFS")
     ap.add_argument("--no-scrub", action="store_true", help="WBFS: keep all data, don't leave out what nothing uses")
     ap.add_argument("--art", metavar="DIR", help="your PBP artwork folder (one subfolder per game)")
     ap.add_argument("--no-cards", action="store_true", help="don't draw title cards for PBPs without artwork")
