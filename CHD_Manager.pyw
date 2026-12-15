@@ -44,6 +44,7 @@ FROZEN = getattr(sys, "frozen", False)          # True when running as the packa
 HERE = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
 BUNDLE = HERE                                   # where the program's own files are (the same as HERE, except in the AppImage)
 APPIMAGE = ""                                   # the .AppImage file this copy runs from, if it does
+OS_NAME = "Windows" if os.name == "nt" else "macOS" if sys.platform == "darwin" else "Linux"   # for messages that name the system
 
 
 def _appimage_home():
@@ -921,14 +922,14 @@ def build_suggestions(jobs, out_hint=None):
     n_dvd = len(conv) - n_cd
     total = sum(j.size for j in conv)
 
-    # threads: leave headroom for Windows. (Measured: chdman needs only ~30-50 MB even at 24 threads, so RAM
+    # threads: leave headroom for the system. (Measured: chdman needs only ~30-50 MB even at 24 threads, so RAM
     # is not a limit; CPU contention is what makes a weak PC feel frozen.)
     if cores <= 2:
-        threads, why_t = 1, f"Detected {cores} thread(s). Using 1 leaves the rest for Windows."
+        threads, why_t = 1, f"Detected {cores} thread(s). Using 1 leaves the rest for {OS_NAME}."
     elif cores <= 11:
-        threads, why_t = cores - 1, f"Detected {cores} threads. Using {cores - 1} leaves 1 free so Windows stays responsive."
+        threads, why_t = cores - 1, f"Detected {cores} threads. Using {cores - 1} leaves 1 free so {OS_NAME} stays responsive."
     else:
-        threads, why_t = cores - 2, f"Detected {cores} threads. Using {cores - 2} leaves 2 free so Windows stays responsive."
+        threads, why_t = cores - 2, f"Detected {cores} threads. Using {cores - 2} leaves 2 free so {OS_NAME} stays responsive."
     if ram and ram < 2:
         threads = min(threads, 2)
         why_t += f" Only {ram:.1f} GB RAM, so capped at 2."
@@ -951,7 +952,7 @@ def build_suggestions(jobs, out_hint=None):
           "below your other programs and the PC stays usable. It still uses all free CPU time when you're idle.")
          if potato else
          f"Not needed: {cores} threads" + (f" and {ram:.0f} GB RAM" if ram else "") +
-         " is plenty, and the spare threads already keep Windows responsive. You can still tick it in Settings, Convert page."),
+         f" is plenty, and the spare threads already keep {OS_NAME} responsive. You can still tick it in Settings, Convert page."),
         ("If output exists", "Skip", "Never overwrites a CHD you already made; re-run safely after an interruption."),
         ("Verify after create", "On", "Checks each CHD's SHA-1 before you trust it (and before any source is recycled)."),
     ]
@@ -15719,6 +15720,8 @@ def sentence(text):
 def plain_exc(e):
     """An exception raised while reading a file -> a sentence a person can act on."""
     if isinstance(e, PermissionError) or getattr(e, "winerror", None) in (5, 32):
+        if os.name != "nt":
+            return sentence("the file can't be read: your account may not have permission to read it")
         return sentence("the file is in use by another program or can't be read. If it is a disc image, Windows may have mounted it as a drive: "
                         "right-click that drive, choose Eject, and add the file again")
     if isinstance(e, OSError):
@@ -16132,7 +16135,7 @@ class App:
         row(f, 2, "Threads", tf)
         row(f, 3, "If output exists", ttk.Combobox(f, textvariable=v["exists"], width=11, state="readonly",
                                                     values=["Skip", "Overwrite", "Rename"]))
-        ttk.Checkbutton(f, text="Run chdman at low priority (keeps Windows responsive)", variable=v["low_priority"]).grid(
+        ttk.Checkbutton(f, text=f"Run chdman at low priority (keeps {OS_NAME} responsive)", variable=v["low_priority"]).grid(
             row=8, column=0, columnspan=2, sticky="w")
         ttk.Label(f, style="Muted.TLabel", wraplength=560, justify="left",
                   text="Tip: 'Fast' uses zlib only, the safest pick if an emulator rejects a CHD "
@@ -17957,7 +17960,7 @@ class App:
         self.root.clipboard_clear()
         self.root.clipboard_append(self.support_report())
         self.notify("A report has been copied. Paste it into your message when you ask for help. It holds the program version, "
-                    "your Windows version, and the latest log lines (file names are in there, your user name is hidden).")
+                    f"your {OS_NAME} version, and the latest log lines (file names are in there, your user name is hidden).")
 
     def open_log_folder(self):
         p = log_path()
@@ -18260,8 +18263,8 @@ class App:
             "On. Right-click a disc image or a folder and choose 'Convert with Game Format Converter Enhanced' to convert it at once, 'Convert with "
             "Game Format Converter Enhanced to' to pick the format, or 'Add to Game Format Converter Enhanced' to put it in the list. Select several files and they all go "
             "into one window." if on else
-            "Off. Turn it on to right-click a disc image or a folder and convert it from the menu. It only changes your own Windows "
-            "account (no administrator needed), and this button takes it out again."))
+            "Off. Turn it on to right-click a disc image or a folder and convert it from the menu. It only changes your own "
+            + ("Windows account" if os.name == "nt" else "user account") + " (no administrator needed), and this button takes it out again."))
 
     def on_ctx_toggle(self):
         try:
@@ -21831,7 +21834,7 @@ class App:
         return "\n".join([
             f"Game Format Converter Enhanced {APP_VER} ({'exe' if FROZEN else 'script'})",
             f"chdman {self.chd_version or 'not found'}" + ("" if self.has_dvd else " (no createdvd)"),
-            f"Windows: {platform.platform()}",
+            f"{OS_NAME}: {platform.platform()}",
             f"Python {sys.version.split()[0]}, Tk {tk.TkVersion}",
             f"CPU threads: {os.cpu_count()}" + (f", RAM: {ram:.0f} GB" if ram else ""),
             f"Settings: threads {self.v['threads'].get()}, compression {self.v['compression'].get()}, "
