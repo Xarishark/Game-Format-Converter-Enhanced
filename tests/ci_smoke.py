@@ -144,6 +144,61 @@ def check_ps3_squashfs(m, tmp):
     print("ok  PS3 folder -> SquashFS -> folder, every file identical")
 
 
+def check_ncz_module(m, tmp):
+    """An NCZ made from a made-up 'encrypted' NCA (an invented key, and a second range with its own counter, as an update's patch has) reads back
+    as that NCA: block compressed as this program writes it, and as one zstd stream as nsz writes by default."""
+    import zstandard
+    from concurrent.futures import ThreadPoolExecutor
+    size = 0x4000 + (3 << 20) + 0x1200
+    plain = bytes(m.NCA_HEAD) + (b"Switch NSZ test data " * (size // 21 + 1))[:size - m.NCA_HEAD]
+    key, ctr1, ctr2 = os.urandom(16), os.urandom(8) + bytes(8), os.urandom(8) + bytes(8)
+    ranges = [(m.NCA_HEAD, 0x200000, 3, key, ctr1), (m.NCA_HEAD + 0x200000, size - m.NCA_HEAD - 0x200000, 4, key, ctr2)]
+    rs = m.ncz_index(ranges)
+    nca = bytes(plain[:m.NCZ_HEAD]) + m.ncz_crypt(rs, m.NCZ_HEAD, plain[m.NCZ_HEAD:])
+    src = tmp / "test.nca"
+    src.write_bytes(nca)
+    with open(src, "rb") as f, open(tmp / "block.ncz", "w+b") as out, ThreadPoolExecutor(2) as pool:
+        dg = m.ncz_write(out, f, 0, size, ranges, 3, pool, 2, lambda: False, lambda n: None)
+        assert dg == hashlib.sha256(nca).digest(), "ncz_write's checksum isn't the NCA's"
+    table = b"NCZSECTN" + len(ranges).to_bytes(8, "little") + b"".join(
+        o.to_bytes(8, "little") + s.to_bytes(8, "little") + t.to_bytes(8, "little") + bytes(8) + k + c for o, s, t, k, c in ranges)
+    (tmp / "solid.ncz").write_bytes(nca[:m.NCZ_HEAD] + table + zstandard.ZstdCompressor(level=3).compress(plain[m.NCZ_HEAD:]))
+    for kind in ("block", "solid"):
+        p = tmp / f"{kind}.ncz"
+        with open(p, "rb") as f:
+            r = m.NczReader(f, 0, p.stat().st_size)
+            assert r.size == size, f"{kind} NCZ: size {r.size}, not {size}"
+            got = b"".join(r.read(pos, 0x30000) for pos in range(0, size, 0x30000))
+            assert got == nca, f"the {kind} NCZ doesn't read back as the NCA"
+            assert r.read(0x5123, 0x777) == nca[0x5123:0x5123 + 0x777], f"the {kind} NCZ reads wrong after going back"
+    print("ok  NCZ (block and solid) read back as the NCA, with two AES-CTR ranges")
+
+
+def check_nsz(m, tmp):
+    """A made-up decrypted Switch package (one NCA whose header and data are stored as they are, so no keys are needed) -> NSZ -> NSP: the same file."""
+    d = tmp / "switch"
+    d.mkdir()
+    size = 0x4000 + (2 << 20)
+    h = bytearray(m.NCA_HEAD)
+    h[0x200:0x204] = b"NCA3"
+    h[0x205] = 0                                                    # a program NCA: the kind that gets compressed
+    h[0x208:0x210] = size.to_bytes(8, "little")
+    h[0x210:0x218] = (0x0100000000C1C000).to_bytes(8, "little")
+    h[0x240:0x248] = (m.NCA_HEAD // 0x200).to_bytes(4, "little") + (size // 0x200).to_bytes(4, "little")
+    h[0x400 + 4] = 1                                                # its one section is stored as it is
+    body = (b"decrypted game data " * (size // 20 + 1))[:size - m.NCA_HEAD - 4096] + os.urandom(4096)
+    nca = d / "nca.bin"
+    nca.write_bytes(bytes(h) + body)
+    src = d / "CI Test.nsp"
+    m.build_nsp([("0123456789abcdef0123456789abcdef.nca", size, nca, 0)], src)
+    cli(src, "--to", "nsz", "-o", d / "nsz")
+    nsz = d / "nsz" / "CI Test.nsz"
+    assert nsz.is_file() and nsz.stat().st_size < src.stat().st_size // 2, "the NSZ wasn't made, or isn't compressed"
+    cli(nsz, "--to", "nsp", "-o", d / "back")
+    assert digest(d / "back" / "CI Test.nsp") == digest(src), "the NSZ didn't unpack to the same NSP"
+    print("ok  Switch NSP -> NSZ -> NSP, the same file")
+
+
 def check_updater(m):
     v = m.APP_VER
     kinds = {"win64": "win64.zip", "win-arm64": "win-arm64.zip", "appimage": "x86_64.AppImage",
@@ -177,6 +232,8 @@ def main():
             check_n64(tmp)
             check_ps4_zar(m, tmp)
             check_ps3_squashfs(m, tmp)
+            check_ncz_module(m, tmp)                  # uses the computer's AES library; macOS's is not one a program may load, so not with --no-conversions
+            check_nsz(m, tmp)
     print("all checks passed")
 
 

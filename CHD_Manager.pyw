@@ -97,7 +97,7 @@ def scrub_private(text):
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 CD_MAX_BYTES = 737_280_000          # 80-minute CD: 360,000 sectors * 2048 bytes
-SRC_EXTS = {".cue", ".gdi", ".toc", ".iso", ".bin", ".pbp", ".cdi", ".vcd", ".zar", ".mds", ".mdf", ".nrg", ".ccd", ".img", ".sub", ".m3u", ".cso", ".zso", ".ecm", ".pkg", ".nsp", ".xci", ".nup", ".gcm", ".gcz", ".rvz", ".wia", ".wbfs", ".ciso", ".wux", ".wud", ".3ds", ".cci", ".cxi", ".3dsx", ".zcci", ".zcxi", ".z3dsx", ".cia", ".z64", ".v64", ".n64", ".smc", ".sfc", ".smd", ".pce", ".tg16", ".nds", ".dsi", ".squashfs"}
+SRC_EXTS = {".cue", ".gdi", ".toc", ".iso", ".bin", ".pbp", ".cdi", ".vcd", ".zar", ".mds", ".mdf", ".nrg", ".ccd", ".img", ".sub", ".m3u", ".cso", ".zso", ".ecm", ".pkg", ".nsp", ".xci", ".nsz", ".nup", ".gcm", ".gcz", ".rvz", ".wia", ".wbfs", ".ciso", ".wux", ".wud", ".3ds", ".cci", ".cxi", ".3dsx", ".zcci", ".zcxi", ".z3dsx", ".cia", ".z64", ".v64", ".n64", ".smc", ".sfc", ".smd", ".pce", ".tg16", ".nds", ".dsi", ".squashfs"}
 ARCHIVE_EXTS = {".zip", ".7z", ".rar", ".tar", ".gz", ".tgz"}
 CHDMAN = None                        # path to chdman.exe, set at startup
 
@@ -4430,7 +4430,7 @@ TARGET_LABELS = {"chd": "→ CHD", "cue": "→ CUE/BIN", "cue_split": "→ CUE/B
                  "cue_single": "→ CUE/BIN, one single BIN", "iso": "→ ISO", "gdi": "→ GDI",
                  "pbp": "→ PlayStation PBP", "cdi": "→ DiscJuggler CDI (experimental)", "vcd": "→ POPStarter VCD (PS1 on PS2)", "cso": "→ CSO (compressed ISO)",
                  "verify": "Verify only", "recompress": "Recompress", "auto": "Extract", "art": "→ Artwork images (PNG)",
-                 "cue_fix": "→ CUE/BIN, error correction rebuilt", "zso": "→ ZSO (LZ4 compressed ISO)", "cso2": "→ CSO version 2 (real PSP only)", "zar": "→ ZAR (Xbox 360, for Xenia)", "cia": "→ CIA (decrypted games; emulators and custom firmware)", "cci": "→ .3ds game image (from a decrypted CIA)", "z3ds": "→ Compressed for Azahar (zstd)", "unz3ds": "→ Uncompressed 3DS file", "folder": "→ Game folder (loose files)", "xiso": "→ .xiso.iso (trimmed, smaller, for xemu)", "pkg": "→ PKG (for RPCS3; needs your key)", "nup": "→ NUP (experimental)", "nup_raw": "→ NUP, uncompressed (experimental)", "xci": "→ XCI (cartridge image)", "nsp": "→ NSP (package)", "split": "→ Separate NSPs (game, update, each extra content)",
+                 "cue_fix": "→ CUE/BIN, error correction rebuilt", "zso": "→ ZSO (LZ4 compressed ISO)", "cso2": "→ CSO version 2 (real PSP only)", "zar": "→ ZAR (Xbox 360, for Xenia)", "cia": "→ CIA (decrypted games; emulators and custom firmware)", "cci": "→ .3ds game image (from a decrypted CIA)", "z3ds": "→ Compressed for Azahar (zstd)", "unz3ds": "→ Uncompressed 3DS file", "folder": "→ Game folder (loose files)", "xiso": "→ .xiso.iso (trimmed, smaller, for xemu)", "pkg": "→ PKG (for RPCS3; needs your key)", "nup": "→ NUP (experimental)", "nup_raw": "→ NUP, uncompressed (experimental)", "xci": "→ XCI (cartridge image)", "nsp": "→ NSP (package)", "nsz": "→ NSZ (compressed NSP)", "split": "→ Separate NSPs (game, update, each extra content)",
                  "ecm": "→ ECM (error codes removed)", "wbfs": "→ WBFS", "ciso": "→ CISO", "gcz": "→ GCZ",
                  "rvz": "→ RVZ (Dolphin, compressed)", "wia": "→ WIA", "wud": "→ WUD (raw Wii U disc)",
                  "wux": "→ WUX (compressed Wii U disc)",
@@ -4464,7 +4464,7 @@ def job_target_label(job, key):
 # files are kept but the container is built anew, so it is not the same file a dump would be; 'files only' = just the files, not the disc around them.
 TARGET_NOTE = {"chd": "exact copy", "recompress": "exact copy", "cso": "exact copy", "cso2": "exact copy", "zso": "exact copy", "ecm": "exact copy",
                "rvz": "exact copy", "wia": "exact copy", "gcz": "exact copy", "ciso": "exact copy", "z3ds": "exact copy", "unz3ds": "exact copy",
-               "wbfs": "trimmed by default", "zar": "files only", "cia": "repacked", "cci": "repacked", "xci": "repacked", "nsp": "repacked",
+               "wbfs": "trimmed by default", "zar": "files only", "cia": "repacked", "cci": "repacked", "xci": "repacked", "nsp": "repacked", "nsz": "repacked",
                "split": "repacked", "pkg": "repacked", "nup": "repacked", "nup_raw": "repacked", "god_iso": "repacked", "squashfs": "files only"}
 # how the CHD extraction code names each target
 TARGET_FMT = {"cue": "auto", "cue_split": "split", "cue_single": "single", "iso": "iso", "gdi": "auto", "pbp": "pbp",
@@ -4502,10 +4502,10 @@ def parse_cue_tracks(p):
 SPACE_MARGIN = 64 * 1024 ** 2        # file system overhead and a little slack
 # What a target's file is, against the size of the unpacked disc. Compressed targets use a typical figure, not the
 # best case, so a job is only refused when it clearly won't fit. Anything not listed is taken at the full size.
-SPACE_RATIO = {"z3ds": 0.8, "chd": 0.7, "cso": 0.95, "cso2": 0.95, "zar": 0.95, "zso": 0.95, "ecm": 0.95, "pbp": 0.8, "rvz": 0.8, "wia": 0.8, "gcz": 0.8,
+SPACE_RATIO = {"z3ds": 0.8, "nsz": 0.9, "chd": 0.7, "cso": 0.95, "cso2": 0.95, "zar": 0.95, "zso": 0.95, "ecm": 0.95, "pbp": 0.8, "rvz": 0.8, "wia": 0.8, "gcz": 0.8,
                "wbfs": 0.95, "art": 0.0, "n64_check": 0.0, "snes_check": 0.0, "md_check": 0.0, "pce_check": 0.0, "nds_check": 0.0}
 SPACE_EXT = {"xiso": ".xiso.iso", "cia": ".cia", "cci": ".3ds", "z3ds": ".zcci", "unz3ds": ".cci", "chd": ".chd", "recompress": ".chd", "cue": ".cue", "cue_split": ".cue", "cue_single": ".cue", "iso": ".iso",
-             "gdi": ".gdi", "pbp": ".pbp", "cdi": ".cdi", "vcd": ".vcd", "zar": ".zar", "pkg": ".pkg", "nup": ".nup", "nup_raw": ".nup", "xci": ".xci", "nsp": ".nsp", "cso": ".cso", "cso2": ".cso", "zso": ".zso", "ecm": ".ecm", "rvz": ".rvz",
+             "gdi": ".gdi", "pbp": ".pbp", "cdi": ".cdi", "vcd": ".vcd", "zar": ".zar", "pkg": ".pkg", "nup": ".nup", "nup_raw": ".nup", "xci": ".xci", "nsp": ".nsp", "nsz": ".nsz", "cso": ".cso", "cso2": ".cso", "zso": ".zso", "ecm": ".ecm", "rvz": ".rvz",
              "wia": ".wia", "gcz": ".gcz", "ciso": ".ciso", "wbfs": ".wbfs", "wux": ".wux", "wud": ".wud",
              "n64_z64": ".z64", "n64_v64": ".v64", "n64_n64": ".n64", "snes_strip": ".sfc", "snes_add": ".smc", "md_normal": ".md", "md_smd": ".smd", "pce_strip": ".pce", "pce_add": ".pce", "nds_trim": ".nds", "nds_untrim": ".nds", "god_iso": ".iso", "squashfs": ".squashfs"}
 
@@ -4618,6 +4618,8 @@ class Job:
                 return self.zar_raw
             if self.container in ("z3ds", "cia3ds"):
                 return self.z3_raw
+            if self.container in ("swnsp", "swxci"):
+                return sum(i.get("unpacked", i["size"]) for i in self.nsps)     # an NSZ unpacks to more than its own size
             if self.container in ("zar", "xfolder", "ps3folder"):
                 return self.zar_raw + 4 * XISO_MODULUS
             if self.container == "god":
@@ -4762,7 +4764,8 @@ class Job:
             return [("folder", target_label("folder"))]
         if self.container in ("swnsp", "swxci"):    # Switch files: one cartridge image or package of everything, one package per title, a NUP, or the game's own files
             titles = [t for i in self.nsps for t in i["titles"]]
-            keys = ["xci", "nsp"] if len(self.nsps) > 1 else ["xci"] if self.container == "swnsp" else ["nsp"]
+            nsz = any(i.get("nsz") for i in self.nsps)
+            keys = ["xci", "nsp", "nsz"] if len(self.nsps) > 1 else ["nsp", "xci"] if nsz else ["xci", "nsz"] if self.container == "swnsp" else ["nsp", "nsz"]
             if len(titles) > 1 and all(t["kind"] for t in titles):
                 keys.append("split")
             keys += ["nup", "nup_raw", "folder"]
@@ -4912,7 +4915,7 @@ class Job:
             return
         if (p.is_dir() or ext == ".zip") and vita_analyze(self):     # a PS Vita dump, zipped or as a folder: one game, patch or set of DLC
             return
-        if ext in (".nsp", ".xci") and not p.is_dir():
+        if ext in (".nsp", ".xci", ".nsz") and not p.is_dir():
             info = nsp_info(p, SWITCH_KEYS[0])
             self.container, self.platform, self.types = "swxci" if ext == ".xci" else "swnsp", "Switch", ["MODE1"]
             self.nsps = [info]
@@ -4922,7 +4925,7 @@ class Job:
             if info["ticketed"] and info["key_idx"] is not None and info["key_idx"] > sw_level(SWITCH_KEYS[0]):
                 self.warn = sw_fw_message("it", info["key_idx"], sw_level(SWITCH_KEYS[0]))
             elif info["ticketed"] and not SWITCH_KEYS[0]:
-                self.warn = ("it needs your own keys to be converted to an XCI, and none are set up yet "
+                self.warn = (f"it needs your own keys to be converted to {'an XCI' if info['nsz'] else 'an XCI or NSZ'}, and none are set up yet "
                              "(Console setup, Switch: choose your prod.keys file)")
             return
         if ext == ".pkg" and not p.is_dir() and pkg_console(p) in ("PS5", "PS5 part"):     # a PS5 package (one file, or a set of pieces): a fake one unpacks without keys
@@ -11405,7 +11408,11 @@ def nsp_info(path, keys=None):
     versions, and the firmware they were made for. -> dict (raises ValueError with a plain reason)."""
     path = Path(path)
     is_xci = path.suffix.lower() == ".xci"
-    with open(path, "rb") as f:
+    try:
+        opened = sw_open(path)
+    except (ValueError, UnpackError) as e:
+        raise ValueError(str(e) if isinstance(e, UnpackError) else f"this {e}") from None
+    with opened as f:
         try:
             files = xci_files(path) if is_xci else pfs0_list(f)
         except ValueError as e:
@@ -11427,8 +11434,9 @@ def nsp_info(path, keys=None):
                     tiks[None] = None
                 except ValueError:
                     pass
+        nsz = isinstance(f, NszFile)
         info = {"path": path, "size": path.stat().st_size, "files": files, "ncas": ncas, "tiks": tiks, "tikfiles": tikfiles, "ticketed": bool(tiks),
-                "xci": is_xci, "kind": "", "tid": 0, "base": 0, "version": 0, "gen_idx": None, "key_idx": None, "titles": []}
+                "nsz": nsz, "unpacked": f.size if nsz else path.stat().st_size, "xci": is_xci, "kind": "", "tid": 0, "base": 0, "version": 0, "gen_idx": None, "key_idx": None, "titles": []}
         fv = re.search(r"\[v(\d+)\]", path.name)
         fver = int(fv.group(1)) if fv else 0
         info["version"] = fver
@@ -11497,6 +11505,8 @@ def sw_reason(infos):
             text += f" (cartridge image, {len(infos[0]['ncas'])} files)"
     else:
         text = f"Switch cartridge image ({len(infos[0]['ncas'])} files)" if one_xci else "Switch package"
+    if any(i.get("nsz") for i in infos):
+        text += ", compressed (NSZ)" if all(i.get("nsz") for i in infos) else ", partly compressed (NSZ)"
     gens = [i["gen_idx"] for i in infos if i["gen_idx"] is not None]
     if gens and max(gens) >= 0:
         text += f", made for firmware {sw_fw(max(gens))}+"
@@ -11532,7 +11542,7 @@ def sw_plan(infos, keys, latest_only=True):
         if i["ticketed"] and t["key_idx"] is not None and t["key_idx"] > level:
             raise SwitchKeyError(sw_fw_message(i["path"].name, t["key_idx"], level))
     for i, t in chosen:
-        with open(i["path"], "rb") as f:
+        with sw_open(i["path"]) as f:
             for nm, o, sz in t["ncas"]:
                 if nm in seen:
                     continue
@@ -11607,8 +11617,10 @@ def xci_verify(path, plan, prog, stopped):
     with open(path, "rb") as x:
         for src, nm, off, size, new in plan:
             skip = len(new) if new else 0
-            with open(src, "rb") as f:
-                same = _digest(f, off, size, stopped, skip) == _digest(x, got[nm][0], size, stopped, skip)
+            mine = _digest(x, got[nm][0], size, stopped, skip)
+            same = not skip and Path(src).suffix.lower() == ".nsz" and sw_name_known(nm, mine)     # out of an NSZ: its name proves it (no second unpacking)
+            with sw_open(src) as f:
+                same = same or _digest(f, off, size, stopped, skip) == mine
                 if new:
                     x.seek(got[nm][0])
                     same = same and x.read(len(new)) == new
@@ -11626,9 +11638,13 @@ def nsp_verify(path, files, prog, stopped):
             raise UnpackError("the NSP that was built doesn't list the same files; it was discarded")
         total, done = max(1, sum(x[1] for x in files)), 0
         for (n, o, s), (_n, _s, src, so) in zip(lst, files):
-            with open(src, "rb") as g:
-                if _digest(f, o, s, stopped) != _digest(g, so, s, stopped):
-                    raise UnpackError(f"{n} in the NSP that was built doesn't match its source; it was discarded")
+            mine = _digest(f, o, s, stopped)
+            if Path(src).suffix.lower() == ".nsz" and sw_name_known(n, mine):          # out of an NSZ: its name proves it (no second unpacking)
+                pass
+            else:
+                with sw_open(src) as g:
+                    if mine != _digest(g, so, s, stopped):
+                        raise UnpackError(f"{n} in the NSP that was built doesn't match its source; it was discarded")
             done += s
             prog(done / total)
 
@@ -11661,7 +11677,7 @@ def build_xci(plan, dest, keys, prog=None, stopped=lambda: False):
 
     def src(p):
         if p not in opened:
-            opened[p] = open(p, "rb")
+            opened[p] = sw_open(p)
         return opened[p]
     try:
         members = []                                          # [(name, size, first bytes, plan row)]
@@ -11726,18 +11742,24 @@ def build_xci(plan, dest, keys, prog=None, stopped=lambda: False):
             f.close()
 
 
-def build_nsp(files, dest, prog=None, stopped=lambda: False):
-    """Writes an NSP (the plain package format) from [(name, size, path, offset)]; the files are copied as they are."""
+def pfs0_head(entries):
+    """PFS0 header bytes for [(name, size, ...)] laid end to end, padded to a multiple of 0x20. Its length depends only on the names."""
     strs, offs = b"", []
-    for nm, *_r in files:
+    for nm, *_r in entries:
         offs.append(len(strs))
         strs += nm.encode() + b"\0"
-    strs += bytes(-(16 + 24 * len(files) + len(strs)) % 0x20)
-    head, pos = b"PFS0" + struct.pack("<III", len(files), len(strs), 0), 0
-    for (nm, sz, _p, _o), so in zip(files, offs):
+    strs += bytes(-(16 + 24 * len(entries) + len(strs)) % 0x20)
+    head, pos = b"PFS0" + struct.pack("<III", len(entries), len(strs), 0), 0
+    for (nm, sz, *_r), so in zip(entries, offs):
         head += struct.pack("<QQII", pos, sz, so, 0)
         pos += sz
-    head += strs
+    return head + strs
+
+
+def build_nsp(files, dest, prog=None, stopped=lambda: False):
+    """Writes an NSP (the plain package format) from [(name, size, path, offset)]; the files are copied as they are (out of an NSZ, as the
+    NCA files it was made from)."""
+    head = pfs0_head(files)
     opened = {}
     done, grand = 0, max(1, sum(x[1] for x in files))
     try:
@@ -11745,7 +11767,7 @@ def build_nsp(files, dest, prog=None, stopped=lambda: False):
             out.write(head)
             for nm, sz, p, o in files:
                 if p not in opened:
-                    opened[p] = open(p, "rb")
+                    opened[p] = sw_open(p)
                 f, left = opened[p], sz
                 f.seek(o)
                 while left > 0:
@@ -11762,6 +11784,464 @@ def build_nsp(files, dest, prog=None, stopped=lambda: False):
     finally:
         for f in opened.values():
             f.close()
+
+
+# ---- Switch NSZ: an NSP whose big NCA files are compressed (.ncz), the format of the nsz tool (github.com/nicoboss/nsz), checked against its source.
+# An NCZ keeps the NCA's first 0x4000 bytes as they are, then 'NCZSECTN' and a table of the NCA's AES-CTR ranges (offset, size, type, key, counter),
+# then the rest of the NCA decrypted and compressed with zstd: one stream ("solid"), or blocks of 2^n bytes each compressed on its own ('NCZBLOCK'),
+# so any part can be read without the rest. Encrypting the data again with that table gives back the NCA byte for byte (its name is the start
+# of its SHA-256). So reading an NSZ needs no keys; making one needs the user's own keys to decrypt, unless the package is already decrypted.
+# NSZs are written with blocks of 1 MiB, as 'nsz -B' does: emulators can then run them without unpacking.
+NCZ_HEAD = 0x4000
+NCZ_BLOCK_EXP = 20
+NSZ_LEVEL = 18                                   # nsz's own default
+_SW_TLS = threading.local()
+
+
+def _nsz_zstd():
+    try:
+        import zstandard
+    except ImportError:
+        raise UnpackError("NSZ files are compressed with zstd, which needs the 'zstandard' package (see More, About)") from None
+    return zstandard
+
+
+def sw_aes(key):
+    """aes_ecb(key) kept per thread (the AES libraries' objects are not shared between threads)."""
+    d = getattr(_SW_TLS, "aes", None)
+    if d is None:
+        d = _SW_TLS.aes = {}
+    if key not in d:
+        d[key] = aes_ecb(key)
+    return d[key]
+
+
+def ncz_crypt(rs, pos, data):
+    """`data` found at NCA offset `pos`, with the keystream of every AES-CTR range it touches applied (that decrypts encrypted data and encrypts
+    plain data). rs: (range starts, [(offset, size, type, key, counter)]) sorted by offset."""
+    starts, ranges = rs
+    end, out = pos + len(data), None
+    i = max(bisect.bisect_right(starts, pos) - 1, 0)
+    while i < len(ranges) and ranges[i][0] < end:
+        o, s, t, key, ctr = ranges[i]
+        i += 1
+        a, b = max(pos, o), min(end, o + s)
+        if a >= b or t not in (3, 4):
+            continue
+        if out is None:
+            out = bytearray(data)
+        out[a - pos:b - pos] = _xor(bytes(out[a - pos:b - pos]), ctr_keystream(sw_aes(key), ctr, a, b - a))
+    return bytes(out) if out is not None else bytes(data)
+
+
+def ncz_index(ranges):
+    ranges = sorted(ranges, key=lambda r: r[0])
+    return [r[0] for r in ranges], ranges
+
+
+class _Slice:
+    """read(n) over bytes start..end of a shared file (it seeks every time, so others can use the same file in between)."""
+    def __init__(self, f, start, end):
+        self.f, self.pos, self.end = f, start, end
+
+    def read(self, n=-1):
+        n = self.end - self.pos if n is None or n < 0 else min(n, self.end - self.pos)
+        if n <= 0:
+            return b""
+        self.f.seek(self.pos)
+        b = self.f.read(n)
+        self.pos += len(b)
+        return b
+
+
+class NczReader:
+    """The NCA an NCZ was made from, read at any offset: read(pos, n) -> the NCA's own (encrypted) bytes."""
+    def __init__(self, f, off, size, name="an .ncz file"):
+        bad = f"{name} in this NSZ is damaged"
+        self.f, self.name = f, name
+        f.seek(off)
+        self.head = f.read(NCZ_HEAD)
+        t = f.read(16)
+        if len(self.head) < NCZ_HEAD or t[:8] != b"NCZSECTN":
+            raise UnpackError(bad + " (no NCZSECTN mark)")
+        n = struct.unpack("<Q", t[8:16])[0]
+        if not 0 < n < 0x100000:
+            raise UnpackError(bad + " (its section table)")
+        raw = f.read(0x40 * n)
+        if len(raw) < 0x40 * n:
+            raise UnpackError(bad + " (cut short)")
+        rs = []
+        for k in range(n):
+            o, s, ty, _pad = struct.unpack("<QQQQ", raw[0x40 * k:0x40 * k + 0x20])
+            rs.append((o, s, ty, raw[0x40 * k + 0x20:0x40 * k + 0x30], raw[0x40 * k + 0x30:0x40 * k + 0x40]))
+        self.rs = ncz_index(rs)
+        self.size = max(o + s for o, s, *_r in rs)
+        pos = off + NCZ_HEAD + 16 + 0x40 * n
+        f.seek(pos)
+        m = f.read(24)
+        self.block = None
+        if m[:8] == b"NCZBLOCK":
+            exp = m[11]
+            nb, dsz = struct.unpack("<IQ", m[12:24])
+            if not 14 <= exp <= 32 or nb != (dsz + (1 << exp) - 1) >> exp:
+                raise UnpackError(bad + " (its block table)")
+            sizes = struct.unpack(f"<{nb}I", f.read(4 * nb))
+            offs, p = [], pos + 24 + 4 * nb
+            for s in sizes:
+                offs.append(p)
+                p += s
+            if p > off + size:
+                raise UnpackError(bad + " (cut short)")
+            self.block = (exp, offs, sizes, dsz)
+            self.size = NCZ_HEAD + dsz
+        self.data0, self.end = pos, off + size
+        self.cache = (-1, b"")
+        self.solid = None                         # (stream reader, how far it has read)
+
+    def _block(self, i):
+        if self.cache[0] == i:
+            return self.cache[1]
+        exp, offs, sizes, dsz = self.block
+        want = min(1 << exp, dsz - (i << exp))
+        self.f.seek(offs[i])
+        c = self.f.read(sizes[i])
+        d = c if sizes[i] >= want else _nsz_zstd().ZstdDecompressor().decompressobj().decompress(c)
+        if len(d) != want:
+            raise UnpackError(f"{self.name} in this NSZ is damaged (a block doesn't unpack to its size)")
+        self.cache = (i, d)
+        return d
+
+    def _plain(self, pos, n):
+        """n bytes of the decrypted data, counted from NCA offset 0x4000."""
+        if self.block:
+            exp = self.block[0]
+            out = bytearray()
+            while n > 0:
+                b = self._block(pos >> exp)
+                k = pos - ((pos >> exp) << exp)
+                piece = b[k:k + n]
+                if not piece:
+                    break
+                out += piece
+                pos, n = pos + len(piece), n - len(piece)
+            return bytes(out)
+        c0, cb = self.cache
+        if c0 >= 0 and c0 <= pos and pos + n <= c0 + len(cb):          # read again (a little back): from what was kept
+            return cb[pos - c0:pos - c0 + n]
+        if self.solid is None or self.solid[1] > pos:                 # one stream: it can only be read forwards, so going back starts it again
+            self.solid = [_nsz_zstd().ZstdDecompressor().stream_reader(_Slice(self.f, self.data0, self.end), read_across_frames=True, closefd=False), 0]
+        rd = self.solid
+        while rd[1] < pos:
+            skip = rd[0].read(min(pos - rd[1], 1 << 22))
+            if not skip:
+                raise UnpackError(f"{self.name} in this NSZ is cut short")
+            rd[1] += len(skip)
+        out = bytearray()
+        while len(out) < n:
+            b = rd[0].read(n - len(out))
+            if not b:
+                break
+            out += b
+        rd[1] += len(out)
+        self.cache = (pos, bytes(out))
+        return bytes(out)
+
+    def read(self, pos, n):
+        n = min(n, self.size - pos)
+        if n <= 0:
+            return b""
+        out = b""
+        if pos < NCZ_HEAD:
+            out = self.head[pos:pos + n]
+            pos, n = pos + len(out), n - len(out)
+        if n > 0:
+            plain = self._plain(pos - NCZ_HEAD, n)
+            if len(plain) < n:
+                raise UnpackError(f"{self.name} in this NSZ is cut short")
+            out += ncz_crypt(self.rs, pos, plain)
+        return out
+
+
+class NszFile:
+    """An NSZ opened as the NSP it was made from: seek, read and tell give that NSP's bytes (each .ncz read as its .nca). So everything that reads
+    NSPs reads NSZs too, with no keys."""
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        try:
+            lst = pfs0_list(self.f)
+            self.parts = []                       # (name, size, real offset, NczReader or None)
+            for nm, o, s in lst:
+                if nm.lower().endswith(".ncz"):
+                    r = NczReader(self.f, o, s, nm)
+                    self.parts.append((nm[:-4] + ".nca", r.size, o, r))
+                else:
+                    self.parts.append((nm, s, o, None))
+            self.head = pfs0_head(self.parts)
+            self.starts, p = [], len(self.head)
+            for _nm, s, _o, _r in self.parts:
+                self.starts.append(p)
+                p += s
+            self.size, self.pos = p, 0
+        except BaseException:
+            self.f.close()
+            raise
+
+    def seek(self, pos, whence=0):
+        self.pos = pos if whence == 0 else self.pos + pos if whence == 1 else self.size + pos
+        return self.pos
+
+    def tell(self):
+        return self.pos
+
+    def read(self, n=-1):
+        n = self.size - self.pos if n is None or n < 0 else min(n, self.size - self.pos)
+        out = bytearray()
+        while n > 0:
+            if self.pos < len(self.head):
+                b = self.head[self.pos:self.pos + n]
+            else:
+                i = bisect.bisect_right(self.starts, self.pos) - 1
+                _nm, s, o, r = self.parts[i]
+                rel = self.pos - self.starts[i]
+                take = min(n, s - rel)
+                if take <= 0:
+                    break
+                if r:
+                    b = r.read(rel, take)
+                else:
+                    self.f.seek(o + rel)
+                    b = self.f.read(take)
+                if not b:
+                    break
+            out += b
+            self.pos, n = self.pos + len(b), n - len(b)
+        return bytes(out)
+
+    def close(self):
+        self.f.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        self.close()
+
+
+def sw_open(path):
+    """A Switch package opened for reading: an NSZ as the NSP it stands for, anything else as it is."""
+    return NszFile(path) if Path(path).suffix.lower() == ".nsz" else open(path, "rb")
+
+
+def sw_name_known(name, digest):
+    """True when an NCA's name is the start of the SHA-256 of its bytes (how Nintendo names them), which proves the bytes are the original ones.
+    False for any other name (an NSP rebuilt by some tools has NCAs whose names no longer match)."""
+    m = re.fullmatch(r"([0-9a-f]{32})(?:\.cnmt)?\.nca", name.lower())
+    return bool(m) and digest[:16].hex() == m.group(1)
+
+
+def sw_ivfc_key_ok(f, off, h, key):
+    """True/False if the content key opens a romfs section of this NCA (its first hash level must match the master hash in the header); None if there is none."""
+    for idx in range(4):
+        fs = h[0x400 + 0x200 * idx:0x600 + 0x200 * idx]
+        ivfc = fs[8:0x100]
+        if fs[3] != 3 or fs[4] not in (1, 3) or ivfc[:4] != b"IVFC":
+            continue
+        lo, ls = struct.unpack("<QQ", ivfc[0x10:0x20])
+        if not 0 < ls <= 0x100000:
+            continue
+        data = sw_section_read(f, off, h, idx, key, lo, ls)
+        if data is not None:
+            return hashlib.sha256(data).digest() == ivfc[0xC0:0xE0]
+    return None
+
+
+def nsz_nca_plan(f, off, size, keys, tiks, name):
+    """How an NCA goes into an NSZ -> (AES-CTR ranges, None) to compress it, or (None, reason) to keep it as it is (reason None: nsz doesn't compress
+    that kind either). Only the game's program and its data files are compressed, as nsz does. Raises SwitchKeyError when the keys don't open it."""
+    if size <= NCZ_HEAD:
+        return None, None
+    hd, h = sw_nca_head(f, off, keys)
+    if hd["ctype"] not in (0, 5):                 # 0 program, 5 public data (extra content); meta, control, manuals and delta fragments stay as they are
+        return None, None
+    key = sw_content_key(f, off, hd, h, keys, tiks)
+    secs = []
+    for idx in range(4):
+        start, end = struct.unpack("<II", h[0x240 + 0x10 * idx:0x248 + 0x10 * idx])
+        if end <= start:
+            continue
+        fs = h[0x400 + 0x200 * idx:0x600 + 0x200 * idx]
+        st, sz = start * 0x200, (end - start) * 0x200
+        ct, base = fs[4], bytes(fs[0x140:0x148][::-1]) + bytes(8)
+        if fs[0x158:0x15C] == b"BKTR":
+            return None, "it keeps part of its data in another package (a sparse layout)"
+        if ct == 1:
+            secs.append((st, sz, 1, bytes(16), base))
+        elif ct in (3, 4) and key is None:
+            return None, "it is partly decrypted"
+        elif ct == 3:
+            secs.append((st, sz, 3, key, base))
+        elif ct == 4:                             # an update's patch section: each range of patch data has its own counter
+            so, ss = struct.unpack("<QQ", fs[0x120:0x130])
+            if fs[0x130:0x134] != b"BKTR":
+                return None, "its patch section has a layout this program doesn't know"
+            subs, total = sw_bktr_table(lambda rel, n: sw_ctr_read(f, off, st, fs, key, rel, n), so, ss, "<QII",  # noqa: B023
+                                        f"{name}: its patch tables can't be read; the keys may not match this game")
+            pos = 0
+            for k, (o, _pad, cv) in enumerate(subs):
+                nxt = subs[k + 1][0] if k + 1 < len(subs) else total
+                if o < pos or nxt < o or nxt > sz:
+                    return None, "its patch tables are in an order this program doesn't know"
+                if o > pos:
+                    secs.append((st + pos, o - pos, 4, key, base))
+                if nxt > o:
+                    secs.append((st + o, nxt - o, 4, key, base[:4] + struct.pack(">I", cv) + bytes(8)))
+                pos = nxt
+            if pos < sz:
+                secs.append((st + pos, sz - pos, 4, key, base))
+        else:
+            return None, f"one of its sections uses encryption type {ct}, which this program doesn't compress"
+    secs.sort(key=lambda r: r[0])
+    if not secs or secs[0][0] < NCA_HEAD or secs[-1][0] + secs[-1][1] != size or \
+            any(a[0] + a[1] != b[0] for a, b in zip(secs, secs[1:])):
+        return None, "its sections don't fill it end to end"
+    if key is not None:
+        ok = sw_check_key(f, off, h, key)
+        if ok is None:
+            ok = sw_ivfc_key_ok(f, off, h, key)
+        if ok is False:
+            raise SwitchKeyError(f"the key for {name} doesn't open its data, so these keys don't match this game")
+        if ok is None:
+            return None, "its key can't be checked"
+    return secs, None
+
+
+def _nsz_compress(level):
+    z = getattr(_SW_TLS, "zc", None)
+    if z is None or z[0] != level:
+        z = _SW_TLS.zc = (level, _nsz_zstd().ZstdCompressor(level=level))
+    return z[1]
+
+
+def ncz_write(out, f, off, size, ranges, level, pool, workers, stopped, tick):
+    """Writes one NCZ (block compressed) for the NCA at `off` -> the SHA-256 of the NCA, taken as it was read."""
+    h = hashlib.sha256()
+    f.seek(off)
+    head = f.read(NCZ_HEAD)
+    if len(head) < NCZ_HEAD:
+        raise UnpackError("an NCA file is cut short")
+    h.update(head)
+    out.write(head)
+    out.write(b"NCZSECTN" + struct.pack("<Q", len(ranges)) + b"".join(struct.pack("<QQQQ", o, s, t, 0) + k + c for o, s, t, k, c in ranges))
+    n, bs = size - NCZ_HEAD, 1 << NCZ_BLOCK_EXP
+    nb = (n + bs - 1) // bs
+    out.write(b"NCZBLOCK" + bytes((2, 1, 0, NCZ_BLOCK_EXP)) + struct.pack("<IQ", nb, n))
+    tpos = out.tell()
+    out.write(bytes(4 * nb))
+    rs = ncz_index(ranges)
+    tick(NCZ_HEAD)
+
+    def pack(pos, raw):
+        plain = ncz_crypt(rs, pos, raw)
+        c = _nsz_compress(level).compress(plain)
+        return (c if len(c) < len(plain) else plain), len(raw)
+    import collections
+    sizes, pending, pos = [], collections.deque(), NCZ_HEAD
+    while pos < size or pending:
+        while pos < size and len(pending) < 2 * workers + 2:
+            if stopped():
+                raise UnpackError("stopped")
+            f.seek(off + pos)
+            raw = f.read(min(bs, size - pos))
+            if not raw:
+                raise UnpackError("an NCA file is cut short")
+            h.update(raw)
+            pending.append(pool.submit(pack, pos, raw))
+            pos += len(raw)
+        c, got = pending.popleft().result()
+        out.write(c)
+        sizes.append(len(c))
+        tick(got)
+    end = out.tell()
+    out.seek(tpos)
+    out.write(struct.pack(f"<{nb}I", *sizes))
+    out.seek(end)
+    return h.digest()
+
+
+def build_nsz(files, dest, keys, tiks_of, level=NSZ_LEVEL, prog=None, stopped=lambda: False, say=None):
+    """Writes an NSZ from [(name, size, source path, offset)] (the files build_nsp would copy; sources can be NSZs too). The game's program and data
+    NCAs are compressed, everything else is copied. tiks_of(path): the tickets of that source. -> [(name in the NSZ, size of the NCA, source path,
+    offset, SHA-256 of the NCA or None)] for nsz_verify."""
+    from concurrent.futures import ThreadPoolExecutor
+    _nsz_zstd()
+    workers = max(1, min(os.cpu_count() or 2, 32))
+    opened = {}
+
+    def src(p):
+        if p not in opened:
+            opened[p] = sw_open(p)
+        return opened[p]
+    done, grand = [0], max(1, sum(x[1] for x in files))
+
+    def tick(n):
+        done[0] += n
+        if prog:
+            prog(done[0] / grand)
+    try:
+        plans = []
+        for nm, sz, p, o in files:
+            r = None
+            if nm.lower().endswith(".nca"):
+                r, why = nsz_nca_plan(src(p), o, sz, keys, tiks_of(p), nm)
+                if why and say:
+                    say(f"{nm} is kept as it is, not compressed: {why}.")
+            plans.append((nm[:-4] + ".ncz" if r else nm, sz, p, o, r))
+        result = []
+        with open(dest, "wb") as out, ThreadPoolExecutor(workers) as pool:
+            out.write(bytes(len(pfs0_head(plans))))
+            sizes = []
+            for nm, sz, p, o, r in plans:
+                start, digest = out.tell(), None
+                f = src(p)
+                if r:
+                    digest = ncz_write(out, f, o, sz, r, level, pool, workers, stopped, tick)
+                else:
+                    f.seek(o)
+                    left = sz
+                    while left > 0:
+                        if stopped():
+                            raise UnpackError("stopped")
+                        b = f.read(min(1 << 22, left))
+                        if not b:
+                            raise UnpackError(f"{nm} is cut short")
+                        out.write(b)
+                        left -= len(b)
+                        tick(len(b))
+                sizes.append((nm, out.tell() - start))
+                result.append((nm, sz, p, o, digest))
+            out.seek(0)
+            out.write(pfs0_head(sizes))
+        return result
+    finally:
+        for f in opened.values():
+            f.close()
+
+
+def nsz_verify(path, result, prog, stopped):
+    """Reads a finished NSZ back as the NSP it stands for: every NCA must come out exactly as it went in."""
+    with NszFile(path) as z:
+        if [(n, s) for n, s, _o, _r in z.parts] != [(n[:-4] + ".nca" if n.lower().endswith(".ncz") else n, s) for n, s, _p, _q, _d in result]:
+            raise UnpackError("the NSZ that was built doesn't list the same files; it was discarded")
+        total, done = max(1, sum(x[1] for x in result)), 0
+        for (n, s, _o, _r), start, (_n, _s, src, so, dg) in zip(z.parts, z.starts, result):
+            got = _digest(z, start, s, stopped)
+            if dg is None:
+                with sw_open(src) as g:
+                    dg = _digest(g, so, s, stopped)
+            if got != dg:
+                raise UnpackError(f"{n} in the NSZ that was built doesn't unpack to its source; it was discarded")
+            done += s
+            prog(done / total)
 
 
 # ---- Switch and Switch 2: NUP, a community container for decrypted game folders (experimental)
@@ -12628,7 +13108,7 @@ def sw_to_nup_folder(infos, keys, dest, prog=None, stopped=lambda: False, check=
     dest, jobs, handles, base_rds, updated = Path(dest), [], {}, {}, set()
     def handle(i):
         if i["path"] not in handles:
-            handles[i["path"]] = open(i["path"], "rb")
+            handles[i["path"]] = sw_open(i["path"])
         return handles[i["path"]]
     try:
         for i, t in chosen:
@@ -12705,7 +13185,7 @@ def sw_addon_packages(infos, keys, check=False, stopped=lambda: False):
             if t["kind"] != "dlc":
                 raise UnpackError(f"{i['path'].name} holds a {t['kind'] or 'title'} as well; only extra content can be added to a NUP this way")
             if i["path"] not in handles:
-                handles[i["path"]] = open(i["path"], "rb")
+                handles[i["path"]] = sw_open(i["path"])
             f = handles[i["path"]]
             data = got = 0
             for _nm, o, _sz in t["ncas"]:
@@ -15103,7 +15583,7 @@ def linux_install_command(piece):
 
 # --------------------------------------------------------------------------- Linux right-click menu (KDE Dolphin, Thunar, Nemo, GNOME Files, Caja, "Open with")
 LINUX_NEW_EXTS = (".zar", ".pbp", ".vcd", ".zso", ".ecm", ".rvz", ".wia", ".wbfs", ".gcz", ".ciso", ".wux", ".wud", ".gcm", ".nrg", ".mds",
-                  ".mdf", ".ccd", ".cxi", ".cia", ".nsp", ".xci", ".nup", ".zcci", ".zcxi", ".z3dsx", ".tg16", ".dsi")   # types Linux doesn't know: the program registers them itself (one type per group of files below)
+                  ".mdf", ".ccd", ".cxi", ".cia", ".nsp", ".xci", ".nsz", ".nup", ".zcci", ".zcxi", ".z3dsx", ".tg16", ".dsi")   # types Linux doesn't know: the program registers them itself (one type per group of files below)
 # The types Linux already knows (and the names some systems use for them), each with an extension that stands for it, so a file gets the same choices on Linux as on Windows.
 # Checked against Ubuntu 24.04's list of file types; a system that names a type differently shows the menu's "Convert with" through "Open with" only.
 LINUX_MIME_EXT = {
@@ -15470,7 +15950,7 @@ CTX_CD = (".cue", ".gdi", ".toc", ".bin", ".mds", ".mdf", ".nrg", ".ccd", ".img"
 CTX_TARGETS = {**{e: ("chd", "cue", "iso", "pbp", "cdi", "vcd", "cso", "cso2", "zso", "ecm", "verify", "recompress") for e in CTX_CD},
                **{e: ("chd", "iso", "cso", "cso2", "zso") for e in (".cso", ".zso")},
                **{e: ("iso", "rvz", "gcz", "wia", "wbfs", "ciso", "wux", "wud") for e in (".gcm", ".gcz", ".rvz", ".wia", ".wbfs", ".ciso", ".wux", ".wud")},
-               ".iso": ("chd", "cso", "cso2", "zso", "rvz", "gcz", "wia", "wbfs", "ciso", "zar", "folder"), ".zar": ("chd", "iso", "folder"), ".pkg": ("folder",), ".nsp": ("xci",), ".xci": ("nsp",), ".nup": ("folder",), ".3ds": ("z3ds", "cia"), ".cci": ("z3ds", "cia"), ".cxi": ("z3ds",), ".3dsx": ("z3ds",),
+               ".iso": ("chd", "cso", "cso2", "zso", "rvz", "gcz", "wia", "wbfs", "ciso", "zar", "folder"), ".zar": ("chd", "iso", "folder"), ".pkg": ("folder",), ".nsp": ("xci", "nsz"), ".xci": ("nsp", "nsz"), ".nsz": ("nsp", "xci"), ".nup": ("folder",), ".3ds": ("z3ds", "cia"), ".cci": ("z3ds", "cia"), ".cxi": ("z3ds",), ".3dsx": ("z3ds",),
                ".zcci": ("unz3ds",), ".zcxi": ("unz3ds",), ".z3dsx": ("unz3ds",), ".cia": ("cci",),
                **{e: ("n64_z64", "n64_v64", "n64_n64") for e in (".z64", ".v64", ".n64")},
                **{e: ("snes_strip", "snes_add") for e in (".smc", ".sfc")},
@@ -15703,7 +16183,7 @@ DEFAULTS = {
     "exists": "Skip", "verify_after": True, "delete_src": False, "delete_forever": False, "auto_cue": True, "make_m3u": True, "space_check": True, "ps3_split": False, "ps3_update": False, "psp_drop_update": False,
     "extract_subfolder": False,
     "out_mode": "same", "out_dir": "", "keep_structure": False, "last_dir": "", "geometry": "",
-    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "switch_keys": "", "setup_help_off": False, "switch_keys_from": "", "vita_licences": "", "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
+    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "nsz_level": 18, "switch_keys": "", "setup_help_off": False, "switch_keys_from": "", "vita_licences": "", "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
 }
 
 
@@ -16212,6 +16692,14 @@ class App:
                   text="Many PSP discs hold an old Sony system update that no emulator and no custom-firmware PSP uses. This empties it in the copy "
                        "that gets compressed, which saves its size (usually tens of MB). Your original ISO is not changed. A few games are reported to "
                        "want that folder: if one misbehaves, convert it again with this off.").grid(row=1, column=0, sticky="w", pady=(4, 0))
+
+        g6 = ttk.LabelFrame(f, text=" Switch (NSZ) ", padding=10)
+        g6.grid(row=21, column=0, sticky="ew", pady=(8, 0))
+        ttk.Label(g6, text="NSZ compression level (1 = fastest, 22 = smallest):").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(g6, textvariable=v["nsz_level"], width=4, state="readonly", values=list(range(1, 23))).grid(row=0, column=1, padx=6)
+        ttk.Label(g6, style="Muted.TLabel", wraplength=560, justify="left",
+                  text="18 is the nsz tool's own default. Higher levels take much longer for a few percent less; the result unpacks to the same files at any level.").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         g4 = ttk.LabelFrame(f, text=" PlayStation 3 (game folder ↔ ISO) ", padding=10)
         g4.grid(row=4, column=0, sticky="ew", pady=(8, 0))
@@ -17992,11 +18480,12 @@ class App:
             o["pbp_level"] = min(9, max(0, int(o["pbp_level"])))
         except (ValueError, tk.TclError):
             o["pbp_level"] = 6
-        for k, d in (("rvz_level", 5), ("rvz_chunk", 131072)):
+        for k, d in (("rvz_level", 5), ("rvz_chunk", 131072), ("nsz_level", NSZ_LEVEL)):
             try:
                 o[k] = int(o[k])
             except (ValueError, tk.TclError):
                 o[k] = d
+        o["nsz_level"] = min(22, max(1, o["nsz_level"]))
         return o
 
     BASE_PBP_TEXT = ("A PBP needs a small loader program from Sony to run on a real PSP or Vita. Game Format Converter Enhanced doesn't include it, "
@@ -18100,7 +18589,7 @@ class App:
             elif e == ".pkg" and stfs_kind(f) is not None:      # an Xbox 360 content file (a game's cache, say), not a PlayStation package: not a game on its own
                 continue
             elif e == ".chd" or e in (".cue", ".gdi", ".toc", ".iso", ".pbp", ".cdi", ".vcd", ".zar", ".mds", ".nrg", ".ccd", ".cso", ".zso", ".ecm",
-                                    ".gcm", ".gcz", ".rvz", ".wia", ".wbfs", ".ciso", ".wux", ".wud", ".pkg", ".nsp", ".xci", ".nup",
+                                    ".gcm", ".gcz", ".rvz", ".wia", ".wbfs", ".ciso", ".wux", ".wud", ".pkg", ".nsp", ".xci", ".nsz", ".nup",
                                     ".3ds", ".cci", ".cxi", ".3dsx", ".zcci", ".zcxi", ".z3dsx", ".cia", ".z64", ".v64", ".n64", ".smc", ".sfc", ".pce", ".tg16", ".nds", ".dsi", ".squashfs"):
                 found.append(f)
             elif (e in (".md", ".gen", ".smd") and is_md_rom(f)) or (e in (".swc", ".fig") and is_snes_rom(f)) or (e == ".sgx" and is_pce_rom(f)):   # names shared with other kinds of file: the contents decide
@@ -18578,7 +19067,7 @@ class App:
         return (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
             (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
             (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts", "psppkg", "ps3sqfs")) or (t in ("nup", "nup_raw") and job.container in ("nup", "swfolder")) or \
-            (job.container in ("swnsp", "swxci") and t in ("xci", "nsp", "split", "nup", "nup_raw")) or t in ("cue_fix", "art", "zar", "squashfs", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
+            (job.container in ("swnsp", "swxci") and t in ("xci", "nsp", "nsz", "split", "nup", "nup_raw")) or t in ("cue_fix", "art", "zar", "squashfs", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
 
     def needs_chdman(self, job):
         """Whether this item's conversion runs chdman: making, reading or checking a CHD, or passing through one. The others work without it."""
@@ -19113,6 +19602,8 @@ class App:
             return self.do_nsp_to_xci(job, o)
         if t == "nsp" and job.container in ("swnsp", "swxci"):
             return self.do_xci_to_nsp(job, o)
+        if t == "nsz" and job.container in ("swnsp", "swxci"):
+            return self.do_sw_to_nsz(job, o)
         if t == "split" and job.container in ("swnsp", "swxci"):
             return self.do_sw_split(job, o)
         if t in ("nup", "nup_raw") and job.container in ("swnsp", "swxci"):
@@ -20430,7 +20921,9 @@ class App:
         if skip:
             return
         part = out.with_name(out.name + ".part")
-        self.post("log", f"\n{job.path.name}  [→ NSP]  (the game's files are copied as they are)", "info")
+        nsz = any(i.get("nsz") for i in job.nsps)
+        self.post("log", f"\n{job.path.name}  [→ NSP]  " + ("(the NSZ's files are unpacked back to the NCA files it was made from; no keys are needed)" if nsz
+                                                          else "(the game's files are copied as they are)"), "info")
         verify = self.verify_wanted()
         prog = self.cso_progress(job, "Building NSP")
         stop = lambda: self.stop_flag  # noqa: E731
@@ -20443,9 +20936,60 @@ class App:
             files = sw_nsp_files(job.nsps)
             build_nsp(files, part, lambda x: prog(x * (0.6 if verify else 1.0)), stop)
             if verify:
-                self.post("log", "Reading the new NSP back against the XCI…", "info")
+                self.post("log", "Reading the new NSP back against " + ("the names of its NCA files (each is the start of its checksum)…" if nsz else "its source…"), "info")
                 nsp_verify(part, files, lambda x: prog(0.6 + x * 0.4), stop)
             self.sw_finish(job, out, part, "NSP")
+        except (UnpackError, ValueError) as e:
+            if self.stop_flag:
+                job.status = "Stopped"
+            else:
+                job.status, job.result = "Failed (can't build)", str(e)
+                self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        except OSError as e:
+            job.status, job.result = "Failed (disk)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        finally:
+            part.unlink(missing_ok=True)
+        if o["delete_src"] and verify:
+            self.remove_sources(job, o)
+
+    def do_sw_to_nsz(self, job, o):
+        """Switch packages (NSP, XCI, NSZ; the game with its newest update and extra content) -> one NSZ: the game's program and data NCAs compressed
+        in blocks, as 'nsz -B' writes them. Decrypting them needs the user's own keys, unless the package is already decrypted."""
+        keys = parse_switch_keys(o.get("switch_keys", ""))
+        infos = job.nsps
+        if not keys and any(i["gen_idx"] is None for i in infos):
+            job.status, job.result = "Failed (setup needed)", ("an NSZ stores the game's files decrypted, so this needs your own keys: Console setup, "
+                                                               "Switch, and choose your prod.keys file")
+            self.post("log", f"{job.path.name}: {job.result}", "err")
+            return
+        out, _, skip = self.handle_exists(job, self.output_path(job, o, ".nsz"), o)
+        if skip:
+            return
+        part = out.with_name(out.name + ".part")
+        level = o.get("nsz_level", NSZ_LEVEL)
+        self.post("log", f"\n{job.path.name}  [→ NSZ]  (zstd level {level}, in 1 MiB blocks so emulators can run it without unpacking; "
+                         "it unpacks back to the same NCA files)", "info")
+        verify = self.verify_wanted()
+        prog = self.cso_progress(job, "Building NSZ")
+        stop = lambda: self.stop_flag  # noqa: E731
+        try:
+            if len(infos) > 1 and any(t["kind"] == "" for i in infos for t in i["titles"]):
+                raise UnpackError("to put several files together, Game Format Converter Enhanced has to tell the game, its updates and its extra content apart, and that needs your own keys "
+                                  "(Console setup, Switch)")
+            for i, t in sw_select(infos)[1]:
+                self.post("log", f"{i['path'].name}: the {t['kind'] or 'title'} version {t['version']} was left out, because a newer one is in the list.", "info")
+            tiks = {i["path"]: i["tiks"] for i in infos}
+            result = build_nsz(sw_nsp_files(infos), part, keys, lambda p: tiks.get(p, {}), level, lambda x: prog(x * (0.6 if verify else 1.0)), stop,
+                               lambda m: self.post("log", m, "info"))
+            if not any(r[4] for r in result):
+                self.post("log", "Nothing in it could be compressed, so the NSZ holds the same files as an NSP would.", "warn")
+            if verify:
+                self.post("log", "Unpacking the new NSZ again and checking every file against its source…", "info")
+                nsz_verify(part, result, lambda x: prog(0.6 + x * 0.4), stop)
+            self.sw_finish(job, out, part, "NSZ")
         except (UnpackError, ValueError) as e:
             if self.stop_flag:
                 job.status = "Stopped"
@@ -22410,7 +22954,7 @@ def cli_main(argv):
     ap.add_argument("--hunk", metavar="BYTES", help="CHD hunk size")
     ap.add_argument("--threads", type=int, default=0, metavar="N", help="CHD processors (default: all)")
     ap.add_argument("--level", type=int, choices=range(10), metavar="0-9", help="PBP compression (default 6)")
-    ap.add_argument("--switch-keys", metavar="FILE", help="your own prod.keys, used to turn Switch NSP files that have tickets into XCI, and to unpack Switch games (NUP, game folder)")
+    ap.add_argument("--switch-keys", metavar="FILE", help="your own prod.keys, used to turn Switch NSP files that have tickets into XCI or NSZ, and to unpack Switch games (NUP, game folder)")
     ap.add_argument("--licences", metavar="PATH", help="PS Vita packages: a licence list (a NoPayStation .tsv, a text file of zRIFs, or a folder "
                     "of work.bin/.rif files) to look in, besides the licences next to each package (default: the one chosen in Console setup)")
     ap.add_argument("--setup", "--keys-from", dest="keys_from", metavar="PATH", action="append",
@@ -22419,6 +22963,7 @@ def cli_main(argv):
     ap.add_argument("--rvz-method", choices=("zstd", "lzma", "lzma2", "bzip2", "none"), help="RVZ/WIA compression (default zstd)")
     ap.add_argument("--rvz-level", type=int, choices=range(1, 10), metavar="1-9", help="RVZ/WIA compression level (default 5)")
     ap.add_argument("--rvz-block", type=int, metavar="KIB", help="RVZ block size in KiB, 32 to 2048 (default 128)")
+    ap.add_argument("--nsz-level", type=int, choices=range(1, 23), metavar="1-22", help="Switch NSZ: zstd compression level (default 18, as the nsz tool)")
     ap.add_argument("--no-m3u", action="store_true", help="don't write .m3u playlists for multi-disc games")
     ap.add_argument("--no-space-check", action="store_true", help="don't check for enough free disk space before each conversion")
     ap.add_argument("--ps3-split", action="store_true", help="PS3: split ISOs of more than 4 GB into .iso.0, .iso.1 ... parts (for FAT32 drives)")
@@ -22520,6 +23065,8 @@ def cli_main(argv):
             v["rvz_level"].set(a.rvz_level)
         if a.rvz_block:
             v["rvz_chunk"].set(a.rvz_block * 1024)
+        if a.nsz_level:
+            v["nsz_level"].set(a.nsz_level)
         if a.no_scrub:
             v["wbfs_scrub"].set(False)
         if a.no_m3u:
