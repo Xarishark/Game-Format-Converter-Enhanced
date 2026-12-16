@@ -22722,12 +22722,13 @@ class App:
             win.destroy()
 
         # footer first, so it keeps its place when the window is made smaller
-        foot = ttk.Frame(win, style="UpdFoot.TFrame", padding=(24, 12, 24, 16))
+        foot = ttk.Frame(win, style="UpdFoot.TFrame", padding=(24, 14, 24, 14))
         foot.pack(side="bottom", fill="x")
         tk.Frame(win, bg=t["border"], height=1).pack(side="bottom", fill="x")
         foot.columnconfigure(0, weight=1)
-        ttk.Label(foot, text=msg, style="UpdFoot.TLabel", wraplength=560, justify="left").grid(row=0, column=0, columnspan=3,
-                                                                                                sticky="w", pady=(0, 12))
+        if msg:                                     # only when Update now can't install it itself
+            ttk.Label(foot, text=msg, style="UpdFoot.TLabel", wraplength=560, justify="left").grid(row=0, column=0, columnspan=3,
+                                                                                                    sticky="w", pady=(0, 12))
         ttk.Button(foot, text="Skip this version", style="UpdSkip.TButton", cursor="hand2",
                    command=lambda: pick("skip")).grid(row=1, column=0, sticky="w")
         ttk.Button(foot, text="Remind me later", style="UpdLater.TButton", command=lambda: pick("later")).grid(row=1, column=1, padx=(0, 8))
@@ -22825,16 +22826,13 @@ class App:
             return
         mode = "exe" if FROZEN else "page"
         if FROZEN:
-            msg = (f"Downloads {info['name']} ({fmt_size(info['size'])}) from GitHub, "
-                   "checks it and restarts. Your settings stay as they are.")
+            msg = ""
         elif can_self_update_source() and info.get("kind") == "source" and info.get("url") and os.access(HERE, os.W_OK):
             mode = "source"
-            msg = (f"Downloads {info['name']} ({fmt_size(info['size'])}) from GitHub, "
-                   f"checks it and restarts. The old files are kept in '{SOURCE_BACKUP}'; your settings stay.")
+            msg = ""
         elif APPIMAGE and info.get("kind", "").startswith("appimage") and info.get("url") and os.access(Path(APPIMAGE).parent, os.W_OK):
             mode = "appimage"
-            msg = (f"Downloads {info['name']} ({fmt_size(info['size'])}) from GitHub, "
-                   f"checks it and restarts. The old one is kept as '{Path(APPIMAGE).name}.previous'.")
+            msg = ""
         else:
             why = ("This release has no download for this kind of install." if (can_self_update_source() or APPIMAGE) and not info.get("url")
                    else "The folder this AppImage is in can't be written to." if APPIMAGE
