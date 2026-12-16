@@ -645,6 +645,37 @@ def parse_app_release(data, kind):
             "notes": body.strip(), "kind": kind}
 
 
+def release_notes_lines(body):
+    """Release notes (GitHub markdown) -> [(text, kind)] for the update dialog; kind is 'h1', 'h2', 'quote', 'item' or ''.
+    The download table and the checksums are left out (the dialog says which file it fetches), as are tables and markup."""
+    out, skip = [], False
+    for raw in (body or "").replace("\r\n", "\n").split("\n"):
+        line = raw.rstrip()
+        m = re.match(r"(#{1,6})\s+(.*)", line)
+        if m:
+            skip = bool(re.match(r"(downloads|checksums)\b", m.group(2), re.I))
+            if not skip:
+                while out and not out[-1][0]:          # a heading has its own space above it
+                    out.pop()
+                out.append((m.group(2), "h1" if len(m.group(1)) <= 2 else "h2"))
+            continue
+        if skip or line.lstrip().startswith("|"):
+            continue
+        kind = ""
+        if line.startswith(">"):
+            line, kind = line.lstrip("> "), "quote"
+        elif re.match(r"\s*[-*]\s+", line):
+            line, kind = re.sub(r"^(\s*)[-*]\s+", lambda q: q.group(1) + "•  ", line), "item"
+        line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
+        line = re.sub(r"(\*\*|__|`)", "", line)
+        line = re.sub(r"(?<![\w*])\*(?!\s)([^*]+?)\*(?!\w)", r"\1", line)
+        if line or (out and out[-1][0] and out[-1][1] not in ("h1", "h2")):
+            out.append((line, kind))
+    while out and not out[-1][0]:
+        out.pop()
+    return out
+
+
 def fetch_app_release():
     """Latest Game Format Converter Enhanced release -> dict(tag, name, url, size, sha, page, notes, kind)."""
     try:
@@ -22661,32 +22692,96 @@ class App:
         self.root.clipboard_append(self.diagnostics_text())
         self.status.config(text="Diagnostics copied to the clipboard.")
 
-    def ask_update_choice(self, msg):
-        """Three-way prompt -> 'now' | 'later' | 'skip'."""
+    def ask_update_choice(self, msg, version="", notes="", page=""):
+        """Three-way prompt -> 'now' | 'later' | 'skip'. version is the new one; notes the release notes (markdown), shown in a
+        scrollable card; page the release page, linked at the top."""
         if self.silent:
             return getattr(self, "silent_choice", None) or ("now" if getattr(self, "silent_answer", True) else "later")
         result = {"v": "later"}
+        t, dark = self.t, self.v["theme"].get() == "dark"
+        link = t["g2"] if dark else t["accent"]
+        st = ttk.Style()
+        st.configure("UpdTitle.TLabel", font=("Segoe UI Semibold", 15))
+        st.configure("UpdSub.TLabel", foreground=t["muted"], font=("Segoe UI", 10))
+        st.configure("UpdLink.TLabel", foreground=link, font=("Segoe UI", 9))
+        st.configure("UpdFoot.TFrame", background=t["head"])
+        st.configure("UpdFoot.TLabel", background=t["head"], foreground=t["muted"], font=("Segoe UI", 9))
+        st.configure("UpdSkip.TButton", background=t["head"], foreground=t["muted"], padding=(4, 6), font=("Segoe UI", 9))
+        st.map("UpdSkip.TButton", background=[("active", t["head"])], foreground=[("active", t["fg"])])
+        st.configure("UpdNow.TButton", background=t["accent"], foreground="#ffffff", padding=(18, 6), font=("Segoe UI Semibold", 10))
+        st.map("UpdNow.TButton", background=[("pressed", t["accent2"]), ("active", t["accent2"])])
+        st.configure("UpdLater.TButton", padding=(16, 6), font=("Segoe UI", 10))
         win = tk.Toplevel(self.root)
         win.title(f"{APP_NAME} update")
-        win.configure(bg=self.t["bg"])
+        win.configure(bg=t["bg"])
         win.transient(self.root)
-        win.resizable(False, False)
-        ttk.Label(win, text=msg, wraplength=470, justify="left").pack(padx=22, pady=(20, 12))
-        bf = ttk.Frame(win)
-        bf.pack(padx=22, pady=(0, 18), anchor="e")
 
         def pick(v):
             result["v"] = v
             win.destroy()
 
-        ttk.Button(bf, text="Update now", style="Accent.TButton", command=lambda: pick("now")).pack(side="left")
-        ttk.Button(bf, text="Remind me next time", command=lambda: pick("later")).pack(side="left", padx=8)
-        ttk.Button(bf, text="Skip this version", command=lambda: pick("skip")).pack(side="left")
+        # footer first, so it keeps its place when the window is made smaller
+        foot = ttk.Frame(win, style="UpdFoot.TFrame", padding=(24, 12, 24, 16))
+        foot.pack(side="bottom", fill="x")
+        tk.Frame(win, bg=t["border"], height=1).pack(side="bottom", fill="x")
+        foot.columnconfigure(0, weight=1)
+        ttk.Label(foot, text=msg, style="UpdFoot.TLabel", wraplength=560, justify="left").grid(row=0, column=0, columnspan=3,
+                                                                                                sticky="w", pady=(0, 12))
+        ttk.Button(foot, text="Skip this version", style="UpdSkip.TButton", cursor="hand2",
+                   command=lambda: pick("skip")).grid(row=1, column=0, sticky="w")
+        ttk.Button(foot, text="Remind me later", style="UpdLater.TButton", command=lambda: pick("later")).grid(row=1, column=1, padx=(0, 8))
+        now = ttk.Button(foot, text="Update now", style="UpdNow.TButton", command=lambda: pick("now"))
+        now.grid(row=1, column=2)
+
+        hd = ttk.Frame(win, padding=(24, 20, 24, 14))
+        hd.pack(side="top", fill="x")
+        hd.columnconfigure(0, weight=1)
+        ttk.Label(hd, text="Update available", style="UpdTitle.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(hd, text=f"Version {version}   ·   you have {APP_VER}" if version else f"You have {APP_VER}",
+                  style="UpdSub.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 0))
+        if page:
+            lab = ttk.Label(hd, text="Release page  ↗", style="UpdLink.TLabel", cursor="hand2")
+            lab.grid(row=0, column=1, rowspan=2, sticky="e")
+            lab.bind("<Button-1>", lambda _e: webbrowser.open(page))
+            lab.bind("<Enter>", lambda _e: lab.configure(font=("Segoe UI", 9, "underline")))
+            lab.bind("<Leave>", lambda _e: lab.configure(font=("Segoe UI", 9)))
+
+        lines = release_notes_lines(notes)
+        if lines:
+            card = tk.Frame(win, bg=t["panel"])
+            card.pack(side="top", fill="both", expand=True, padx=24, pady=(0, 20))
+            box = tk.Text(card, width=72, height=min(18, max(5, len(lines) + 2)), wrap="word", relief="flat", bd=0,
+                          highlightthickness=0, padx=20, pady=14, bg=t["panel"], fg=t["fg"], font=("Segoe UI", 10),
+                          cursor="arrow", insertbackground=t["panel"], selectbackground=t["sel"], spacing1=2, spacing2=1, spacing3=2)
+            sb = ttk.Scrollbar(card, command=box.yview)
+            box.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y", padx=(0, 2), pady=2)
+            box.pack(side="left", fill="both", expand=True)
+            box.tag_configure("h1", font=("Segoe UI Semibold", 12), spacing1=14, spacing3=4)
+            box.tag_configure("h2", font=("Segoe UI Semibold", 10), foreground=link, spacing1=10, spacing3=2)
+            box.tag_configure("quote", foreground=t["muted"], font=("Segoe UI", 9), lmargin1=12, lmargin2=12, rmargin=12)
+            box.tag_configure("item", lmargin1=4, lmargin2=22, tabs=(22,))
+            box.tag_configure("bullet", foreground=t["accent2"] if dark else t["accent"])
+            box.tag_configure("first", spacing1=0)
+            for n, (text, kind) in enumerate(lines):
+                tags = ((kind,) if kind else ()) + (() if n else ("first",))
+                if n:
+                    box.insert("end", "\n")
+                if kind == "item":
+                    indent, rest = re.match(r"(\s*)•\s*(.*)", text).groups()
+                    box.insert("end", indent + "•", tags + ("bullet",), "\t" + rest, tags)
+                else:
+                    box.insert("end", text, tags)
+            box.configure(state="disabled")
+
         win.protocol("WM_DELETE_WINDOW", lambda: pick("later"))
+        win.bind("<Escape>", lambda _e: pick("later"))
         win.update_idletasks()
+        win.minsize(min(win.winfo_reqwidth(), 520), min(win.winfo_reqheight(), 360))
         x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
-        y = self.root.winfo_rooty() + 120
+        y = self.root.winfo_rooty() + 80
         win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        now.focus_set()
         win.grab_set()
         win.wait_window()
         return result["v"]
@@ -22721,26 +22816,22 @@ class App:
     def confirm_app_update(self):
         info = self.app_latest
         new_v = ".".join(str(x) for x in ver_tuple(info["tag"]))
-        notes = info["notes"].split("\n\n")[0][:300]
         if self.running:
             self.notify("Wait for the current jobs to finish, then click the update badge again.")
             return
         mode = "exe" if FROZEN else "page"
         if FROZEN:
-            msg = (f"Game Format Converter Enhanced {new_v} is available (you have {APP_VER}).\n\n{notes}\n\n"
-                   f"Update now? It downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
+            msg = (f"Update now downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
                    "checks its SHA-256, test-runs it, and restarts into the new version. "
                    "Your settings and chdman stay as they are.")
         elif can_self_update_source() and info.get("kind") == "source" and info.get("url") and os.access(HERE, os.W_OK):
             mode = "source"
-            msg = (f"Game Format Converter Enhanced {new_v} is available (you have {APP_VER}).\n\n{notes}\n\n"
-                   f"Update now? It downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
+            msg = (f"Update now downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
                    "checks its SHA-256, test-runs the new version, then replaces the program files in this folder and restarts. "
                    f"The old files are kept in a '{SOURCE_BACKUP}' folder. Your settings, keys and chdman are not touched.")
         elif APPIMAGE and info.get("kind", "").startswith("appimage") and info.get("url") and os.access(Path(APPIMAGE).parent, os.W_OK):
             mode = "appimage"
-            msg = (f"Game Format Converter Enhanced {new_v} is available (you have {APP_VER}).\n\n{notes}\n\n"
-                   f"Update now? It downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
+            msg = (f"Update now downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
                    "checks its SHA-256, test-runs it, then puts it in place of this AppImage (same file name) and restarts. "
                    f"The old one is kept as '{Path(APPIMAGE).name}.previous'. Your settings and keys are not touched.")
         else:
@@ -22748,9 +22839,8 @@ class App:
                    else "The folder this AppImage is in can't be written to." if APPIMAGE
                    else "This copy's folder can't be written to." if can_self_update_source() and not os.access(HERE, os.W_OK)
                    else "You're running the script version, so it can't replace itself.")
-            msg = (f"Game Format Converter Enhanced {new_v} is available (you have {APP_VER}).\n\n{notes}\n\n"
-                   f"{why} 'Update now' opens the download page.")
-        choice = self.ask_update_choice(msg)
+            msg = (f"{why} 'Update now' opens the download page.")
+        choice = self.ask_update_choice(msg, new_v, info.get("notes", ""), info.get("page", ""))
         if choice == "skip":
             self.v["skip_version"].set(info["tag"])
             self.log(f"Skipping {new_v} at startup. The update badge and Settings, About page still offer it.", "info")
