@@ -22692,9 +22692,9 @@ class App:
         self.root.clipboard_append(self.diagnostics_text())
         self.status.config(text="Diagnostics copied to the clipboard.")
 
-    def ask_update_choice(self, msg, version="", notes="", page=""):
+    def ask_update_choice(self, version="", notes="", page="", now_text="Update now"):
         """Three-way prompt -> 'now' | 'later' | 'skip'. version is the new one; notes the release notes (markdown), shown in a
-        scrollable card; page the release page, linked at the top."""
+        scrollable card; page the release page, linked at the top; now_text the main button's text."""
         if self.silent:
             return getattr(self, "silent_choice", None) or ("now" if getattr(self, "silent_answer", True) else "later")
         result = {"v": "later"}
@@ -22706,7 +22706,6 @@ class App:
         st.configure("UpdNew.TLabel", foreground=t["accent2"] if dark else t["accent"], font=("Segoe UI Semibold", 10))
         st.configure("UpdLink.TLabel", foreground=link, font=("Segoe UI", 9))
         st.configure("UpdFoot.TFrame", background=t["head"])
-        st.configure("UpdFoot.TLabel", background=t["head"], foreground=t["muted"], font=("Segoe UI", 9))
         st.configure("UpdSkip.TButton", background=t["head"], foreground=t["muted"], padding=(4, 6), font=("Segoe UI", 9))
         st.map("UpdSkip.TButton", background=[("active", t["head"])], foreground=[("active", t["fg"])])
         st.configure("UpdNow.TButton", background=t["accent"], foreground="#ffffff", padding=(18, 6), font=("Segoe UI Semibold", 10))
@@ -22726,14 +22725,11 @@ class App:
         foot.pack(side="bottom", fill="x")
         tk.Frame(win, bg=t["border"], height=1).pack(side="bottom", fill="x")
         foot.columnconfigure(0, weight=1)
-        if msg:                                     # only when Update now can't install it itself
-            ttk.Label(foot, text=msg, style="UpdFoot.TLabel", wraplength=560, justify="left").grid(row=0, column=0, columnspan=3,
-                                                                                                    sticky="w", pady=(0, 12))
         ttk.Button(foot, text="Skip this version", style="UpdSkip.TButton", cursor="hand2",
-                   command=lambda: pick("skip")).grid(row=1, column=0, sticky="w")
-        ttk.Button(foot, text="Remind me later", style="UpdLater.TButton", command=lambda: pick("later")).grid(row=1, column=1, padx=(0, 8))
-        now = ttk.Button(foot, text="Update now", style="UpdNow.TButton", command=lambda: pick("now"))
-        now.grid(row=1, column=2)
+                   command=lambda: pick("skip")).grid(row=0, column=0, sticky="w")
+        ttk.Button(foot, text="Remind me later", style="UpdLater.TButton", command=lambda: pick("later")).grid(row=0, column=1, padx=(0, 8))
+        now = ttk.Button(foot, text=now_text, style="UpdNow.TButton", command=lambda: pick("now"))
+        now.grid(row=0, column=2)
 
         hd = ttk.Frame(win, padding=(24, 20, 24, 14))
         hd.pack(side="top", fill="x")
@@ -22824,22 +22820,16 @@ class App:
         if self.running:
             self.notify("Wait for the current jobs to finish, then click the update badge again.")
             return
-        mode = "exe" if FROZEN else "page"
         if FROZEN:
-            msg = ""
+            mode = "exe"
         elif can_self_update_source() and info.get("kind") == "source" and info.get("url") and os.access(HERE, os.W_OK):
             mode = "source"
-            msg = ""
         elif APPIMAGE and info.get("kind", "").startswith("appimage") and info.get("url") and os.access(Path(APPIMAGE).parent, os.W_OK):
             mode = "appimage"
-            msg = ""
-        else:
-            why = ("This release has no download for this kind of install." if (can_self_update_source() or APPIMAGE) and not info.get("url")
-                   else "The folder this AppImage is in can't be written to." if APPIMAGE
-                   else "This copy's folder can't be written to." if can_self_update_source() and not os.access(HERE, os.W_OK)
-                   else "You're running the script version, so it can't replace itself.")
-            msg = (f"{why} 'Update now' opens the download page.")
-        choice = self.ask_update_choice(msg, new_v, info.get("notes", ""), info.get("page", ""))
+        else:                                   # can't replace itself: the main button opens the release page
+            mode = "page"
+        choice = self.ask_update_choice(new_v, info.get("notes", ""), info.get("page", ""),
+                                        "Update now" if mode != "page" else "Open download page")
         if choice == "skip":
             self.v["skip_version"].set(info["tag"])
             self.log(f"Skipping {new_v} at startup. The update badge and Settings, About page still offer it.", "info")
