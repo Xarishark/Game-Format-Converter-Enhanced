@@ -64,6 +64,7 @@ This fork's second release of its own on top of 2.1.1.
 - **Console setup finds installed emulators:** on Linux, emulators installed as Flatpaks (Flathub's Dolphin, PPSSPP, RPCS3) are listed under each card's *Set up…*; choosing a Flatpak's command or menu entry works too, and `cli --setup` takes its app id (`--setup net.rpcs3.RPCS3`). On macOS, the emulator apps in `/Applications` and `~/Applications` are listed the same way. Tested with the three Flathub Flatpaks on Bazzite; the macOS list has not been tried on a Mac yet.
 - **Settings name your system:** the suggested settings and the low priority option no longer say "Windows" on Linux and macOS.
 - **NUP is no longer marked experimental:** the actions are now **→ NUP** and **→ NUP, uncompressed**. A NUP made from an NSP or XCI still hasn't been loaded in an emulator (see the limitations).
+- **The update window shows the release notes** in a box you can scroll, with a link to the release page (from the next update on).
 
 ## What's new in 2.1.1.1
 
