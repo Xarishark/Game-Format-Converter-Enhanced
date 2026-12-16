@@ -56,6 +56,7 @@ These are on `main` but not in a release yet; the current release is 2.1.1.1.
 
 - **PS3 games to SquashFS for Batocera:** a PS3 game folder or a decrypted ISO (whole or in pieces) becomes the `.squashfs` image Batocera runs PS3 games from, the same image its wiki makes with `mksquashfs "Game.ps3" "Game.squashfs"` (a folder called `Game.ps3` gives `Game.squashfs`). No Linux or command line needed. A SquashFS goes back to a `Game.ps3` folder or an ISO, and images made by `mksquashfs` are read too. Mounted correctly by the Linux kernel's SquashFS driver in testing; not yet tried in Batocera itself.
 - **The Windows exe is 3 MB smaller:** it no longer carries about 45 DLLs it never used, picked up from the build machine.
+- **Add Files shows every file the app can open:** Switch (`.nsp`, `.xci`), CSO/ZSO, GameCube/Wii, 3DS, SquashFS files and archives no longer need *All files* to be picked.
 - **Console setup finds installed emulators:** on Linux, emulators installed as Flatpaks (Flathub's Dolphin, PPSSPP, RPCS3) are listed under each card's *Set up…*; choosing a Flatpak's command or menu entry works too, and `cli --setup` takes its app id (`--setup net.rpcs3.RPCS3`). On macOS, the emulator apps in `/Applications` and `~/Applications` are listed the same way. Tested with the three Flathub Flatpaks on Bazzite; the macOS list has not been tried on a Mac yet.
 - **Settings name your system:** the suggested settings and the low priority option no longer say "Windows" on Linux and macOS.
 
