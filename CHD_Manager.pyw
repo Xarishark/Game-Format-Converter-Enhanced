@@ -4431,7 +4431,7 @@ TARGET_LABELS = {"chd": "→ CHD", "cue": "→ CUE/BIN", "cue_split": "→ CUE/B
                  "cue_single": "→ CUE/BIN, one single BIN", "iso": "→ ISO", "gdi": "→ GDI",
                  "pbp": "→ PlayStation PBP", "cdi": "→ DiscJuggler CDI (experimental)", "vcd": "→ POPStarter VCD (PS1 on PS2)", "cso": "→ CSO (compressed ISO)",
                  "verify": "Verify only", "recompress": "Recompress", "auto": "Extract", "art": "→ Artwork images (PNG)",
-                 "cue_fix": "→ CUE/BIN, error correction rebuilt", "zso": "→ ZSO (LZ4 compressed ISO)", "cso2": "→ CSO version 2 (real PSP only)", "zar": "→ ZAR (Xbox 360, for Xenia)", "cia": "→ CIA (decrypted games; emulators and custom firmware)", "cci": "→ .3ds game image (from a decrypted CIA)", "z3ds": "→ Compressed for Azahar (zstd)", "unz3ds": "→ Uncompressed 3DS file", "folder": "→ Game folder (loose files)", "xiso": "→ .xiso.iso (trimmed, smaller, for xemu)", "pkg": "→ PKG (for RPCS3; needs your key)", "nup": "→ NUP (experimental)", "nup_raw": "→ NUP, uncompressed (experimental)", "xci": "→ XCI (cartridge image)", "nsp": "→ NSP (package)", "split": "→ Separate NSPs (game, update, each extra content)",
+                 "cue_fix": "→ CUE/BIN, error correction rebuilt", "zso": "→ ZSO (LZ4 compressed ISO)", "cso2": "→ CSO version 2 (real PSP only)", "zar": "→ ZAR (Xbox 360, for Xenia)", "cia": "→ CIA (decrypted games; emulators and custom firmware)", "cci": "→ .3ds game image (from a decrypted CIA)", "z3ds": "→ Compressed for Azahar (zstd)", "unz3ds": "→ Uncompressed 3DS file", "folder": "→ Game folder (loose files)", "xiso": "→ .xiso.iso (trimmed, smaller, for xemu)", "pkg": "→ PKG (for RPCS3; needs your key)", "nup": "→ NUP", "nup_raw": "→ NUP, uncompressed", "xci": "→ XCI (cartridge image)", "nsp": "→ NSP (package)", "split": "→ Separate NSPs (game, update, each extra content)",
                  "ecm": "→ ECM (error codes removed)", "wbfs": "→ WBFS", "ciso": "→ CISO", "gcz": "→ GCZ",
                  "rvz": "→ RVZ (Dolphin, compressed)", "wia": "→ WIA", "wud": "→ WUD (raw Wii U disc)",
                  "wux": "→ WUX (compressed Wii U disc)",
@@ -4755,7 +4755,7 @@ class Job:
             return [] if self.no_target else [(k, job_target_label(self, k)) for k in ("folder", "zar")]
         if self.container == "ps5folder":           # a PS5 game folder: a ZAR of it, which KytyPS5 and SharpEmu run as it is
             return [("zar", job_target_label(self, "zar"))]
-        if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it (experimental)
+        if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it
             return [(k, target_label(k)) for k in ("nup", "nup_raw")]
         if self.container == "nup":                 # a NUP: the folder it holds; with extra content added to the item, a new NUP that has it too
             if self.nup_dlc:
@@ -11812,7 +11812,7 @@ def build_nsp(files, dest, prog=None, stopped=lambda: False):
             f.close()
 
 
-# ---- Switch and Switch 2: NUP, a community container for decrypted game folders (experimental)
+# ---- Switch and Switch 2: NUP, a community container for decrypted game folders
 # Written from the public draft "NUP - NX Package Format" 1.0-draft by a55uka (github.com/a55uka/nup). It holds a game's decrypted exefs and romfs
 # folders (and optionally an update and extra content), each file stored raw or as one zstd frame, with a SHA-256 of every file and of the table.
 # The NUP code itself uses no keys and does no decrypting (the NSP / XCI -> NUP step further down does, with the user's own keys).
@@ -20736,7 +20736,7 @@ class App:
 
     def do_sw_to_nup(self, job, o, compress=True):
         """Switch packages (NSP / XCI) -> a NUP: the game's files, its newest update (merged into the game's files) and its extra content are taken out with the
-        user's own keys, then packed. Experimental."""
+        user's own keys, then packed."""
         keys = parse_switch_keys(o.get("switch_keys", ""))
         if not keys:
             job.status, job.result = "Failed (setup needed)", ("a NUP holds a game's decrypted files, so this needs your own keys: Console setup, "
@@ -20760,7 +20760,7 @@ class App:
             return
         part = out.with_name(out.name + ".part")
         work = out.parent / f".{out.name[:40]}.chdm_nup"
-        self.post("log", f"\n{job.path.name}  [Switch package{'s' if len(infos) != 1 else ''} → NUP{'' if compress else ', uncompressed'}]  (experimental: the game is unpacked with your keys, then packed "
+        self.post("log", f"\n{job.path.name}  [Switch package{'s' if len(infos) != 1 else ''} → NUP{'' if compress else ', uncompressed'}]  (the game is unpacked with your keys, then packed "
                          "as the public draft of the format describes; it needs room for the unpacked game next to the NUP)", "info")
         verify = self.verify_wanted()
         prog = self.cso_progress(job, "Unpacking the game")
@@ -20853,8 +20853,7 @@ class App:
             self.post("log", "The NSP/XCI sources were kept: a game folder doesn't hold everything the package does (its icon and name data, its ticket).", "info")
 
     def do_folder_to_nup(self, job, o, compress=True):
-        """A decrypted Switch game folder -> a NUP (a community container, zstd compressed unless compress is False, with a checksum for every file).
-        Experimental."""
+        """A decrypted Switch game folder -> a NUP (a community container, zstd compressed unless compress is False, with a checksum for every file)."""
         pkgs = nup_bundle(job.path) or []
         err = nup_resolve(pkgs, job.path) if pkgs else "it has nothing in it that can go into a NUP"
         if err:
@@ -20872,7 +20871,7 @@ class App:
             return
         part = out.with_name(out.name + ".part")
         names = " + ".join({0: "game", 1: f"update {x['version']}", 2: "extra content"}[x["kind"]] for x in pkgs)
-        self.post("log", f"\n{job.path.name}  [game folder → NUP{'' if compress else ', uncompressed'}: {names}]  (experimental: written from the public draft of the format; not tried in an emulator yet)", "info")
+        self.post("log", f"\n{job.path.name}  [game folder → NUP{'' if compress else ', uncompressed'}: {names}]  (written from the public draft of the format)", "info")
         verify = self.verify_wanted()
         prog = self.cso_progress(job, "Building NUP")
         stop = lambda: self.stop_flag  # noqa: E731
@@ -20903,7 +20902,7 @@ class App:
 
     def do_nup_add_dlc(self, job, o, compress=True):
         """A NUP and Switch packages of extra content for its game -> a new NUP that holds that content too. The NUP's own files are copied exactly as they
-        are stored; only the extra content is packed (zstd unless compress is False). A decrypted package needs no keys. Experimental."""
+        are stored; only the extra content is packed (zstd unless compress is False). A decrypted package needs no keys."""
         keys = parse_switch_keys(o.get("switch_keys", ""))
         stem = job.path.stem if "(with DLC)" in job.path.stem else job.path.stem + " (with DLC)"
         out, _, skip = self.handle_exists(job, self.clear_of_inputs(job, self.output_path(job, o, ".nup").with_name(stem + ".nup"), "new"), o)
@@ -20911,7 +20910,7 @@ class App:
             return
         part = out.with_name(out.name + ".part")
         names = ", ".join(i["path"].name for i in job.nup_dlc)
-        self.post("log", f"\n{job.path.name}  [NUP + extra content → NUP{'' if compress else ', uncompressed'}: {names}]  (experimental: the NUP's own files are "
+        self.post("log", f"\n{job.path.name}  [NUP + extra content → NUP{'' if compress else ', uncompressed'}: {names}]  (the NUP's own files are "
                          "copied as they are stored, the extra content is added as a package of its own)", "info")
         verify = self.verify_wanted()
         prog = self.cso_progress(job, "Adding extra content")
@@ -20963,7 +20962,7 @@ class App:
             return
         work = out.parent / f".{out.name[:40]}.chdm_nup"
         shutil.rmtree(work, ignore_errors=True)
-        self.post("log", f"\n{job.path.name}  [NUP → game folder]  (experimental)", "info")
+        self.post("log", f"\n{job.path.name}  [NUP → game folder]", "info")
         prog = self.cso_progress(job, "Unpacking")
         ok = False
         try:
