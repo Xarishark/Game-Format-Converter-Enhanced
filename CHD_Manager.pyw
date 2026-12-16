@@ -17516,10 +17516,19 @@ class App:
             self.log(f"Using {p} (chdman {self.chd_version})", "info")
 
     # ------------------------------------------------------------------ queue mgmt
+    # every name the list takes (what add_paths accepts), so the dialog's first filter can't fall behind it; .md/.gen/.swc/.fig/.sgx are checked by content
+    ADD_EXTS = sorted(SRC_EXTS | {".chd", ".md", ".gen", ".swc", ".fig", ".sgx"})
+
+    @staticmethod
+    def dialog_patterns(exts):
+        """'*.iso *.nsp ...' for a file dialog. Tk's own dialog on Linux matches case-sensitively, so there the upper-case names are added too."""
+        return " ".join(f"*{e}" + ("" if os.name == "nt" else f" *{e.upper()}") for e in exts)
+
     def add_files_dialog(self):
         files = filedialog.askopenfilenames(
-            title="Select disc images or CHD files", initialdir=self.settings.get("last_dir") or None,
-            filetypes=[("Disc images / CHD", "*.cue *.gdi *.iso *.toc *.bin *.pbp *.cdi *.vcd *.zar *.mds *.nrg *.ccd *.img *.m3u *.chd *.pkg *.z64 *.v64 *.n64 *.smc *.sfc *.smd *.md *.gen *.pce *.nds"), ("All files", "*.*")])
+            title="Select games to add", initialdir=self.settings.get("last_dir") or None,
+            filetypes=[("Supported files", self.dialog_patterns(self.ADD_EXTS + sorted(ARCHIVE_EXTS))),
+                       ("Archives", self.dialog_patterns(sorted(ARCHIVE_EXTS))), ("All files", "*.*" if os.name == "nt" else "*")])
         if files:
             self.settings["last_dir"] = str(Path(files[0]).parent)
             self.add_paths(files)

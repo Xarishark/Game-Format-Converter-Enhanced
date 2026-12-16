@@ -56,6 +56,7 @@ These are on `main` but not in a release yet; the current release is 2.1.1.1.
 
 - **PS3 games to SquashFS for Batocera:** a PS3 game folder or a decrypted ISO (whole or in pieces) becomes the `.squashfs` image Batocera runs PS3 games from, the same image its wiki makes with `mksquashfs "Game.ps3" "Game.squashfs"` (a folder called `Game.ps3` gives `Game.squashfs`). No Linux or command line needed. A SquashFS goes back to a `Game.ps3` folder or an ISO, and images made by `mksquashfs` are read too. Mounted correctly by the Linux kernel's SquashFS driver in testing; not yet tried in Batocera itself.
 - **The Windows exe is 3 MB smaller:** it no longer carries about 45 DLLs it never used, picked up from the build machine.
+- **Add Files shows every file the app can open:** Switch (`.nsp`, `.xci`), CSO/ZSO, GameCube/Wii, 3DS, SquashFS files and archives no longer need *All files* to be picked.
 
 ## What's new in 2.1.1.1
 
