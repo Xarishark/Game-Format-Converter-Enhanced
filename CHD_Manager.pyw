@@ -22703,6 +22703,7 @@ class App:
         st = ttk.Style()
         st.configure("UpdTitle.TLabel", font=("Segoe UI Semibold", 15))
         st.configure("UpdSub.TLabel", foreground=t["muted"], font=("Segoe UI", 10))
+        st.configure("UpdNew.TLabel", foreground=t["accent2"] if dark else t["accent"], font=("Segoe UI Semibold", 10))
         st.configure("UpdLink.TLabel", foreground=link, font=("Segoe UI", 9))
         st.configure("UpdFoot.TFrame", background=t["head"])
         st.configure("UpdFoot.TLabel", background=t["head"], foreground=t["muted"], font=("Segoe UI", 9))
@@ -22737,8 +22738,11 @@ class App:
         hd.pack(side="top", fill="x")
         hd.columnconfigure(0, weight=1)
         ttk.Label(hd, text="Update available", style="UpdTitle.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(hd, text=f"Version {version}   ·   you have {APP_VER}" if version else f"You have {APP_VER}",
-                  style="UpdSub.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 0))
+        vf = ttk.Frame(hd)
+        vf.grid(row=1, column=0, sticky="w", pady=(2, 0))
+        ttk.Label(vf, text=f"Version {APP_VER}  →  " if version else f"Version {APP_VER}", style="UpdSub.TLabel").pack(side="left")
+        if version:
+            ttk.Label(vf, text=version, style="UpdNew.TLabel").pack(side="left")
         if page:
             lab = ttk.Label(hd, text="Release page  ↗", style="UpdLink.TLabel", cursor="hand2")
             lab.grid(row=0, column=1, rowspan=2, sticky="e")
