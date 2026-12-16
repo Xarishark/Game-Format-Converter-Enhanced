@@ -44,6 +44,7 @@ FROZEN = getattr(sys, "frozen", False)          # True when running as the packa
 HERE = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
 BUNDLE = HERE                                   # where the program's own files are (the same as HERE, except in the AppImage)
 APPIMAGE = ""                                   # the .AppImage file this copy runs from, if it does
+OS_NAME = "Windows" if os.name == "nt" else "macOS" if sys.platform == "darwin" else "Linux"   # for messages that name the system
 
 
 def _appimage_home():
@@ -921,14 +922,14 @@ def build_suggestions(jobs, out_hint=None):
     n_dvd = len(conv) - n_cd
     total = sum(j.size for j in conv)
 
-    # threads: leave headroom for Windows. (Measured: chdman needs only ~30-50 MB even at 24 threads, so RAM
+    # threads: leave headroom for the system. (Measured: chdman needs only ~30-50 MB even at 24 threads, so RAM
     # is not a limit; CPU contention is what makes a weak PC feel frozen.)
     if cores <= 2:
-        threads, why_t = 1, f"Detected {cores} thread(s). Using 1 leaves the rest for Windows."
+        threads, why_t = 1, f"Detected {cores} thread(s). Using 1 leaves the rest for {OS_NAME}."
     elif cores <= 11:
-        threads, why_t = cores - 1, f"Detected {cores} threads. Using {cores - 1} leaves 1 free so Windows stays responsive."
+        threads, why_t = cores - 1, f"Detected {cores} threads. Using {cores - 1} leaves 1 free so {OS_NAME} stays responsive."
     else:
-        threads, why_t = cores - 2, f"Detected {cores} threads. Using {cores - 2} leaves 2 free so Windows stays responsive."
+        threads, why_t = cores - 2, f"Detected {cores} threads. Using {cores - 2} leaves 2 free so {OS_NAME} stays responsive."
     if ram and ram < 2:
         threads = min(threads, 2)
         why_t += f" Only {ram:.1f} GB RAM, so capped at 2."
@@ -951,7 +952,7 @@ def build_suggestions(jobs, out_hint=None):
           "below your other programs and the PC stays usable. It still uses all free CPU time when you're idle.")
          if potato else
          f"Not needed: {cores} threads" + (f" and {ram:.0f} GB RAM" if ram else "") +
-         " is plenty, and the spare threads already keep Windows responsive. You can still tick it in Settings, Convert page."),
+         f" is plenty, and the spare threads already keep {OS_NAME} responsive. You can still tick it in Settings, Convert page."),
         ("If output exists", "Skip", "Never overwrites a CHD you already made; re-run safely after an interruption."),
         ("Verify after create", "On", "Checks each CHD's SHA-1 before you trust it (and before any source is recycled)."),
     ]
@@ -14275,6 +14276,96 @@ def _emu_pick(names):
     return known or other, nested
 
 
+# ---- Linux Flatpaks (Flathub's Dolphin, PPSSPP, RPCS3...): an installed app's own files are in <installation>/app/<app id>/current/active/files,
+# readable by everyone, so they are read there like any folder. The app's command and menu entry (exports/bin/<app id>, <app id>.desktop)
+# only start it with 'flatpak run', so either one is followed to the files of the app it starts. Nothing is run.
+FLATPAK_ID = re.compile(r"[A-Za-z][\w-]*(?:\.[A-Za-z_][\w-]*){2,}")
+
+
+def flatpak_installations():
+    """The Flatpak installations on this computer that have apps: the user's own (~/.local/share/flatpak), then the system's."""
+    if not sys.platform.startswith("linux"):
+        return []
+    dirs = [Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "flatpak",
+            Path(os.environ.get("FLATPAK_SYSTEM_DIR") or "/var/lib/flatpak")]
+    return [d for d in dirs if (d / "app").is_dir()]
+
+
+def flatpak_app_dir(app_id):
+    """The folder of the installed Flatpak app_id (the user's installation first) -> Path, or None."""
+    for inst in flatpak_installations():
+        d = inst / "app" / app_id
+        if (d / "current" / "active" / "files").is_dir():
+            return d
+    return None
+
+
+def flatpak_launcher_app(p):
+    """The folder of the Flatpak that a launcher starts (a Flatpak's exported command, or its .desktop file: 'flatpak run ... <app id>'),
+    or None when p isn't one."""
+    try:
+        if p.stat().st_size > 1 << 16:
+            return None
+        text = p.read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return None
+    for m in re.finditer(r"flatpak\s+run\b([^\n]*)", text):
+        app = next((t for t in m.group(1).split() if not t.startswith(("-", "@", "%", '"', "'")) and FLATPAK_ID.fullmatch(t)), None)
+        if app and flatpak_app_dir(app):
+            return flatpak_app_dir(app)
+    return None
+
+
+def flatpak_emulators():
+    """[(app id, its folder)] for the installed Flatpaks that hold an emulator keys can come from (a program named in EMU_PROGRAMS)."""
+    out, seen = [], set()
+    for inst in flatpak_installations():
+        try:
+            apps = sorted((inst / "app").iterdir(), key=lambda d: d.name.lower())
+        except OSError:
+            continue
+        for d in apps:
+            try:
+                names = {n.lower() for n in os.listdir(d / "current" / "active" / "files" / "bin")}
+            except OSError:
+                continue
+            if d.name not in seen and names & EMU_PROGRAMS:
+                seen.add(d.name)
+                out.append((d.name, d))
+    return out
+
+
+def mac_emulator_apps(roots=None):
+    """macOS: [(app name, its .app folder)] for the apps in /Applications and ~/Applications (where Homebrew casks go too) whose program
+    (Contents/MacOS) is an emulator keys can come from. roots: other folders to look in instead."""
+    if roots is None:
+        if sys.platform != "darwin":
+            return []
+        roots = [Path("/Applications"), Path.home() / "Applications"]
+    out, seen = [], set()
+    for root in roots:
+        try:
+            apps = sorted((a for a in Path(root).iterdir() if a.suffix.lower() == ".app"), key=lambda a: a.name.lower())
+        except OSError:
+            continue
+        for a in apps:
+            try:
+                names = {n.lower() for n in os.listdir(a / "Contents" / "MacOS")}
+            except OSError:
+                continue
+            if a.name not in seen and names & EMU_PROGRAMS:
+                seen.add(a.name)
+                out.append((a.stem, a))
+    return out
+
+
+def installed_emulators():
+    """[(menu label, path)] of the emulators installed the usual way on this system, offered under Console setup's Set up…: Flatpaks on
+    Linux, apps in the Applications folders on macOS (Windows has no one place for them)."""
+    return ([(f"Installed Flatpak: {app}", d) for app, d in flatpak_emulators()]
+            + [(f"Installed app: {name}", a) for name, a in mac_emulator_apps()])
+
+
 class EmulatorFiles:
     """with EmulatorFiles(path) as files: the emulator's program files (Paths, smallest tools first), taken out of whatever the user pointed at.
     Anything taken out goes to a temporary folder that is removed when the with block ends, also after an error."""
@@ -14314,7 +14405,11 @@ class EmulatorFiles:
     def _open(self, p, depth):
         if depth > 2:
             return []
+        if not p.exists() and FLATPAK_ID.fullmatch(str(p)) and flatpak_app_dir(str(p)):
+            p = flatpak_app_dir(str(p))                          # a Flatpak's app id (cli --setup org.DolphinEmu.dolphin-emu)
         if p.is_dir():
+            if (p / "current" / "active" / "files").is_dir():   # a Flatpak app's folder: only the version in use
+                return self._folder(p / "current" / "active" / "files", depth)
             return self._folder(p, depth)
         if not p.is_file():
             raise UnpackError(f"{p} isn't there")
@@ -14367,7 +14462,12 @@ class EmulatorFiles:
             return self._dmg(p, depth)
         if program_kind(head):
             return [p]
-        raise UnpackError(f"{p.name} isn't an emulator's program, a folder, or a .zip, .7z, .tar, AppImage or .dmg it came in")
+        if head[:2] == b"#!" or low.endswith(".desktop"):
+            app = flatpak_launcher_app(p)                        # a Flatpak's command or menu entry: the app it starts
+            if app:
+                return self._folder(app / "current" / "active" / "files", depth)
+        raise UnpackError(f"{p.name} isn't an emulator's program, a folder, or a .zip, .7z, .tar, AppImage or .dmg it came in"
+                          + (", or an installed Flatpak" if flatpak_installations() else ""))
 
     def _folder(self, root, depth):
         found, other, nested = [], [], []
@@ -15719,6 +15819,8 @@ def sentence(text):
 def plain_exc(e):
     """An exception raised while reading a file -> a sentence a person can act on."""
     if isinstance(e, PermissionError) or getattr(e, "winerror", None) in (5, 32):
+        if os.name != "nt":
+            return sentence("the file can't be read: your account may not have permission to read it")
         return sentence("the file is in use by another program or can't be read. If it is a disc image, Windows may have mounted it as a drive: "
                         "right-click that drive, choose Eject, and add the file again")
     if isinstance(e, OSError):
@@ -16132,7 +16234,7 @@ class App:
         row(f, 2, "Threads", tf)
         row(f, 3, "If output exists", ttk.Combobox(f, textvariable=v["exists"], width=11, state="readonly",
                                                     values=["Skip", "Overwrite", "Rename"]))
-        ttk.Checkbutton(f, text="Run chdman at low priority (keeps Windows responsive)", variable=v["low_priority"]).grid(
+        ttk.Checkbutton(f, text=f"Run chdman at low priority (keeps {OS_NAME} responsive)", variable=v["low_priority"]).grid(
             row=8, column=0, columnspan=2, sticky="w")
         ttk.Label(f, style="Muted.TLabel", wraplength=560, justify="left",
                   text="Tip: 'Fast' uses zlib only, the safest pick if an emulator rejects a CHD "
@@ -16670,7 +16772,9 @@ class App:
         ttk.Label(fr, justify="left", wraplength=640, text=(
             "A few conversions need keys that Game Format Converter Enhanced doesn't contain and never downloads. They are taken once from an "
             "emulator you already have: press a console's Set up… and choose the emulator's folder, its program file, or the .zip, .7z, "
-            "AppImage or .dmg it came in. The emulator is never run, and one release can set up several consoles.")).grid(
+            "AppImage or .dmg it came in" + (" (an emulator installed as a Flatpak is listed there too)" if flatpak_installations()
+                                              else " (an emulator in your Applications folder is listed there too)" if sys.platform == "darwin" else "")
+            + ". The emulator is never run, and one release can set up several consoles.")).grid(
             row=1, column=0, sticky="w", pady=(4, 0))
         drop_lab = ttk.Label(fr, style="Muted.TLabel", text="")
         drop_lab.grid(row=2, column=0, sticky="w", pady=(4, 0))
@@ -16846,8 +16950,17 @@ class App:
             pass
 
     def setup_pick_menu(self, cid, btn):
-        """A row's Set up… or Change…: its emulator release, as a file (program, archive, AppImage, .dmg) or a folder."""
+        """A row's Set up… or Change…: its emulator release, as a file (program, archive, AppImage, .dmg) or a folder, or one of the emulators
+        installed on this system (Flatpaks on Linux, apps on macOS)."""
         m = tk.Menu(self.setup_win, tearoff=0)
+        try:
+            found = installed_emulators()
+        except OSError:
+            found = []
+        for label, d in found:
+            m.add_command(label=label, command=lambda d=d: self.setup_dropped([str(d)], cid))
+        if found:
+            m.add_separator()
         m.add_command(label="Choose file…  (program, .zip, .7z, AppImage, .dmg)", command=lambda: self.setup_choose("file", cid))
         m.add_command(label="Choose folder…", command=lambda: self.setup_choose("folder", cid))
         m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
@@ -17957,7 +18070,7 @@ class App:
         self.root.clipboard_clear()
         self.root.clipboard_append(self.support_report())
         self.notify("A report has been copied. Paste it into your message when you ask for help. It holds the program version, "
-                    "your Windows version, and the latest log lines (file names are in there, your user name is hidden).")
+                    f"your {OS_NAME} version, and the latest log lines (file names are in there, your user name is hidden).")
 
     def open_log_folder(self):
         p = log_path()
@@ -18260,8 +18373,8 @@ class App:
             "On. Right-click a disc image or a folder and choose 'Convert with Game Format Converter Enhanced' to convert it at once, 'Convert with "
             "Game Format Converter Enhanced to' to pick the format, or 'Add to Game Format Converter Enhanced' to put it in the list. Select several files and they all go "
             "into one window." if on else
-            "Off. Turn it on to right-click a disc image or a folder and convert it from the menu. It only changes your own Windows "
-            "account (no administrator needed), and this button takes it out again."))
+            "Off. Turn it on to right-click a disc image or a folder and convert it from the menu. It only changes your own "
+            + ("Windows account" if os.name == "nt" else "user account") + " (no administrator needed), and this button takes it out again."))
 
     def on_ctx_toggle(self):
         try:
@@ -21831,7 +21944,7 @@ class App:
         return "\n".join([
             f"Game Format Converter Enhanced {APP_VER} ({'exe' if FROZEN else 'script'})",
             f"chdman {self.chd_version or 'not found'}" + ("" if self.has_dvd else " (no createdvd)"),
-            f"Windows: {platform.platform()}",
+            f"{OS_NAME}: {platform.platform()}",
             f"Python {sys.version.split()[0]}, Tk {tk.TkVersion}",
             f"CPU threads: {os.cpu_count()}" + (f", RAM: {ram:.0f} GB" if ram else ""),
             f"Settings: threads {self.v['threads'].get()}, compression {self.v['compression'].get()}, "
@@ -22414,7 +22527,8 @@ def cli_main(argv):
                     "of work.bin/.rif files) to look in, besides the licences next to each package (default: the one chosen in Console setup)")
     ap.add_argument("--setup", "--keys-from", dest="keys_from", metavar="PATH", action="append",
                     help="Console setup: take the keys from your own emulator release (Dolphin, RPCS3, Vita3K, PPSSPP, shadPS4 0.7.0 or older; its folder, "
-                         "program file, .zip, .7z, AppImage or .dmg) and keep them in the keys folder; nothing is run (can be given more than once)")
+                         "program file, .zip, .7z, AppImage or .dmg, or on Linux a Flatpak's app id such as net.rpcs3.RPCS3) and keep them in the "
+                         "keys folder; nothing is run (can be given more than once)")
     ap.add_argument("--rvz-method", choices=("zstd", "lzma", "lzma2", "bzip2", "none"), help="RVZ/WIA compression (default zstd)")
     ap.add_argument("--rvz-level", type=int, choices=range(1, 10), metavar="1-9", help="RVZ/WIA compression level (default 5)")
     ap.add_argument("--rvz-block", type=int, metavar="KIB", help="RVZ block size in KiB, 32 to 2048 (default 128)")
