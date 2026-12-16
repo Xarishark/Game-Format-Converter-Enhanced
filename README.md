@@ -51,9 +51,9 @@ Everything in this section is by Xarishark and is not in the original project. *
 - **A Linux AppImage:** one file with Python, Tk and chdman inside, so it runs on Bazzite, SteamOS and other systems where nothing can be installed. It keeps its settings next to itself and updates itself. See [Linux](#linux-experimental).
 - **Version numbers follow the original's:** the first three numbers are the original's version this fork is based on, and a fourth counts this fork's own releases on top of it: 2.1.1.1 is the original's 2.1.1 plus this fork's first release of its own, then 2.1.1.2 and so on. Once the original's next version is merged in, this fork releases it under the same number (2.1.2), then 2.1.2.1. The updater reads this repository's releases and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2, so every one is offered. See [Versioning](#versioning).
 
-## Coming in the next release (not released yet)
+## What's new in 2.1.1.2
 
-These are on `main` but not in a release yet; the current release is 2.1.1.1.
+This fork's second release of its own on top of 2.1.1.
 
 - **PS3 games to SquashFS for Batocera:** a PS3 game folder or a decrypted ISO (whole or in pieces) becomes the `.squashfs` image Batocera runs PS3 games from, the same image its wiki makes with `mksquashfs "Game.ps3" "Game.squashfs"` (a folder called `Game.ps3` gives `Game.squashfs`). No Linux or command line needed. A SquashFS goes back to a `Game.ps3` folder or an ISO, and images made by `mksquashfs` are read too. Mounted correctly by the Linux kernel's SquashFS driver in testing; not yet tried in Batocera itself.
 - **Switch NSZ:** NSZ (the compressed NSP of the `nsz` tool) is now one of the Switch formats. Any NSP or XCI, or a game with its update and DLC added, can become an NSZ (zstd in 1 MiB blocks, as `nsz -B` writes them, so emulators can run it without unpacking; needs your `keys` unless the NSP is decrypted). An NSZ can become anything an NSP can: an NSP, an XCI, one NSP per title, a NUP or a game folder, with no keys for NSZ to NSP. NSZs made by `nsz` (block or solid) are read too. Checked against `nsz` itself; not yet loaded in an emulator.
@@ -63,6 +63,7 @@ These are on `main` but not in a release yet; the current release is 2.1.1.1.
 - **Switch: see what joined the game:** a game's row says what was added to it (`+ update v3, + 2 DLC`), and hovering over it lists every file with its kind and version. Encrypted files added without keys are marked as not identified, with one message that explains why and a *Set up keys…* button; once keys are set up, they are read again and join their game.
 - **Console setup finds installed emulators:** on Linux, emulators installed as Flatpaks (Flathub's Dolphin, PPSSPP, RPCS3) are listed under each card's *Set up…*; choosing a Flatpak's command or menu entry works too, and `cli --setup` takes its app id (`--setup net.rpcs3.RPCS3`). On macOS, the emulator apps in `/Applications` and `~/Applications` are listed the same way. Tested with the three Flathub Flatpaks on Bazzite; the macOS list has not been tried on a Mac yet.
 - **Settings name your system:** the suggested settings and the low priority option no longer say "Windows" on Linux and macOS.
+- **NUP is no longer marked experimental:** the actions are now **→ NUP** and **→ NUP, uncompressed**. A NUP made from an NSP or XCI still hasn't been loaded in an emulator (see the limitations).
 
 ## What's new in 2.1.1.1
 
