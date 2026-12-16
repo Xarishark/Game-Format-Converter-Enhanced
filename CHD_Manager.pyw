@@ -4431,7 +4431,7 @@ TARGET_LABELS = {"chd": "→ CHD", "cue": "→ CUE/BIN", "cue_split": "→ CUE/B
                  "cue_single": "→ CUE/BIN, one single BIN", "iso": "→ ISO", "gdi": "→ GDI",
                  "pbp": "→ PlayStation PBP", "cdi": "→ DiscJuggler CDI (experimental)", "vcd": "→ POPStarter VCD (PS1 on PS2)", "cso": "→ CSO (compressed ISO)",
                  "verify": "Verify only", "recompress": "Recompress", "auto": "Extract", "art": "→ Artwork images (PNG)",
-                 "cue_fix": "→ CUE/BIN, error correction rebuilt", "zso": "→ ZSO (LZ4 compressed ISO)", "cso2": "→ CSO version 2 (real PSP only)", "zar": "→ ZAR (Xbox 360, for Xenia)", "cia": "→ CIA (decrypted games; emulators and custom firmware)", "cci": "→ .3ds game image (from a decrypted CIA)", "z3ds": "→ Compressed for Azahar (zstd)", "unz3ds": "→ Uncompressed 3DS file", "folder": "→ Game folder (loose files)", "xiso": "→ .xiso.iso (trimmed, smaller, for xemu)", "pkg": "→ PKG (for RPCS3; needs your key)", "nup": "→ NUP (experimental)", "nup_raw": "→ NUP, uncompressed (experimental)", "xci": "→ XCI (cartridge image)", "nsp": "→ NSP (package)", "nsz": "→ NSZ (compressed NSP)", "split": "→ Separate NSPs (game, update, each extra content)",
+                 "cue_fix": "→ CUE/BIN, error correction rebuilt", "zso": "→ ZSO (LZ4 compressed ISO)", "cso2": "→ CSO version 2 (real PSP only)", "zar": "→ ZAR (Xbox 360, for Xenia)", "cia": "→ CIA (decrypted games; emulators and custom firmware)", "cci": "→ .3ds game image (from a decrypted CIA)", "z3ds": "→ Compressed for Azahar (zstd)", "unz3ds": "→ Uncompressed 3DS file", "folder": "→ Game folder (loose files)", "xiso": "→ .xiso.iso (trimmed, smaller, for xemu)", "pkg": "→ PKG (for RPCS3; needs your key)", "nup": "→ NUP", "nup_raw": "→ NUP, uncompressed", "xci": "→ XCI (cartridge image)", "nsp": "→ NSP (package)", "nsz": "→ NSZ (compressed NSP)", "split": "→ Separate NSPs (game, update, each extra content)",
                  "ecm": "→ ECM (error codes removed)", "wbfs": "→ WBFS", "ciso": "→ CISO", "gcz": "→ GCZ",
                  "rvz": "→ RVZ (Dolphin, compressed)", "wia": "→ WIA", "wud": "→ WUD (raw Wii U disc)",
                  "wux": "→ WUX (compressed Wii U disc)",
@@ -4757,7 +4757,7 @@ class Job:
             return [] if self.no_target else [(k, job_target_label(self, k)) for k in ("folder", "zar")]
         if self.container == "ps5folder":           # a PS5 game folder: a ZAR of it, which KytyPS5 and SharpEmu run as it is
             return [("zar", job_target_label(self, "zar"))]
-        if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it (experimental)
+        if self.container == "swfolder":            # a decrypted Switch game folder: a NUP of it
             return [(k, target_label(k)) for k in ("nup", "nup_raw")]
         if self.container == "nup":                 # a NUP: the folder it holds; with extra content added to the item, a new NUP that has it too
             if self.nup_dlc:
@@ -5394,7 +5394,12 @@ class Job:
             self.set_target(self.default_target())
 
     def row(self):
-        name = self.path.name + (f"  (+{len(self.src_files) - 1} more)" if self.container in ("ps3parts", "ps3pkg", "swnsp", "nup") and len(self.src_files) > 1 else "")
+        if self.container in ("swnsp", "swxci"):       # Switch: what joined the game, or a warning that nothing in it could be read
+            joined = sw_joined_label(self.nsps)
+            name = ("⚠ " + self.path.name + "  (encrypted, not identified)" if sw_locked(self.nsps)
+                    else self.path.name + (f"  ({joined})" if joined else ""))
+        else:
+            name = self.path.name + (f"  (+{len(self.src_files) - 1} more)" if self.container in ("ps3parts", "ps3pkg", "nup") and len(self.src_files) > 1 else "")
         return (name, self.action_label(), self.platform, self.type_label(),
                 fmt_size(self.size), self.status, self.result, str(self.path.parent))
 
@@ -11514,6 +11519,48 @@ def sw_reason(infos):
     return text
 
 
+def sw_locked(infos):
+    """True when nothing inside these Switch files could be read: they are encrypted and no usable keys are set up (a decrypted file is read
+    without keys). Then the game, its updates and its extra content can't be told apart, so they can't join into one item."""
+    return all(i["key_idx"] is None for i in infos)
+
+
+def sw_update_number(version):
+    """A Switch update's version as people count them: 196608 (0x30000) is update 3."""
+    return version >> 16 if version >= 0x10000 else version
+
+
+def sw_joined_label(infos):
+    """What joined the game in this item, for its row: 'update v3, 2 DLC' ('' when it is one file). Counts what will be used (the newest
+    update); when the files' contents aren't known, just how many more files there are."""
+    if len(infos) < 2:
+        return ""
+    chosen = [t for _i, t in sw_select(infos)[0]]
+    if any(not t["kind"] for t in chosen):
+        return f"+{len(infos) - 1} more file{'s' if len(infos) > 2 else ''}"
+    ups = [t["version"] for t in chosen if t["kind"] == "update"]
+    dlc = sum(1 for t in chosen if t["kind"] == "dlc")
+    parts = ([f"+ update v{sw_update_number(max(ups))}"] if ups else []) + ([f"+ {dlc} DLC"] if dlc else [])
+    return ", ".join(parts) or f"+{len(infos) - 1} more file{'s' if len(infos) > 2 else ''}"
+
+
+SW_KIND_WORD = {"base": "game", "update": "update", "dlc": "DLC", "": "?"}
+
+
+def sw_file_rows(infos):
+    """For the hover hint of a Switch item: one (kind, file name, note) per title in each file, game first. The note gives an update's
+    version, and says when an older copy of a title is left out because a newer one is in the item."""
+    left = {id(t) for _i, t in sw_select(infos)[1]}
+    rows = []
+    for i in infos:
+        for t in i["titles"]:
+            note = f"version {sw_update_number(t['version'])}" if t["kind"] == "update" else ""
+            if id(t) in left:
+                note = (note + ", " if note else "") + "older, not used"
+            rows.append((SW_KIND_WORD.get(t["kind"], "?"), i["path"].name, note))
+    return rows
+
+
 def sw_select(infos, latest_only=True):
     """Which titles go into the result: the game, then updates, then extra content. When the same title is in more than one place (an update in an
     XCI and a newer one added beside it), the newest version is the one used; on a tie the one added last wins. -> (chosen [(info, title)], left out [(info, title)])."""
@@ -12245,7 +12292,7 @@ def nsz_verify(path, result, prog, stopped):
             prog(done / total)
 
 
-# ---- Switch and Switch 2: NUP, a community container for decrypted game folders (experimental)
+# ---- Switch and Switch 2: NUP, a community container for decrypted game folders
 # Written from the public draft "NUP - NX Package Format" 1.0-draft by a55uka (github.com/a55uka/nup). It holds a game's decrypted exefs and romfs
 # folders (and optionally an update and extra content), each file stored raw or as one zstd frame, with a SHA-256 of every file and of the table.
 # The NUP code itself uses no keys and does no decrypting (the NSP / XCI -> NUP step further down does, with the user's own keys).
@@ -16348,6 +16395,7 @@ class App:
         self.silent = silent
         self.notices = []               # every "this was refused" window (headline, rows, outro); the self-test reads it
         self._problems = []             # refusals collected while files are being added
+        self._locked = []               # encrypted Switch files added without keys, told in one window after the batch
         self.run_jobs = []              # the items of the run in progress
         self._busy_told = False
         self.adding = False             # files are being read into the list right now
@@ -16936,7 +16984,7 @@ class App:
                               selectbackground=t["sel"])
         for tag in ("info", "cmd", "ok", "err", "warn"):
             self.logbox.tag_configure(tag, foreground=t[tag])
-        for tag, key in (("done", "ok"), ("fail", "err"), ("skip", "skip"), ("work", "work")):
+        for tag, key in (("done", "ok"), ("fail", "err"), ("skip", "skip"), ("work", "work"), ("lock", "warn")):
             self.tree.tag_configure(tag, foreground=t[key])
         self.tree.tag_configure("even", background=t["panel"])
         self.tree.tag_configure("odd", background=t["panel2"])
@@ -17044,7 +17092,7 @@ class App:
         tag = ("done" if job.status.startswith("Done") else
                "fail" if job.status.startswith(("Failed", "Error", "Missing", "Verify failed", "No CUE")) else
                "skip" if job.status.startswith(("Skipped", "Stopped")) else
-               "work" if job.status not in ("Queued",) else "")
+               "work" if job.status not in ("Queued",) else "lock" if job.container in ("swnsp", "swxci") and sw_locked(job.nsps) else "")
         stripe = "odd" if self.tree.index(iid) % 2 else "even"
         return (tag, stripe) if tag else (stripe,)
 
@@ -17907,16 +17955,46 @@ class App:
         iid, col = cell
         name = self.tree["displaycolumns"][int(col[1:]) - 1]
         text = self.tree.set(iid, name)
+        job = self.tree_ids.get(iid) if name == "file" else None
+        if job is not None and job.container in ("swnsp", "swxci") and (len(job.nsps) > 1 or sw_locked(job.nsps)):
+            self.show_switch_tip(job, x, y)                 # always: what is in the item (or why it can't be told)
+            return
         if not text or self.tree_font().measure(text) + 14 <= self.tree.column(name, "width"):
             return
-        if name == "file":
-            job = self.tree_ids.get(iid)
-            text = str(job.path) if job else text
+        if job is not None:
+            text = str(job.path)
         self.tip = tk.Toplevel(self.root)
         self.tip.wm_overrideredirect(True)
         self.tip.wm_geometry(f"+{x + 14}+{y + 18}")
         tk.Label(self.tip, text=text, bg=self.t["field"], fg=self.t["fg"], relief="solid", borderwidth=1, padx=6, pady=3,
                  wraplength=700, justify="left", font=("Segoe UI", 9)).pack()
+
+    SW_LOCKED_TIP = ("Without your keys this program can't read what is inside, so it can't tell whether this is the game, an update or extra "
+                     "content, and can't join updates and extra content to their game. Most conversions need the keys too.\n"
+                     "Set up your keys (Console setup, Switch: choose your prod.keys) and the files in the list are read again.")
+
+    def show_switch_tip(self, job, x, y):
+        """The hover hint of a Switch item: every file in it with what it holds, or why that can't be told without keys."""
+        t = self.t
+        self.tip = tk.Toplevel(self.root)
+        self.tip.wm_overrideredirect(True)
+        self.tip.wm_geometry(f"+{x + 14}+{y + 18}")
+        box = tk.Frame(self.tip, bg=t["field"], highlightthickness=1, highlightbackground=t["fg"], padx=8, pady=5)
+        box.pack()
+        font, bold = ("Segoe UI", 9), ("Segoe UI", 9, "bold")
+        if sw_locked(job.nsps):
+            tk.Label(box, text="Encrypted Switch package: not identified", bg=t["field"], fg=t["warn"], font=bold, anchor="w").grid(row=0, column=0, sticky="w")
+            tk.Label(box, text=self.SW_LOCKED_TIP, bg=t["field"], fg=t["fg"], font=font, justify="left", wraplength=520, anchor="w").grid(row=1, column=0, sticky="w", pady=(2, 0))
+            if len(job.nsps) > 1:
+                tk.Label(box, text="\n".join(i["path"].name for i in job.nsps), bg=t["field"], fg=t["muted"], font=font, justify="left",
+                         anchor="w").grid(row=2, column=0, sticky="w", pady=(4, 0))
+            return
+        tk.Label(box, text=job.reason, bg=t["field"], fg=t["fg"], font=bold, anchor="w").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 2))
+        for r, (kind, fname, note) in enumerate(sw_file_rows(job.nsps), start=1):
+            tk.Label(box, text=kind, bg=t["field"], fg=t["muted"], font=font, anchor="w").grid(row=r, column=0, sticky="w", padx=(0, 12))
+            tk.Label(box, text=fname, bg=t["field"], fg=t["fg"], font=font, anchor="w").grid(row=r, column=1, sticky="w")
+            if note:
+                tk.Label(box, text=f"({note})", bg=t["field"], fg=t["muted"], font=font, anchor="w").grid(row=r, column=2, sticky="w", padx=(10, 0))
 
     def on_tree_release(self, e):
         if getattr(self, "sep_drag", False):
@@ -18208,6 +18286,71 @@ class App:
         except Exception:  # noqa: BLE001  (a fault while drawing the window must still tell the person)
             messagebox.showwarning(APP_NAME, headline + "\n\n" + body[:1500])
 
+    def report_locked_switch(self, names):
+        """One window for every encrypted Switch file just added without keys: why the game, its updates and its extra content can't be
+        told apart or joined, and a way to set the keys up (after which the list reads them again)."""
+        n = len(names)
+        headline = f"{n} Switch file{'s' if n != 1 else ''} need{'s' if n == 1 else ''} your keys"
+        text = (f"{'These are' if n != 1 else 'This is'} encrypted. Without your prod.keys this program can't read what is inside, so it can't "
+                "tell the game from its updates and extra content or join them into one item, and most conversions need the keys too.")
+        outro = ("No keys are included with this program. Choose the prod.keys from your own console or emulator (Console setup, Switch), "
+                 "and the files already in the list are read again.")
+        self.notices.append((headline, [(x, text) for x in names], outro))
+        if self.silent:
+            return
+        shown = names[:200]
+        body = "\n".join(shown) + (f"\n…and {n - 200} more (see the log)." if n > 200 else "")
+        try:
+            w, fr = self.themed_dialog(APP_NAME)
+            w.resizable(True, True)
+            fr.columnconfigure(0, weight=1)
+            fr.rowconfigure(2, weight=1)
+            ttk.Label(fr, text=headline, justify="left", wraplength=560, font=("Segoe UI", 11, "bold")).grid(row=0, column=0, columnspan=2, sticky="w")
+            ttk.Label(fr, text=text, justify="left", wraplength=560).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+            box = tk.Text(fr, width=72, height=max(3, min(12, len(shown) + (n > 200))), wrap="none", relief="flat", padx=8, pady=6,
+                          bg=self.t["field"], fg=self.t["fg"], font=("Segoe UI", 10))
+            sb = ttk.Scrollbar(fr, command=box.yview)
+            box.config(yscrollcommand=sb.set)
+            box.insert("end", body)
+            box.config(state="disabled")
+            box.grid(row=2, column=0, sticky="nsew", pady=(10, 0))
+            sb.grid(row=2, column=1, sticky="ns", pady=(10, 0))
+            ttk.Label(fr, text=outro, justify="left", wraplength=560, style="Muted.TLabel").grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            bt = ttk.Frame(fr)
+            bt.grid(row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
+
+            def setup():
+                w.destroy()
+                self.show_console_setup()
+            ttk.Button(bt, text="Later", command=w.destroy).pack(side="left", padx=(0, 8))
+            go = ttk.Button(bt, text="Set up keys…", style="Accent.TButton", command=setup)
+            go.pack(side="left")
+            w.bind("<Return>", lambda _e: setup())
+            w.bind("<Escape>", lambda _e: w.destroy())
+            self.place_dialog(w)
+            w.grab_set()
+            go.focus_set()
+            w.wait_window()
+        except Exception:  # noqa: BLE001  (a fault while drawing the window must still tell the person)
+            messagebox.showwarning(APP_NAME, headline + "\n\n" + text + "\n\n" + body[:1500] + "\n\n" + outro)
+
+    def reread_locked_switch(self):
+        """Keys were just set up: encrypted Switch files in the list that couldn't be read are taken out and added again, so they are
+        identified now and updates and extra content join their game."""
+        if self.running or self.adding or not SWITCH_KEYS[0] or "header_key" not in SWITCH_KEYS[0]:
+            return
+        jobs = [j for j in self.jobs if j.container in ("swnsp", "swxci") and sw_locked(j.nsps) and not j.status.startswith("Done")]
+        if not jobs:
+            return
+        paths = []
+        for j in jobs:
+            src = [j.archive] if j.archive else [i["path"] for i in j.nsps]
+            paths += [p for p in src if p not in paths]
+            self.drop_job(j)
+            self.drop_arc(j)
+        self.log(f"Switch keys are set up: reading {len(jobs)} encrypted Switch item{'s' if len(jobs) != 1 else ''} again.", "info")
+        self.add_paths(paths)
+
     def add_paths(self, paths):
         """Read files, folders and archives into the list. While that works the window shows how far it is and Start waits;
         a second drop that arrives meanwhile is queued and handled right after the first."""
@@ -18240,12 +18383,15 @@ class App:
         self.root.update()
 
     def _add_batch(self, paths):
-        self._problems = []
+        self._problems, self._locked = [], []
         added = 0
         try:
             added = self._add_paths(paths) or 0
         finally:
             rows, self._problems = self._problems, []
+            locked, self._locked = self._locked, []
+        if locked:
+            self.report_locked_switch(locked)
         if added:                                          # repeats among new items are harmless: the log mentions them, no window
             rows = [r for r in rows if r[1] not in (self.DUP_ITEM, self.DUP_ARCHIVE)]
         if rows:
@@ -18422,8 +18568,13 @@ class App:
             self.jobs.append(job)
             iid = self.tree.insert("", "end", values=job.row(), tags=("odd" if len(self.tree_ids) % 2 else "even",))
             self.tree_ids[iid] = job
+            self.tree.item(iid, tags=self.tags_for(iid, job))       # an encrypted Switch file without keys shows in the warning colour
             added += 1
-            if job.warn:
+            if job.container in ("swnsp", "swxci") and sw_locked(job.nsps):     # said once for all of them, in one window after the batch
+                self._locked.append(job.path.name)
+                self.log(f"{job.path.name}: added, but it is encrypted and no Switch keys are set up, so what it holds can't be told "
+                         "(game, update or extra content) and it can't join its game.", "warn")
+            elif job.warn:
                 self.refuse(job.path.name, sentence("it was added, but " + job.warn), "warn")
             if job.missing:
                 self.refuse(job.path.name, sentence("it was added, but it won't convert: the files it points to weren't found next to it ("
@@ -21130,7 +21281,7 @@ class App:
 
     def do_sw_to_nup(self, job, o, compress=True):
         """Switch packages (NSP / XCI) -> a NUP: the game's files, its newest update (merged into the game's files) and its extra content are taken out with the
-        user's own keys, then packed. Experimental."""
+        user's own keys, then packed."""
         keys = parse_switch_keys(o.get("switch_keys", ""))
         if not keys:
             job.status, job.result = "Failed (setup needed)", ("a NUP holds a game's decrypted files, so this needs your own keys: Console setup, "
@@ -21154,7 +21305,7 @@ class App:
             return
         part = out.with_name(out.name + ".part")
         work = out.parent / f".{out.name[:40]}.chdm_nup"
-        self.post("log", f"\n{job.path.name}  [Switch package{'s' if len(infos) != 1 else ''} → NUP{'' if compress else ', uncompressed'}]  (experimental: the game is unpacked with your keys, then packed "
+        self.post("log", f"\n{job.path.name}  [Switch package{'s' if len(infos) != 1 else ''} → NUP{'' if compress else ', uncompressed'}]  (the game is unpacked with your keys, then packed "
                          "as the public draft of the format describes; it needs room for the unpacked game next to the NUP)", "info")
         verify = self.verify_wanted()
         prog = self.cso_progress(job, "Unpacking the game")
@@ -21247,8 +21398,7 @@ class App:
             self.post("log", "The NSP/XCI sources were kept: a game folder doesn't hold everything the package does (its icon and name data, its ticket).", "info")
 
     def do_folder_to_nup(self, job, o, compress=True):
-        """A decrypted Switch game folder -> a NUP (a community container, zstd compressed unless compress is False, with a checksum for every file).
-        Experimental."""
+        """A decrypted Switch game folder -> a NUP (a community container, zstd compressed unless compress is False, with a checksum for every file)."""
         pkgs = nup_bundle(job.path) or []
         err = nup_resolve(pkgs, job.path) if pkgs else "it has nothing in it that can go into a NUP"
         if err:
@@ -21266,7 +21416,7 @@ class App:
             return
         part = out.with_name(out.name + ".part")
         names = " + ".join({0: "game", 1: f"update {x['version']}", 2: "extra content"}[x["kind"]] for x in pkgs)
-        self.post("log", f"\n{job.path.name}  [game folder → NUP{'' if compress else ', uncompressed'}: {names}]  (experimental: written from the public draft of the format; not tried in an emulator yet)", "info")
+        self.post("log", f"\n{job.path.name}  [game folder → NUP{'' if compress else ', uncompressed'}: {names}]  (written from the public draft of the format)", "info")
         verify = self.verify_wanted()
         prog = self.cso_progress(job, "Building NUP")
         stop = lambda: self.stop_flag  # noqa: E731
@@ -21297,7 +21447,7 @@ class App:
 
     def do_nup_add_dlc(self, job, o, compress=True):
         """A NUP and Switch packages of extra content for its game -> a new NUP that holds that content too. The NUP's own files are copied exactly as they
-        are stored; only the extra content is packed (zstd unless compress is False). A decrypted package needs no keys. Experimental."""
+        are stored; only the extra content is packed (zstd unless compress is False). A decrypted package needs no keys."""
         keys = parse_switch_keys(o.get("switch_keys", ""))
         stem = job.path.stem if "(with DLC)" in job.path.stem else job.path.stem + " (with DLC)"
         out, _, skip = self.handle_exists(job, self.clear_of_inputs(job, self.output_path(job, o, ".nup").with_name(stem + ".nup"), "new"), o)
@@ -21305,7 +21455,7 @@ class App:
             return
         part = out.with_name(out.name + ".part")
         names = ", ".join(i["path"].name for i in job.nup_dlc)
-        self.post("log", f"\n{job.path.name}  [NUP + extra content → NUP{'' if compress else ', uncompressed'}: {names}]  (experimental: the NUP's own files are "
+        self.post("log", f"\n{job.path.name}  [NUP + extra content → NUP{'' if compress else ', uncompressed'}: {names}]  (the NUP's own files are "
                          "copied as they are stored, the extra content is added as a package of its own)", "info")
         verify = self.verify_wanted()
         prog = self.cso_progress(job, "Adding extra content")
@@ -21357,7 +21507,7 @@ class App:
             return
         work = out.parent / f".{out.name[:40]}.chdm_nup"
         shutil.rmtree(work, ignore_errors=True)
-        self.post("log", f"\n{job.path.name}  [NUP → game folder]  (experimental)", "info")
+        self.post("log", f"\n{job.path.name}  [NUP → game folder]", "info")
         prog = self.cso_progress(job, "Unpacking")
         ok = False
         try:
@@ -21777,6 +21927,7 @@ class App:
                 j.set_target(j.default_target())
         if hasattr(self, "tree"):
             self.update_action_labels()
+            self.root.after_idle(self.reread_locked_switch)    # encrypted Switch files in the list can be read now
 
     def migrate_folders(self, folders):
         """Once, after an update: the keys from the Dolphin and RPCS3 folders the old settings pointed to (searched in the background)."""

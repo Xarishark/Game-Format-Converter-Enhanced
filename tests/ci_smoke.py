@@ -217,12 +217,33 @@ def check_updater(m):
     print("ok  updater picks", ", ".join(kinds), "| this machine:", m.app_asset_kind())
 
 
+def check_switch_labels(m):
+    """What a Switch item's row says: what joined the game (newest update only), or that the files can't be read without keys."""
+    def info(name, *titles, key_idx=-1):
+        return {"path": Path(name), "key_idx": key_idx,
+                "titles": [{"kind": k, "tid": tid, "version": ver} for k, tid, ver in titles]}
+    base = 0x01009BF0072D4000
+    game = info("Game.nsp", ("base", base, 0))
+    upd2, upd3 = info("Up2.nsp", ("update", base | 0x800, 0x20000)), info("Up3.nsp", ("update", base | 0x800, 0x30000))
+    dlc1, dlc2 = info("D1.nsp", ("dlc", base + 0x1001, 0)), info("D2.nsp", ("dlc", base + 0x1002, 0x10000))
+    assert m.sw_joined_label([game]) == ""
+    got = m.sw_joined_label([game, upd2, upd3, dlc1, dlc2])
+    assert got == "+ update v3, + 2 DLC", got
+    rows = m.sw_file_rows([game, upd2, upd3, dlc1, dlc2])
+    assert ("update", "Up2.nsp", "version 2, older, not used") in rows and ("update", "Up3.nsp", "version 3") in rows, rows
+    locked = [info("A.nsp", ("", 0, 0), key_idx=None), info("B.nsp", ("", 0, 0), key_idx=None)]
+    assert m.sw_locked(locked) and not m.sw_locked([game, dlc1])
+    assert m.sw_joined_label(locked) == "+1 more file", m.sw_joined_label(locked)
+    print("ok  Switch rows: '" + got + "', older update marked, encrypted files without keys flagged")
+
+
 def main():
     m = load_program()
     with tempfile.TemporaryDirectory(prefix="gfce-ci-") as t:
         tmp = Path(t)
         check_version(m)
         check_updater(m)
+        check_switch_labels(m)
         check_squashfs_module(m, tmp)
         if "--no-conversions" in sys.argv:
             # GitHub's macOS machines don't let a background job use the window system: Tk makes its (hidden) window, but
