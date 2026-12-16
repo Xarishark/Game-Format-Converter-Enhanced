@@ -22821,19 +22821,16 @@ class App:
             return
         mode = "exe" if FROZEN else "page"
         if FROZEN:
-            msg = (f"Update now downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
-                   "checks its SHA-256, test-runs it, and restarts into the new version. "
-                   "Your settings and chdman stay as they are.")
+            msg = (f"Downloads {info['name']} ({fmt_size(info['size'])}) from GitHub, "
+                   "checks it and restarts. Your settings stay as they are.")
         elif can_self_update_source() and info.get("kind") == "source" and info.get("url") and os.access(HERE, os.W_OK):
             mode = "source"
-            msg = (f"Update now downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
-                   "checks its SHA-256, test-runs the new version, then replaces the program files in this folder and restarts. "
-                   f"The old files are kept in a '{SOURCE_BACKUP}' folder. Your settings, keys and chdman are not touched.")
+            msg = (f"Downloads {info['name']} ({fmt_size(info['size'])}) from GitHub, "
+                   f"checks it and restarts. The old files are kept in '{SOURCE_BACKUP}'; your settings stay.")
         elif APPIMAGE and info.get("kind", "").startswith("appimage") and info.get("url") and os.access(Path(APPIMAGE).parent, os.W_OK):
             mode = "appimage"
-            msg = (f"Update now downloads {info['name']} ({fmt_size(info['size'])}) from github.com/{APP_REPO}, "
-                   "checks its SHA-256, test-runs it, then puts it in place of this AppImage (same file name) and restarts. "
-                   f"The old one is kept as '{Path(APPIMAGE).name}.previous'. Your settings and keys are not touched.")
+            msg = (f"Downloads {info['name']} ({fmt_size(info['size'])}) from GitHub, "
+                   f"checks it and restarts. The old one is kept as '{Path(APPIMAGE).name}.previous'.")
         else:
             why = ("This release has no download for this kind of install." if (can_self_update_source() or APPIMAGE) and not info.get("url")
                    else "The folder this AppImage is in can't be written to." if APPIMAGE
