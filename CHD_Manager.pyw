@@ -18577,7 +18577,8 @@ class App:
         ext = job.path.suffix.lower()
         return (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
             (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
-            (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts", "psppkg", "ps3sqfs")) or (t in ("nup", "nup_raw") and job.container == "nup") or t in ("cue_fix", "art", "zar", "squashfs", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
+            (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts", "psppkg", "ps3sqfs")) or (t in ("nup", "nup_raw") and job.container in ("nup", "swfolder")) or \
+            (job.container in ("swnsp", "swxci") and t in ("xci", "nsp", "split", "nup", "nup_raw")) or t in ("cue_fix", "art", "zar", "squashfs", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
 
     def needs_chdman(self, job):
         """Whether this item's conversion runs chdman: making, reading or checking a CHD, or passing through one. The others work without it."""
