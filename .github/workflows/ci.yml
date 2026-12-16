@@ -71,8 +71,24 @@ jobs:
     if: always()
     needs: [test, scripts]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read                   # to look at each test job when one didn't succeed
     steps:
       - name: Every job succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo "test: ${{ needs.test.result }}, scripts: ${{ needs.scripts.result }}"
-          [ "${{ needs.test.result }}" = success ] && [ "${{ needs.scripts.result }}" = success ]
+          [ "${{ needs.scripts.result }}" = success ] || exit 1
+          [ "${{ needs.test.result }}" = success ] && exit 0
+          # GitHub is often short of macOS ARM64 machines: it then cancels the job without ever giving it one ("not acquired by
+          # Runner ... even after multiple attempts"). Such a job tested nothing, so it doesn't block; a macOS job that ran and
+          # failed, hung or timed out still does, and so does every other job.
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs" --paginate \
+            --jq '.jobs[] | select(.name | startswith("Test (")) | [.name, (.conclusion // "none"), (.runner_name // "")] | @tsv' > jobs.tsv
+          cat jobs.tsv
+          awk -F'\t' '
+            $2 == "success" { next }
+            $1 ~ /macOS/ && $2 == "cancelled" && $3 == "" { print "::warning::" $1 " got no machine from GitHub (macOS capacity), so it did not run"; next }
+            { print "::error::" $1 ": " $2; bad = 1 }
+            END { exit bad }' jobs.tsv
