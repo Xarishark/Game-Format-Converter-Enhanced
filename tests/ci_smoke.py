@@ -2,7 +2,6 @@
 
 They use no games, no keys and no network: every input is made here, in a temporary folder.
 Run:  python tests/ci_smoke.py   (from the repository's folder; exits non-zero on the first failure)
-      --no-conversions  without the checks that convert something (used on GitHub's macOS machines)
 """
 import hashlib
 import importlib.machinery
@@ -292,6 +291,16 @@ def check_ps3_squashfs(m, tmp):
     print("ok  PS3 folder -> SquashFS -> folder, every file identical")
 
 
+def aes_library_loads():
+    """False on a Mac that ends any program loading the system's libcrypto, which the NCZ check needs. Tried in a process of its own."""
+    if sys.platform != "darwin":
+        return True
+    r = subprocess.run([sys.executable, "-c", "import ctypes, ctypes.util; ctypes.CDLL(ctypes.util.find_library('crypto'))"], capture_output=True, text=True)
+    if r.returncode:
+        print(f"     loading libcrypto: exit code {r.returncode} {r.stderr.strip()[-200:]}")
+    return r.returncode == 0
+
+
 def check_ncz_module(m, tmp):
     """An NCZ made from a made-up 'encrypted' NCA (an invented key, and a second range with its own counter, as an update's patch has) reads back
     as that NCA: block compressed as this program writes it, and as one zstd stream as nsz writes by default."""
@@ -394,21 +403,19 @@ def main():
         check_updater(m)
         check_switch_labels(m)
         check_squashfs_module(m, tmp)
-        if "--no-conversions" in sys.argv:
-            # From when the command line still needed Tk, whose event loop never returns in a background job on GitHub's macOS
-            # machines. It needs none now, so this can go once the workflow stops asking for it.
-            print("skip conversions (--no-conversions: no usable window system here)")
+        check_n64(tmp)
+        check_refused_inputs(tmp)
+        check_json(tmp)
+        check_source_deletion(tmp)
+        check_setup(m, tmp)
+        check_swap_script(m, tmp)
+        check_ps4_zar(m, tmp)
+        check_ps3_squashfs(m, tmp)
+        if aes_library_loads():
+            check_ncz_module(m, tmp)
         else:
-            check_n64(tmp)
-            check_refused_inputs(tmp)
-            check_json(tmp)
-            check_source_deletion(tmp)
-            check_setup(m, tmp)
-            check_swap_script(m, tmp)
-            check_ps4_zar(m, tmp)
-            check_ps3_squashfs(m, tmp)
-            check_ncz_module(m, tmp)                  # uses the computer's AES library; macOS's is not one a program may load, so not with --no-conversions
-            check_nsz(m, tmp)
+            print("skip NCZ: macOS doesn't let a program load its AES library")
+        check_nsz(m, tmp)
     print("all checks passed")
 
 
