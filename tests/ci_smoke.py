@@ -192,6 +192,17 @@ def check_setup(m, tmp):
     print("ok  --setup with a prod.keys is kept and forgotten again, other settings stay; --keys; --info")
 
 
+def check_swap_script(m, tmp):
+    for reopen in (True, False):
+        p = m.write_swap_script(tmp / "new.exe", tmp / "old.exe", reopen)
+        text = p.read_bytes().decode("utf-8")
+        p.unlink()
+        assert "move /y" in text and ('start "" "%OLD%"' in text) is reopen and ("pause" in text) is reopen, text
+    out = cli("--report")
+    assert m.APP_VER in out and "latest lines of the log" in out and str(Path.home()) not in out, out
+    print("ok  the exe's update script, with and without opening the window; --report")
+
+
 def check_ps4_zar(m, tmp):
     game = tmp / "ps4" / "CUSA99999"
     (game / "sce_sys").mkdir(parents=True)
@@ -369,6 +380,7 @@ def main():
             check_json(tmp)
             check_source_deletion(tmp)
             check_setup(m, tmp)
+            check_swap_script(m, tmp)
             check_ps4_zar(m, tmp)
             check_ps3_squashfs(m, tmp)
             check_ncz_module(m, tmp)                  # uses the computer's AES library; macOS's is not one a program may load, so not with --no-conversions

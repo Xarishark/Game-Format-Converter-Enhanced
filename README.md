@@ -58,6 +58,7 @@ Everything in this section is by Xarishark and is not in the original project. *
 - Command line: **For scripts and agents:** `--json` writes one JSON object per line (what each file can become, progress, each result with its output file, what was refused and why, and the exit code at the end). `--progress N` reports every N percent, and `--to "*.iso=cso"` sets the target for the files whose name fits, so one run can make several formats. Each result is now told as soon as it is ready instead of at the end.
 - Command line: **Options only the window had:** `--delete-source` (Recycle Bin or for good, only after a verified result), `--disc-type`, `--subfolder`, `--no-auto-cue`, `--priority` and `--psp-drop-update`.
 - Command line: **Console setup in full:** `--setup` also takes your own `prod.keys` and keeps it, `--keys` shows what is set up and what is missing, `--forget-keys` and `--setup-licences` do the rest. `--info` shows what is known about a file, and `--download` gets the base PBP or the game titles. `--setup` now ends with exit code 1 when it finds no keys.
+- Command line: **The program itself:** `--check-updates`, `--update app` or `chdman`, `--right-click-menu add`, `remove` or `status`, and `--report`.
 
 ## What's new in 2.1.1.2
 
@@ -267,6 +268,8 @@ Settings the window has too:
 | `--priority low` or `normal` | How chdman shares the computer (by default it is low on a modest one) |
 | `--psp-drop-update` | Leaves the firmware update out of a PSP CHD, CSO or ZSO |
 
+The program itself: `--check-updates` asks GitHub for newer versions of the program and (on Windows) chdman, and `--update app` or `--update chdman` installs one, checked as the window does. `--right-click-menu add`, `remove` or `status` is the right-click menu, and `--report` prints the support report with your user name hidden.
+
 ### For scripts and agents
 
 `--json` writes one JSON object per line instead of text, each with an `event`. File paths are always whole paths, and everything is plain ASCII (other letters are escaped), whatever the console's code page. Nothing ever asks a question.
@@ -285,6 +288,8 @@ chdm D:\roms --to "*.iso=cso" -o D:\out --json
 | `result` | one per file, as soon as it is finished | `path`, `target`, `status` (`ok`, `skipped`, `failed`, `stopped`), `output`, `output_size`, `input_size`, `detail`, `reason` (and `source_deleted`, with `--delete-source`) |
 | `info` | `--info` | the fields of `item`, and `text` |
 | `setup`, `console`, `download` | `--setup`, `--setup-licences` and `--forget-keys`; `--keys`; `--download` | `ok`, `message`; `console`, `name`, `ready`, `missing`, `about`; `name`, `folder` |
+| `update`, `updated` | `--check-updates`, `--update` | `name`, `current`, `latest`, `available`, `page`; `name`, `version`, `message` |
+| `menu`, `report` | `--right-click-menu`; `--report` | `on`; `text` |
 | `log` | with `-v` | `level`, `text` |
 | `error` | the run can't go on | `message` |
 | `end` | always last | `exit_code`, and how many were `ok`, `skipped`, `failed`, `stopped` and `refused` |
@@ -304,7 +309,7 @@ If a PS2 game on a CD slightly exceeds the size limit, or anything else is detec
 
 The program is offline except for the update checks, each with its own on/off switch (chdman on the *Output* page of the settings window, the program on its *About* page):
 
-- At startup it asks GitHub for the latest MAME release number and the latest Game Format Converter Enhanced release. It never downloads anything by itself.
+- At startup it asks GitHub for the latest MAME release number and the latest Game Format Converter Enhanced release. It never downloads anything by itself. The command line only asks when you tell it to (`--check-updates`, `--update`).
 - When you confirm a Game Format Converter Enhanced update it downloads the release from this repo, verifies its SHA-256, test-runs the new version, and only then replaces itself (keeping a copy of the old one to roll back to). When you confirm a chdman update it downloads the official release from `github.com/mamedev/mame`.
 - Two optional downloads, each only on request and checked against a fixed checksum: the base PBP files for a real PSP (from [iPoPS](https://github.com/julianxhokaxhiu/iPoPS)) and a refreshed game list.
 

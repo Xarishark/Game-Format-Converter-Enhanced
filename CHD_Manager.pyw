@@ -916,10 +916,25 @@ def spawn_swap(script):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, env=env)
 
 
-def write_swap_script(new_exe, old_exe):
-    """A tiny batch file that waits for the running program to exit, swaps in the new exe, and starts it."""
+def app_update_mode(info):
+    """How this copy can put the release info (fetch_app_release's) in its own place: 'exe', 'source' or 'appimage', or 'page' when it
+    can't and the person has to download it."""
+    if FROZEN:
+        return "exe"
+    if can_self_update_source() and info.get("kind") == "source" and info.get("url") and os.access(HERE, os.W_OK):
+        return "source"
+    if APPIMAGE and info.get("kind", "").startswith("appimage") and info.get("url") and os.access(Path(APPIMAGE).parent, os.W_OK):
+        return "appimage"
+    return "page"
+
+
+def write_swap_script(new_exe, old_exe, reopen=True):
+    """A tiny batch file that waits for the running program to exit, swaps in the new exe, and (reopen) starts it."""
     bat = Path(tempfile.gettempdir()) / f"chdm_swap_{os.getpid()}.bat"
-    text = SWAP_BAT.format(new=str(new_exe), old=str(old_exe)).replace("\n", "\r\n")
+    text = SWAP_BAT.format(new=str(new_exe), old=str(old_exe))
+    if not reopen:
+        text = text.replace('start "" "%OLD%"\n', "").replace("pause\n", "")
+    text = text.replace("\n", "\r\n")
     bat.write_bytes(text.encode("utf-8"))              # bytes: text mode would turn \r\n into \r\r\n
     return bat
 
@@ -16429,6 +16444,8 @@ def plain_reason(job):
 
 
 class App:
+    reopen = True                       # after an update of the exe: start the new version (the command line doesn't, it has no window to come back to)
+
     def __init__(self, root, silent=False, initial_paths=None, auto_start=False, target=None, listener=None):
         self.root = root
         old_folders = self.load_state(silent)
@@ -22723,7 +22740,7 @@ class App:
             f"Game Format Converter Enhanced {APP_VER} ({'exe' if FROZEN else 'script'})",
             f"chdman {self.chd_version or 'not found'}" + ("" if self.has_dvd else " (no createdvd)"),
             f"{OS_NAME}: {platform.platform()}",
-            f"Python {sys.version.split()[0]}, Tk {tk.TkVersion}",
+            f"Python {sys.version.split()[0]}, Tk {tk.TkVersion or 'not installed'}",
             f"CPU threads: {os.cpu_count()}" + (f", RAM: {ram:.0f} GB" if ram else ""),
             f"Settings: threads {self.v['threads'].get()}, compression {self.v['compression'].get()}, "
             f"low priority {self.v['low_priority'].get()}, theme {self.v['theme'].get()}",
@@ -22862,14 +22879,7 @@ class App:
         if self.running:
             self.notify("Wait for the current jobs to finish, then click the update badge again.")
             return
-        if FROZEN:
-            mode = "exe"
-        elif can_self_update_source() and info.get("kind") == "source" and info.get("url") and os.access(HERE, os.W_OK):
-            mode = "source"
-        elif APPIMAGE and info.get("kind", "").startswith("appimage") and info.get("url") and os.access(Path(APPIMAGE).parent, os.W_OK):
-            mode = "appimage"
-        else:                                   # can't replace itself: the main button opens the release page
-            mode = "page"
+        mode = app_update_mode(info)
         choice = self.ask_update_choice(new_v, info.get("notes", ""), info.get("page", ""),
                                         "Update now" if mode != "page" else "Open download page")
         if choice == "skip":
@@ -22882,9 +22892,11 @@ class App:
                 return
             self.app_upd_btn.config(state="disabled")
             self.app_btn.config(state="disabled")
-            worker = {"exe": self.app_update_worker, "appimage": self.appimage_update_worker}.get(mode, self.source_update_worker)
-            threading.Thread(target=worker, args=(info,), daemon=True).start()
+            threading.Thread(target=self.update_worker(mode), args=(info,), daemon=True).start()
         # "later": nothing recorded, so it asks again next launch
+
+    def update_worker(self, mode):
+        return {"exe": self.app_update_worker, "appimage": self.appimage_update_worker, "source": self.source_update_worker}[mode]
 
     def app_update_worker(self, info):
         report_dir = None
@@ -22903,7 +22915,7 @@ class App:
                 raise RuntimeError("The downloaded version failed its self-test, so it was not installed. "
                                    + (r.get("error", "") or f"(status: {r.get('status')}, version: {r.get('app_version')})"))
             old_exe = Path(sys.executable).resolve()
-            self.post("app_upd_ready", str(write_swap_script(new_exe, old_exe)))
+            self.post("app_upd_ready", str(write_swap_script(new_exe, old_exe, self.reopen)))
         except Exception as e:  # noqa: BLE001
             self.post("app_upd_done", False, str(e))
         finally:
@@ -23304,7 +23316,8 @@ class HeadlessApp(App):
     """The program without its window, for the command line. It reads, converts and checks with App's own code; only what would draw or ask
     something is replaced here, so no tkinter and no display are needed. Nothing it does changes the window's saved settings."""
 
-    WIDGETS = ("root", "tree", "empty", "status", "cur_bar", "all_bar", "start_btn", "stop_btn", "logbox")
+    WIDGETS = ("root", "tree", "empty", "status", "cur_bar", "all_bar", "start_btn", "stop_btn", "logbox", "upd_btn", "chd_path_var")
+    reopen = False
 
     def __init__(self, out):
         self.out = out                  # a CliOutput
@@ -23312,6 +23325,7 @@ class HeadlessApp(App):
             setattr(self, name, _NoWidget())
         self.keep = False               # True while a Console setup step runs: what it sets is saved
         self.said = ("", "")
+        self.updated = (False, "")      # how the last update went
         self.refused = []               # [(path, why)]: what was given and can't be used, so a run that leaves something out never looks like a success
         self.given = set()              # the inputs as they were given
         old_folders = self.load_state(silent=True)
@@ -23344,6 +23358,23 @@ class HeadlessApp(App):
             self.refused.append((path, why))
             self.out.counts["refused"] += 1
         self.out.tell("note" if kind == "added" else "refused", None, path=str(path), reason=why, failure=failure)
+
+    def on_app_update_ready(self, script):
+        spawn_swap(script)
+        self.updated = (True, "The new version is in place as soon as this command has ended.")
+
+    def on_app_update_restart(self):
+        self.updated = (True, "The new version is in place.")
+
+    def on_app_update_done(self, ok, msg):
+        self.updated = (ok, msg)
+
+    def set_footer(self, which, note="", tone="muted", revert_after=0):
+        pass
+
+    def on_update_done(self, ok, a, b, c):
+        super().on_update_done(ok, a, b, c)
+        self.updated = (ok, (f"{a} is now version {b}." + (f" The earlier one was kept as {c}." if c else "")) if ok else a)
 
     def setup_say(self, text, tone="info"):
         """What Console setup's own steps report. self.said: the last of it, so the command line knows how it went."""
@@ -23458,6 +23489,9 @@ targets (--list shows which ones a given file can become):
   setup     (--setup, --setup-licences, --forget-keys) ok, message
   console   (--keys) console, name, ready, missing, about
   download  (--download) name, folder
+  update    (--check-updates, --update) name, current, latest, available, page; then updated: name, version, message
+  menu      (--right-click-menu) on
+  report    (--report) text
   log       (with -v) level, text
   error     message: the run could not go on
   end       always last: exit_code, and how many were ok, skipped, failed, stopped and refused
@@ -23625,6 +23659,66 @@ def cli_setup(app, a, out):
     return True
 
 
+def cli_program(app, a, out):
+    """The program itself, from the command line: updates, the right-click menu and the report -> whether all of it worked."""
+    infos = {}
+    for what in ("app", "chdman"):
+        if not (a.check_updates or what in (a.update or ())):
+            continue
+        if what == "chdman" and os.name != "nt":
+            if a.update and what in a.update:
+                out.fail("On Linux and macOS chdman comes from your package manager (or with the AppImage), so update it there.")
+                return False
+            continue
+        try:
+            info = infos[what] = fetch_app_release() if what == "app" else fetch_latest()
+        except Exception as e:  # noqa: BLE001  (no connection, GitHub's rate limit)
+            out.fail(f"Could not check for a newer {'version' if what == 'app' else 'chdman'}: {e}")
+            return False
+        if what == "app":
+            app.app_latest, new, have = info, ".".join(map(str, ver_tuple(info["tag"]))), APP_VER
+            newer, name = app.app_update_available(), APP_NAME
+        else:
+            app.latest, new, have = info, f"0.{info['num']:03d}", app.chd_version if CHDMAN else ""
+            newer, name = app.update_available(), "chdman"
+        out.tell("update", f"{name}: {new} is available (you have {have or 'none'})." if newer else f"{name} {have} is up to date.",
+                 name=what, current=have or None, latest=new, available=newer, page=info.get("page") or None)
+        if not newer or what not in (a.update or ()):
+            continue
+        if what == "app":
+            mode = app_update_mode(info)
+            if mode == "page":
+                out.fail(f"This copy can't replace itself. Get the new version from {info['page']}")
+                return False
+            app.update_worker(mode)(info)
+        else:
+            if not find_7z():
+                out.fail("Updating chdman needs 7-Zip, which isn't installed (7-zip.org, or: winget install 7zip.7zip)")
+                return False
+            app.install_update(info)
+        app.pump()                                       # the worker has run to its end; what it posted is dealt with here
+        ok, msg = app.updated
+        if not ok:
+            out.fail(f"The update failed, and nothing was changed: {msg}")
+            return False
+        out.tell("updated", f"{name} was updated to {new}. {msg}", name=what, version=new, message=msg)
+    if a.right_click_menu:
+        try:
+            if a.right_click_menu == "add":
+                ctx_menu_install()
+            elif a.right_click_menu == "remove":
+                ctx_menu_remove()
+            on = ctx_menu_installed()
+        except (OSError, ValueError, ImportError) as e:  # (LinuxMenuNote is a ValueError)
+            out.fail(f"The right-click menu could not be changed: {e}")
+            return False
+        out.tell("menu", f"The right-click menu is {'on' if on else 'off'}.", on=on)
+    if a.report:
+        text = app.diagnostics_text() + "\n\n" + app.support_report()
+        out.tell("report", text, text=text)
+    return True
+
+
 def cli_main(argv):
     """chdm cli ...: the same conversions as the window, without the window."""
     attach_console()
@@ -23703,6 +23797,11 @@ def cli_run(argv, out):
     ap.add_argument("--download", action="append", choices=tuple(CLI_DOWNLOADS), help="get an optional extra from its public GitHub project, checked against a fixed "
                     "checksum, and keep it next to the program: base-pbp (a loader, so the PBPs you make run on a real PSP or Vita) or game-titles "
                     "(PlayStation titles, for --name)")
+    ap.add_argument("--check-updates", action="store_true", help="ask GitHub whether there is a newer version of this program and (on Windows) of chdman")
+    ap.add_argument("--update", action="append", choices=("app", "chdman"), help="install that newer version, checked against its published checksum, as the "
+                    "window does (chdman: Windows only, and it needs 7-Zip)")
+    ap.add_argument("--right-click-menu", choices=("add", "remove", "status"), help="the entries in the right-click menu of disc images and folders (your account only)")
+    ap.add_argument("--report", action="store_true", help="print a report for support: versions and the latest lines of the log, with your user name hidden")
     ap.add_argument("--rvz-method", choices=("zstd", "lzma", "lzma2", "bzip2", "none"), help="RVZ/WIA compression (default zstd)")
     ap.add_argument("--rvz-level", type=int, choices=range(1, 10), metavar="1-9", help="RVZ/WIA compression level (default 5)")
     ap.add_argument("--rvz-block", type=int, metavar="KIB", help="RVZ block size in KiB, 32 to 2048 (default 128)")
@@ -23747,7 +23846,8 @@ def cli_run(argv, out):
     except ValueError as e:
         out.fail(str(e))
         return 2
-    extras = bool(a.keys_from or a.setup_licences or a.forget_keys or a.download or a.keys)
+    setup = bool(a.keys_from or a.setup_licences or a.forget_keys or a.download or a.keys)
+    extras = setup or bool(a.check_updates or a.update or a.right_click_menu or a.report)
     if not a.inputs and not extras:
         if not a.json:
             ap.print_usage()
@@ -23755,7 +23855,7 @@ def cli_run(argv, out):
         return 2
     app = HeadlessApp(out)
     if extras:                                           # these come first, so a conversion in the same command can use what they set up
-        if not cli_setup(app, a, out):
+        if not (cli_setup(app, a, out) and cli_program(app, a, out)):
             return 1
         if not a.inputs:
             return 0
