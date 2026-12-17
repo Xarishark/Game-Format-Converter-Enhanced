@@ -148,6 +148,45 @@ def check_json(tmp):
     print("ok  --json: items, results, refusals and errors; a target for each file name pattern")
 
 
+def check_accented_names(m, tmp):
+    """The temporary sheet chdman's createcd gets for a disc it can't open by its own name or sheet (no chdman needed to make one)."""
+    d = tmp / "accents" / "Pokémon Ελλάδα"
+    d.mkdir(parents=True)
+    disc = d / "Pokémon é.bin"
+    disc.write_bytes(bytes(2352 * 4))
+    track = "  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+
+    def sheet(name, data, windows=True):
+        """-> the temporary sheet's text, or None when the disc is used as it is."""
+        (d / name).write_bytes(data)
+        made = m.createcd_sheet(d / name, tmp, windows)
+        if made is None:
+            return None
+        text = made.read_bytes().decode("utf-8")
+        made.unlink()
+        assert made.parent == tmp and made.name.isascii() and made.suffix == (".gdi" if name.endswith(".gdi") else ".cue"), made
+        return text
+
+    cue, want = f'FILE "{disc.name}" BINARY\n{track}', f'FILE "{disc}" BINARY\n{track}'
+    assert sheet("é.cue", cue.encode("utf-8")) == want
+    assert sheet("é.cue", cue.encode("utf-8"), windows=False) is None
+    for windows in (True, False):
+        assert sheet("bom.cue", cue.replace("\n", "\r\n").encode("utf-8-sig"), windows) == want
+        assert sheet("ansi.cue", cue.encode("cp1252"), windows) == want           # (GitHub's Windows uses code page 1252 as well)
+    assert m.parse_cue(d / "ansi.cue") == m.parse_cue(d / "bom.cue") == [disc]
+    assert sheet("é.gdi", f"1\n1 0 4 2352 {disc.name.replace(' ', '_')} 0\n".encode("utf-8")) == f'1\n1 0 4 2352 "{d / "Pokémon_é.bin"}" 0\n'
+    for size, mode in ((2048 * 3, "MODE1/2048"), (2336 * 3, "MODE2/2336"), (2352 * 3, "MODE2/2352"), (2352 * 128, "MODE1/2048")):
+        assert f'FILE "{d / "é.iso"}" BINARY\n  TRACK 01 {mode}\n' in sheet("é.iso", bytes(size)), (size, mode)
+    try:
+        raise AssertionError(f"an ISO that was cut short was taken: {sheet('é.iso', bytes(2048 * 3 + 100))}")
+    except m.UnpackError:
+        pass
+    plain = tmp / "accents" / "plain.cue"
+    plain.write_bytes(cue.encode("utf-8"))
+    assert m.createcd_sheet(plain, tmp, True) is None or not str(tmp).isascii()
+    print("ok  discs with accented names: the sheet chdman gets instead")
+
+
 def check_source_deletion(tmp):
     d = tmp / "delete"
     a, b = make_rom(d / "a.z64"), make_rom(d / "b.z64")
@@ -394,6 +433,7 @@ def main():
         check_updater(m)
         check_switch_labels(m)
         check_squashfs_module(m, tmp)
+        check_accented_names(m, tmp)
         if "--no-conversions" in sys.argv:
             # From when the command line still needed Tk, whose event loop never returns in a background job on GitHub's macOS
             # machines. It needs none now, so this can go once the workflow stops asking for it.
