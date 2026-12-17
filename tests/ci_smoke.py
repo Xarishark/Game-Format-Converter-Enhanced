@@ -7,6 +7,7 @@ Run:  python tests/ci_smoke.py   (from the repository's folder; exits non-zero o
 import hashlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 import re
 import signal
@@ -110,6 +111,39 @@ def check_refused_inputs(tmp):
     out = cli(good, d / "nowhere.iso", "--to", "n64_v64", "-o", d / "out", code=1)
     assert (d / "out" / "good.v64").is_file() and "Not found" in out, out
     print("ok  inputs that can't be used fail the run; the others are still converted")
+
+
+def make_rom(path, size=1 << 20):
+    rom = bytearray(size)
+    rom[0:4] = bytes((0x80, 0x37, 0x12, 0x40))                    # a big-endian Nintendo 64 ROM, as far as its first bytes go
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(rom)
+    return path
+
+
+def events(*args, code=0):
+    """Runs the command line with --json -> its events; every line has to be one, and the last has to tell the exit code."""
+    evs = [json.loads(line) for line in cli(*args, "--json", code=code).splitlines()]
+    assert evs[-1]["event"] == "end" and evs[-1]["exit_code"] == code, evs[-1]
+    return evs
+
+
+def check_json(tmp):
+    d = tmp / "json"
+    a, b = make_rom(d / "in" / "Gamé A [!].z64"), make_rom(d / "in" / "b.z64")
+    items = {e["path"]: e for e in events(d / "in", "--list") if e["event"] == "item"}
+    assert set(items) == {str(a), str(b)} and {"id": "n64_v64", "label": "→ .v64 (byte-swapped)"} in items[str(a)]["targets"], items
+    evs = events(d / "in", d / "gone.iso", "--to", "gamé a [!]*=n64_v64", "--to", "n64_n64", "-o", d / "out", code=1)
+    res = {e["path"]: e for e in evs if e["event"] == "result"}
+    assert res[str(a)]["output"] == str(d / "out" / "Gamé A [!].v64") and res[str(b)]["output"] == str(d / "out" / "b.n64"), res
+    assert all(e["status"] == "ok" and Path(e["output"]).stat().st_size == e["output_size"] for e in res.values()), res
+    assert [e["path"] for e in evs if e["event"] == "refused" and e["failure"]] == [str(d / "gone.iso")], evs
+    assert (evs[-1]["ok"], evs[-1]["refused"]) == (2, 1), evs[-1]
+    again = events(b, "--to", "n64_n64", "-o", d / "out")
+    assert [e["status"] for e in again if e["event"] == "result"] == ["skipped"], again
+    assert [e["event"] for e in events(b, "--to", "chd", code=1)] == ["result", "end"]
+    assert [e["event"] for e in events(b, "--bogus", code=2)] == ["error", "end"]
+    print("ok  --json: items, results, refusals and errors; a target for each file name pattern")
 
 
 def check_ps4_zar(m, tmp):
@@ -286,6 +320,7 @@ def main():
         else:
             check_n64(tmp)
             check_refused_inputs(tmp)
+            check_json(tmp)
             check_ps4_zar(m, tmp)
             check_ps3_squashfs(m, tmp)
             check_ncz_module(m, tmp)                  # uses the computer's AES library; macOS's is not one a program may load, so not with --no-conversions
