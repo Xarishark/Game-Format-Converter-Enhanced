@@ -583,18 +583,18 @@ APP_URL_PREFIX = f"https://github.com/{APP_REPO}/"
 APP_OWNER_PREFIX = "https://github.com/Xarishark/"        # a renamed repo keeps this owner: its downloads are still trusted (and still need the checksum)
 SWAP_BAT = """@echo off
 setlocal
+chcp 65001 >nul
 set "NEW={new}"
 set "OLD={old}"
-for /l %%i in (1,1,90) do (
-  move /y "%NEW%" "%OLD%" >nul 2>&1 && goto swapped
-  timeout /t 1 /nobreak >nul
-)
-echo Could not replace the program. The new version was saved as: %NEW%
-pause
-exit /b 1
-:swapped
+set "LOG={log}"
 set "PYINSTALLER_RESET_ENVIRONMENT=1"
-start "" "%OLD%"
+for /l %%i in (1,1,{tries}) do (
+  move /y "%NEW%" "%OLD%" >nul 2>&1 && goto swapped
+  "%SystemRoot%\\System32\\ping.exe" -n 2 127.0.0.1 >nul
+)
+>>"%LOG%" echo %DATE% %TIME% ERR  The update could not be put in place, so this is still the earlier version. The new one was saved as: "%NEW%"
+:swapped
+{reopen}
 (goto) 2>nul & del "%~f0"
 """
 
@@ -912,7 +912,8 @@ def spawn_swap(script):
     one, tries to reuse the old run's temp folder, which no longer exists ('Failed to load Python DLL')."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-    subprocess.Popen(["cmd", "/c", str(script)], creationflags=CREATE_NO_WINDOW | 0x00000008, stdin=subprocess.DEVNULL,
+    # (a console of its own, hidden: with none at all, each program the script runs would open a window)
+    subprocess.Popen(["cmd", "/c", str(script)], creationflags=CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, env=env)
 
 
@@ -928,13 +929,13 @@ def app_update_mode(info):
     return "page"
 
 
-def write_swap_script(new_exe, old_exe, reopen=True):
-    """A tiny batch file that waits for the running program to exit, swaps in the new exe, and (reopen) starts it."""
+def write_swap_script(new_exe, old_exe, reopen=True, tries=90):
+    """A tiny batch file that waits for the running program to exit (about a second for each try), swaps in the new exe, and (reopen)
+    starts it. If the old one never lets go, the log says so and (reopen) the old one is started again."""
     bat = Path(tempfile.gettempdir()) / f"chdm_swap_{os.getpid()}.bat"
-    text = SWAP_BAT.format(new=str(new_exe), old=str(old_exe))
-    if not reopen:
-        text = text.replace('start "" "%OLD%"\n', "").replace("pause\n", "")
-    text = text.replace("\n", "\r\n")
+    path = lambda p: str(p).replace("%", "%%")  # noqa: E731  (a % in a folder's name would be read as a variable)
+    text = SWAP_BAT.format(new=path(new_exe), old=path(old_exe), log=path(Path(old_exe).with_name(log_path().name)), tries=tries,
+                           reopen='start "" "%OLD%"' if reopen else "rem (from the command line: nothing to open again)").replace("\n", "\r\n")
     bat.write_bytes(text.encode("utf-8"))              # bytes: text mode would turn \r\n into \r\r\n
     return bat
 
@@ -23361,7 +23362,8 @@ class HeadlessApp(App):
 
     def on_app_update_ready(self, script):
         spawn_swap(script)
-        self.updated = (True, "The new version is in place as soon as this command has ended.")
+        self.updated = (True, "It is put in place when this command has ended, within about a minute and a half; --version then shows it. "
+                              f"If that doesn't work, {log_path().name} says so and the earlier version stays.")
 
     def on_app_update_restart(self):
         self.updated = (True, "The new version is in place.")
@@ -23489,7 +23491,7 @@ targets (--list shows which ones a given file can become):
   setup     (--setup, --setup-licences, --forget-keys) ok, message
   console   (--keys) console, name, ready, missing, about
   download  (--download) name, folder
-  update    (--check-updates, --update) name, current, latest, available, page; then updated: name, version, message
+  update    (--check-updates, --update) name, current, latest, available, page; then updated: name, version, pending, message
   menu      (--right-click-menu) on
   report    (--report) text
   log       (with -v) level, text
@@ -23701,7 +23703,9 @@ def cli_program(app, a, out):
         if not ok:
             out.fail(f"The update failed, and nothing was changed: {msg}")
             return False
-        out.tell("updated", f"{name} was updated to {new}. {msg}", name=what, version=new, message=msg)
+        pending = what == "app" and mode == "exe"         # a running exe can't be replaced: a script does it once this command has ended
+        out.tell("updated", f"{name} {new} was downloaded and tested. {msg}" if pending else f"{name} was updated to {new}. {msg}",
+                 name=what, version=new, pending=pending, message=msg)
     if a.right_click_menu:
         try:
             if a.right_click_menu == "add":
