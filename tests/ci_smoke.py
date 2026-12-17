@@ -2,7 +2,7 @@
 
 They use no games, no keys and no network: every input is made here, in a temporary folder.
 Run:  python tests/ci_smoke.py   (from the repository's folder; exits non-zero on the first failure)
-      --no-conversions  only the checks that need no Tk event loop (used on GitHub's macOS machines)
+      --no-conversions  without the checks that convert something (used on GitHub's macOS machines)
 """
 import hashlib
 import importlib.machinery
@@ -17,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAM = ROOT / "CHD_Manager.pyw"
+NO_TK = []                              # a folder with a 'tkinter' that can't be imported; every command line run gets it, so none may need Tk
 
 
 def load_program():
@@ -27,9 +28,19 @@ def load_program():
     return mod
 
 
-def cli(*args, timeout=180):
+def block_tkinter(tmp):
+    d = tmp / "no-tk"
+    d.mkdir()
+    (d / "tkinter.py").write_text('raise ImportError("the command line must not need tkinter")\n')
+    NO_TK.append(str(d))
+
+
+def cli(*args, timeout=180, code=0):
+    """Runs the command line without tkinter and without a display -> what it wrote. code: the exit code it has to end with."""
     cmd = [sys.executable, "-X", "faulthandler", str(PROGRAM), "cli", *map(str, args)]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    env["PYTHONPATH"] = os.pathsep.join(NO_TK + [p for p in (os.environ.get("PYTHONPATH"),) if p])
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -40,8 +51,8 @@ def cli(*args, timeout=180):
         stdout, stderr = proc.communicate(timeout=60)
         raise AssertionError(f"cli {' '.join(map(str, args))} hung for {timeout} s:\n{stdout}\n{stderr}") from None
     out = (stdout or "") + (stderr or "")
-    if proc.returncode != 0:
-        raise AssertionError(f"cli {' '.join(map(str, args))} exited {proc.returncode}:\n{out}")
+    if proc.returncode != code:
+        raise AssertionError(f"cli {' '.join(map(str, args))} exited {proc.returncode}, not {code}:\n{out}")
     return out
 
 
@@ -241,13 +252,14 @@ def main():
     m = load_program()
     with tempfile.TemporaryDirectory(prefix="gfce-ci-") as t:
         tmp = Path(t)
+        block_tkinter(tmp)
         check_version(m)
         check_updater(m)
         check_switch_labels(m)
         check_squashfs_module(m, tmp)
         if "--no-conversions" in sys.argv:
-            # GitHub's macOS machines don't let a background job use the window system: Tk makes its (hidden) window, but
-            # its update() never returns, and the command line keeps one to run its jobs. A Mac with a desktop is not like that.
+            # From when the command line still needed Tk, whose event loop never returns in a background job on GitHub's macOS
+            # machines. It needs none now, so this can go once the workflow stops asking for it.
             print("skip conversions (--no-conversions: no usable window system here)")
         else:
             check_n64(tmp)

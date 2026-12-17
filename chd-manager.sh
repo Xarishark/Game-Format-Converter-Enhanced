@@ -1,7 +1,7 @@
 #!/bin/sh
 # Game Format Converter Enhanced for Linux, Steam Deck (desktop mode) and macOS: runs the program from source.
 #   ./chd-manager.sh                 opens the window
-#   ./chd-manager.sh cli --help      the command line version
+#   ./chd-manager.sh cli --help      the command line version (needs no tkinter and no display)
 # If something it needs is missing, this script says what, why, and offers to install it (it asks first, and shows the
 # exact command; your system asks for your password). Nothing is installed without your yes.
 here=$(cd "$(dirname "$0")" && pwd)
@@ -82,6 +82,11 @@ offer() {
 if missing py; then
     offer py "Python 3" "Game Format Converter Enhanced is written in Python, so it can't run at all without it." || exit 1
     missing py && exit 1
+fi
+
+if [ "$1" = cli ] || [ "$1" = --cli ]; then       # for the command line, what this script says stays out of the program's own output
+    missing chdman && echo "chdman wasn't found, so nothing can be made from or into a CHD. To install it: $(cmd_for chdman)" >&2
+    exec python3 "$here/CHD_Manager.pyw" "$@"
 fi
 
 if missing tk; then
