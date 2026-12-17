@@ -18280,10 +18280,11 @@ class App:
     NUP_JOIN = ("{dlc} is extra content for the game in {nup}, so they are one item: converting it makes a new NUP with the extra content added "
                 "(the NUP's own files are copied as they are).")
 
-    def refuse(self, name, why, tag="err", logline=None):
-        """Something was turned away: the log says so now, and it is collected for one clear window when the batch is done."""
-        self.log(logline or f"{name}: {why}", tag)
-        self._problems.append((name, why))
+    def refuse(self, path, why, tag="err", logline=None, kind="refused"):
+        """Something was turned away: the log says so now, and it is collected for one clear window when the batch is done.
+        kind: 'refused'; 'repeat' (it is in the list already); or 'added' (it is in the list, but there is something to say about it)."""
+        self.log(logline or f"{path.name}: {why}", tag)
+        self._problems.append((path.name, why))
 
     def report_problems(self, headline, rows, outro=""):
         """One window that lists what was refused and why, so nobody has to dig through the log. (The log keeps the details.)
@@ -18485,9 +18486,9 @@ class App:
                         pass
                 found += [(f, p) for f in files]
                 if not files and not ignored:
-                    self.refuse(p.name, "No disc images or game folders (Xbox, Xbox 360, PlayStation 3) were found in this folder (its sub-folders were searched too).", "warn")
+                    self.refuse(p, "No disc images or game folders (Xbox, Xbox 360, PlayStation 3) were found in this folder (its sub-folders were searched too).", "warn")
                 if ignored:
-                    self.refuse(p.name, sentence(f"{sum(ignored.values())} {', '.join(sorted(ignored))} file(s) were left out: an .mdf is only the data half "
+                    self.refuse(p, sentence(f"{sum(ignored.values())} {', '.join(sorted(ignored))} file(s) were left out: an .mdf is only the data half "
                                                  "of a disc image, and it needs its .mds file next to it"), "warn",
                                 f"Ignored {sum(ignored.values())} file(s) ({', '.join(sorted(ignored))}): keep an .mdf next to its .mds.")
             elif p.suffix.lower() not in (".cue", ".gdi", ".toc") and str(p).lower() in picked:
@@ -18498,7 +18499,7 @@ class App:
                        f"this file is part of the {g[0]} game folder {g[1].name}, not a disc image of its own, and PS4 games can't be converted yet"
                        if g[0] == "PS4" and not PS4_FOLDER_TARGETS else
                        f"this file is part of the {g[0]} game folder {g[1].name}, not a disc image of its own. Add the folder itself instead")
-                self.refuse(p.name, sentence(why), "warn", f"Skipped (part of a game folder, not a disc image): {p}")
+                self.refuse(p, sentence(why), "warn", f"Skipped (part of a game folder, not a disc image): {p}")
             elif p.suffix.lower() in ARCHIVE_EXTS:
                 found.append((p, None))
             elif split_set(p) is not None:                  # one piece of a split PS3 disc image: the first piece stands for the whole set
@@ -18514,15 +18515,15 @@ class App:
             else:
                 pk = stfs_kind(p)
                 if pk and stfs_type(p) in GOD_TYPES and not p.suffix:
-                    self.refuse(p.name, sentence(f"This is an Xbox 360 game package ({pk}), but the folder that goes with it ({p.name}.data) isn't next to it, and the game is in that folder. "
+                    self.refuse(p, sentence(f"This is an Xbox 360 game package ({pk}), but the folder that goes with it ({p.name}.data) isn't next to it, and the game is in that folder. "
                                                  "Keep the two together"), "warn", f"Skipped (Xbox 360 package without its .data folder): {p.name}")
                 elif pk:
-                    self.refuse(p.name, sentence(f"This is an Xbox 360 download package ({pk}), not a disc image. A package of this kind isn't a disc, so there is "
+                    self.refuse(p, sentence(f"This is an Xbox 360 download package ({pk}), not a disc image. A package of this kind isn't a disc, so there is "
                                                  "nothing to convert: Xenia plays it as it is. (A Games on Demand game can be converted: add its header file, the one with the long "
                                                  "code for a name, with its .data folder next to it.)"), "warn",
                                 f"Skipped (Xbox 360 package, {pk}): {p.name}")
                 else:
-                    self.refuse(p.name, sentence(f"Game Format Converter Enhanced doesn't convert {p.suffix.lower() or 'this kind of'} files, so it was not added"), "warn",
+                    self.refuse(p, sentence(f"Game Format Converter Enhanced doesn't convert {p.suffix.lower() or 'this kind of'} files, so it was not added"), "warn",
                                 f"Skipped (unsupported type): {p.name}")
         refs = sheet_refs(f for f, _r in found)          # a disc file that a sheet in this batch already covers is part of that sheet
         mine = [(f, r) for f, r in found if f.suffix.lower() in (".cue", ".gdi", ".toc") or str(f).lower() not in refs]
@@ -18540,7 +18541,7 @@ class App:
         for f, root in found:
             if f.suffix.lower() in ARCHIVE_EXTS and not (f.suffix.lower() == ".zip" and vita_zip_info(f) is not None):     # a PS Vita dump's zip is read as it is
                 if str(f).lower() in known:
-                    self.refuse(f.name, self.DUP_ARCHIVE, "info")
+                    self.refuse(f, self.DUP_ARCHIVE, "info", kind="repeat")
                     continue
                 files, tmp = self.open_archive(f)
                 jobs_from += [(x, None, f, tmp) for x in files]
@@ -18556,16 +18557,16 @@ class App:
             self.add_progress(idx, len(jobs_from), f"Adding {idx + 1} of {len(jobs_from)}: {f.name}")
             if str(f).lower() in have:
                 if str(f).lower() in listed:                # a .cue and its .bin picked together are one item: only a real repeat is worth saying
-                    self.refuse(f.name, self.DUP_ITEM, "info")
+                    self.refuse(f, self.DUP_ITEM, "info", kind="repeat")
                 continue
             try:
                 job = Job(f, root)
                 job.analyze()
             except Exception as e:  # noqa: BLE001
-                self.refuse(f.name, plain_exc(e), "err", f"Could not read {f.name}: {e}")
+                self.refuse(f, plain_exc(e), "err", f"Could not read {f.name}: {e}")
                 continue
             if job.no_target:                               # recognised (a PS4 game folder, say), but nothing it can become yet: said once, with what it is
-                self.refuse(f.name, sentence(f"{job.reason}. {job.no_target}"), "warn", f"Not added ({job.platform}, nothing it can become yet): {f.name}: {job.reason}")
+                self.refuse(f, sentence(f"{job.reason}. {job.no_target}"), "warn", f"Not added ({job.platform}, nothing it can become yet): {f.name}: {job.reason}")
                 continue
             if arc:
                 job.archive, job.extract_dir, job.home, job.src_files = arc, tmp, arc.parent / f.name, [arc]
@@ -18578,7 +18579,7 @@ class App:
                     mine = {(t["tid"], t["version"]) for t in new["titles"]}
                     twin = next((i for i in mate.nsps if mine <= {(t["tid"], t["version"]) for t in i["titles"]}), None)
                     if twin is not None:
-                        self.refuse(f.name, sentence(f"it is the same package as {twin['path'].name}, which is already in the list"), "warn")
+                        self.refuse(f, sentence(f"it is the same package as {twin['path'].name}, which is already in the list"), "warn", kind="repeat")
                         continue
                     mate.add_nsp(job)
                     have.add(str(f).lower())
@@ -18592,7 +18593,7 @@ class App:
                     mine = {(t["tid"], t["version"]) for t in job.nsps[0]["titles"]}
                     twin = next((i for i in mate.nup_dlc if mine <= {(t["tid"], t["version"]) for t in i["titles"]}), None)
                     if twin is not None:
-                        self.refuse(f.name, sentence(f"it is the same package as {twin['path'].name}, which is already in the list"), "warn")
+                        self.refuse(f, sentence(f"it is the same package as {twin['path'].name}, which is already in the list"), "warn", kind="repeat")
                         continue
                     mate.add_nup_dlc(job)
                     have.add(str(f).lower())
@@ -18613,7 +18614,7 @@ class App:
                     twin = next((i for i in mate.pkgs if i["content_id"] == new["content_id"] and i["install_dir"] == new["install_dir"] and i["patch"] == new["patch"]
                                   and i["version"] == new["version"]), None)
                     if twin is not None:
-                        self.refuse(f.name, sentence(f"it is the same package as {twin['path'].name}, which is already in the list"), "warn")
+                        self.refuse(f, sentence(f"it is the same package as {twin['path'].name}, which is already in the list"), "warn", kind="repeat")
                         continue
                     mate.add_pkg(job)
                     have.add(str(f).lower())
@@ -18632,11 +18633,11 @@ class App:
                 self.log(f"{job.path.name}: added, but it is encrypted and no Switch keys are set up, so what it holds can't be told "
                          "(game, update or extra content) and it can't join its game.", "warn")
             elif job.warn:
-                self.refuse(job.path.name, sentence("it was added, but " + job.warn), "warn")
+                self.refuse(job.path, sentence("it was added, but " + job.warn), "warn", kind="added")
             if job.missing:
-                self.refuse(job.path.name, sentence("it was added, but it won't convert: the files it points to weren't found next to it ("
+                self.refuse(job.path, sentence("it was added, but it won't convert: the files it points to weren't found next to it ("
                                                    + ", ".join(job.missing) + ")"), "warn",
-                            f"{job.path.name}: missing referenced file(s): {', '.join(job.missing)}")
+                            f"{job.path.name}: missing referenced file(s): {', '.join(job.missing)}", kind="added")
         self.add_progress(len(jobs_from), len(jobs_from), "Finishing up…")
         self.refresh_empty()
         self.log(f"Added {added} item(s).", "info")
@@ -19000,16 +19001,16 @@ class App:
                     raise RuntimeError(said[-300:] or f"7-Zip exited with {r.returncode}")
         if ext in (".7z", ".rar") and not find_7z() and not self.silent and not self.ensure_7zip():
             shutil.rmtree(tmp, ignore_errors=True)
-            self.refuse(arc.name, "This kind of archive needs 7-Zip, which isn't installed, so it was not opened.", "warn")
+            self.refuse(arc, "This kind of archive needs 7-Zip, which isn't installed, so it was not opened.", "warn")
             return [], None
         err = self.pumped(run)
         if err:
-            self.refuse(arc.name, sentence(f"the archive couldn't be unpacked ({err})"), "err", f"Could not unpack {arc.name}: {err}")
+            self.refuse(arc, sentence(f"the archive couldn't be unpacked ({err})"), "err", f"Could not unpack {arc.name}: {err}")
             shutil.rmtree(tmp, ignore_errors=True)
             return [], None
         files, _ = self.scan_folder(tmp, archives=False)
         if not files:
-            self.refuse(arc.name, "There are no disc images inside this archive.", "warn", f"{arc.name}: no disc images found inside.")
+            self.refuse(arc, "There are no disc images inside this archive.", "warn", f"{arc.name}: no disc images found inside.")
             shutil.rmtree(tmp, ignore_errors=True)
             return [], None
         self.arc_dirs[tmp] = 0
@@ -23288,6 +23289,8 @@ class HeadlessApp(App):
     def __init__(self):
         for name in self.WIDGETS:
             setattr(self, name, _NoWidget())
+        self.refused = []               # [(path, why)]: what was given and can't be used, so a run that leaves something out never looks like a success
+        self.given = set()              # the inputs as they were given
         old_folders = self.load_state(silent=True)
         self.make_vars(lambda _default, saved: _Var(saved))
         self.watch_vars()
@@ -23297,6 +23300,24 @@ class HeadlessApp(App):
         file_log(text, tag)
         if self.echo:
             self.echo(text.rstrip("\n"), tag)
+
+    def add_inputs(self, paths):
+        """add_paths, for files and folders typed on a command line: one that isn't there is said to be missing, whatever its name."""
+        paths = [Path(p) for p in paths]
+        self.given = set(paths)
+        for p in paths:
+            if not p.exists():
+                self.refuse(p, f"There is no file or folder at {p}.", "err", f"Not found: {p}")
+        there = [p for p in paths if p.exists()]
+        if there:
+            self.add_paths(there)
+
+    def refuse(self, path, why, tag="err", logline=None, kind="refused"):
+        super().refuse(path, why, tag, logline, kind)
+        # A file that merely lies in a folder that was given and isn't a game (a .zip of manuals, say) is left out without that being a failure;
+        # one that couldn't be read or unpacked is a failure wherever it was found, and so is anything given by name.
+        if kind == "refused" and (tag == "err" or path in self.given):
+            self.refused.append((path, why))
 
     def save_settings(self):
         pass
@@ -23379,7 +23400,7 @@ targets (--list shows which ones a given file can become):
 """ + "\n".join(f"  {k:<11}{v}" for k, v in TARGET_LABELS.items()) + """
   chd_d2, cue_d2, ...   one disc (here the 2nd) of a multi-disc PBP
 
-exit code: 0 = everything done or skipped, 1 = something failed, 2 = wrong command line
+exit code: 0 = everything done or skipped, 1 = something failed or couldn't be used, 2 = wrong command line
 """
 
 
@@ -23569,7 +23590,7 @@ def cli_main(argv):
             if a.verbose and tag != "cmd" or tag in ("label", "warn", "err"):
                 print(text, flush=True)
         app.echo = echo
-        app.add_paths(a.inputs)
+        app.add_inputs(a.inputs)
         if not app.jobs:
             say("no usable files found in the inputs")
             return 1
@@ -23578,8 +23599,8 @@ def cli_main(argv):
                 say(f"{j.path}\n  {j.platform or '?'} · {j.type_label()} · {fmt_size(j.size)}")
                 for k, label in j.available_targets():
                     say(f"    {k:<11}{label}" + ("   (default)" if k == j.default_target() else ""))
-            return 0
-        todo, bad = [], 0
+            return 1 if app.refused else 0
+        todo, bad = [], len(app.refused)
         for j in app.jobs:
             ok = [k for k, _ in j.available_targets()]
             if a.to and a.to not in ok:

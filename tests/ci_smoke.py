@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -88,6 +89,27 @@ def check_n64(tmp):
     back = next((tmp / "n64" / "back").glob("*.z64"))
     assert back.read_bytes() == bytes(rom), ".v64 back to .z64 isn't the original ROM"
     print("ok  N64 .z64 -> .v64 -> .z64")
+
+
+def check_refused_inputs(tmp):
+    """An input that can't be used makes the run fail, even when the others are fine; a stray file inside a given folder doesn't."""
+    d = tmp / "refused"
+    (d / "roms").mkdir(parents=True)
+    rom = bytearray(1 << 20)
+    rom[0:4] = bytes((0x80, 0x37, 0x12, 0x40))
+    good = d / "roms" / "good.z64"
+    good.write_bytes(rom)
+    (d / "roms" / "readme.txt").write_text("not a game")
+    with zipfile.ZipFile(d / "roms" / "manuals.zip", "w") as z:
+        z.writestr("manual.txt", "not a game either")
+    (d / "broken.cso").write_bytes(b"not a CSO at all")
+    cli(d / "roms", "--list")
+    for bad in (d / "nowhere.iso", d / "no folder", d / "broken.cso", d / "roms" / "readme.txt", d / "roms" / "manuals.zip"):
+        out = cli(good, bad, "--list", code=1)
+        assert "n64_v64" in out and bad.name in out, f"{bad.name}: the good file isn't listed, or the bad one isn't named:\n{out}"
+    out = cli(good, d / "nowhere.iso", "--to", "n64_v64", "-o", d / "out", code=1)
+    assert (d / "out" / "good.v64").is_file() and "Not found" in out, out
+    print("ok  inputs that can't be used fail the run; the others are still converted")
 
 
 def check_ps4_zar(m, tmp):
@@ -263,6 +285,7 @@ def main():
             print("skip conversions (--no-conversions: no usable window system here)")
         else:
             check_n64(tmp)
+            check_refused_inputs(tmp)
             check_ps4_zar(m, tmp)
             check_ps3_squashfs(m, tmp)
             check_ncz_module(m, tmp)                  # uses the computer's AES library; macOS's is not one a program may load, so not with --no-conversions

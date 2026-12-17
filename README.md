@@ -54,6 +54,7 @@ Everything in this section is by Xarishark and is not in the original project. *
 ## Coming in the next release (not released yet)
 
 - **The command line needs no display any more,** and no tkinter: it runs over SSH, on a server, in a container, and on systems whose Python has no tkinter (Bazzite, SteamOS). The conversions are the same ones; only the hidden window they used to run in is gone.
+- Command line: **An input that can't be used now ends the run with exit code 1:** one that is missing, unreadable, an archive that can't be unpacked, or a kind of file the program doesn't convert. Such a file used to be left out with exit code 0 when another input was fine. The others are still converted, and a stray file inside a folder you give (a text file, a `.zip` of manuals) is still just left out.
 
 ## What's new in 2.1.1.2
 
@@ -237,7 +238,7 @@ The keys are kept in `keys/gfce_keys.json` (the Switch keys in `chd_manager_sett
 
 ## Command line
 
-The `chdm.cmd` launcher in the Windows zip runs the same conversions without a window and passes on the exit code (0 = everything done or skipped, 1 = something failed, 2 = wrong command line):
+The `chdm.cmd` launcher in the Windows zip runs the same conversions without a window and passes on the exit code (0 = everything done or skipped, 1 = something failed or an input couldn't be used, 2 = wrong command line):
 
 ```
 chdm game.cue --to chd -o D:\chd
