@@ -146,6 +146,24 @@ def check_json(tmp):
     print("ok  --json: items, results, refusals and errors; a target for each file name pattern")
 
 
+def check_source_deletion(tmp):
+    d = tmp / "delete"
+    a, b = make_rom(d / "a.z64"), make_rom(d / "b.z64")
+    cli(a, "--to", "n64_v64", "--delete-source", "permanent", "--no-verify", code=2)
+    assert a.is_file() and not (d / "a.v64").exists(), "--delete-source with --no-verify must do nothing at all"
+    cli(a, "--to", "n64_v64")
+    assert a.is_file(), "a source was deleted without being asked to"
+    ev = events(a, b, "--to", "n64_v64", "--delete-source", "permanent")
+    res = {Path(e["path"]).name: (e["status"], e["source_deleted"]) for e in ev if e["event"] == "result"}
+    assert res == {"a.z64": ("skipped", False), "b.z64": ("ok", True)}, res
+    assert a.is_file() and not b.exists() and (d / "b.v64").is_file(), "only the source of a verified result may go"
+    iso = d / "disc.iso"
+    iso.write_bytes(bytes(2048 * 600))
+    for args, want in (((), "CD"), (("--disc-type", "dvd"), "DVD")):
+        assert events(iso, "--list", *args)[0]["type"] == want, f"{args} isn't {want}"
+    print("ok  --delete-source only after a verified result; --disc-type")
+
+
 def check_ps4_zar(m, tmp):
     game = tmp / "ps4" / "CUSA99999"
     (game / "sce_sys").mkdir(parents=True)
@@ -321,6 +339,7 @@ def main():
             check_n64(tmp)
             check_refused_inputs(tmp)
             check_json(tmp)
+            check_source_deletion(tmp)
             check_ps4_zar(m, tmp)
             check_ps3_squashfs(m, tmp)
             check_ncz_module(m, tmp)                  # uses the computer's AES library; macOS's is not one a program may load, so not with --no-conversions

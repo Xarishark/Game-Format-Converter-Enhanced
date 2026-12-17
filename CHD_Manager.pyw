@@ -23423,6 +23423,7 @@ targets (--list shows which ones a given file can become):
   start     path, target, index, total
   progress  path, stage, percent
   result    path, target, status (ok, skipped, failed, stopped), output, output_size, input_size, detail, reason
+            (and source_deleted, with --delete-source)
   log       (with -v) level, text
   error     message: the run could not go on
   end       always last: exit_code, and how many were ok, skipped, failed, stopped and refused
@@ -23457,7 +23458,7 @@ class CliOutput:
 
     def __init__(self, as_json=False, step=0):
         self.json, self.step = as_json, step          # step: report progress every this many percent (0: never)
-        self.logf, self.verbose = None, False
+        self.logf, self.verbose, self.deletes = None, False, False
         self.todo, self.now, self.at, self.ended = [], None, None, []
         self.counts = {"ok": 0, "skipped": 0, "failed": 0, "stopped": 0, "refused": 0}
 
@@ -23508,14 +23509,18 @@ class CliOutput:
         self.counts[what] += 1
         made = job.out_path if what == "ok" else None
         word = {"ok": "OK  ", "skipped": "SKIP"}.get(what, "FAIL")
-        self.tell("result", f"{word} {job.path.name}: " + (job.result if what == "ok" else st if what == "skipped" else f"{st} {job.result}".strip()),
+        more, gone = {}, ""
+        if self.deletes:
+            more["source_deleted"] = not any(Path(f).exists() for f in job.src_files)
+            gone = "  (source deleted)" if more["source_deleted"] else "  (source kept)"
+        self.tell("result", f"{word} {job.path.name}: " + (job.result if what == "ok" else st if what == "skipped" else f"{st} {job.result}".strip()) + gone,
                   path=str(job.home), target=job.target, status=what, detail=job.result or st, reason=None if what == "ok" else plain_reason(job),
-                  output=str(made) if made else None, input_size=job.size, output_size=(job.out_size or None) if made else None)
+                  output=str(made) if made else None, input_size=job.size, output_size=(job.out_size or None) if made else None, **more)
 
 
 def cli_item(job):
     """What --list says about one input, for --json."""
-    return dict(path=str(job.home), platform=job.platform, type=job.type_label(), size=job.size, about=job.reason,
+    return dict(path=str(job.home), platform=job.platform, type=job.type_label().rstrip("*"), size=job.size, about=job.reason,
                 files=[str(f) for f in job.src_files], missing=list(job.missing), warning=job.warn or None,
                 needs_keys=job.container in ("swnsp", "swxci") and sw_locked(job.nsps),
                 default=job.default_target(), targets=[{"id": k, "label": label} for k, label in job.available_targets()])
@@ -23582,11 +23587,20 @@ def cli_run(argv, out):
     ap.add_argument("--name", metavar="PATTERN", help="output file name, e.g. \"%%GAMEID%% - %%TITLE%%\" (%%FILENAME%% %%GAMEID%% "
                     "%%TITLE%% %%MAINTITLE%% %%MAINGAMEID%% %%REGION%%)")
     ap.add_argument("--exists", choices=("skip", "overwrite", "rename"), default="skip", help="if the output exists (default: skip)")
+    ap.add_argument("--subfolder", action="store_true", help="always put a converted disc in a folder of its own (discs with several files get one anyway)")
     ap.add_argument("--no-verify", action="store_true", help="don't verify each result")
+    ap.add_argument("--delete-source", choices=("recycle", "permanent"), help="once a result has been verified, send its source files to the Recycle Bin "
+                    "(the desktop's trash), or delete them for good. A result that can't be verified never causes a delete, and some formats (CSO, RVZ, "
+                    "PBP and others) always keep their source; each result says which it was")
+    ap.add_argument("--disc-type", choices=("auto", "cd", "dvd"), default="auto", help="making a CHD: what kind of disc the inputs are, when the program "
+                    "gets it wrong (--list shows what it found)")
+    ap.add_argument("--no-auto-cue", action="store_true", help="don't make up a CUE for a .bin that has none (one MODE2/2352 track, as most PS1 games)")
     ap.add_argument("--compression", choices=("default", "none", "fast", "smallest"), default="default", help="CHD compression")
     ap.add_argument("--codecs", metavar="LIST", help="custom CHD codecs, e.g. cdlz,cdzl (instead of --compression)")
     ap.add_argument("--hunk", metavar="BYTES", help="CHD hunk size")
     ap.add_argument("--threads", type=int, default=0, metavar="N", help="CHD processors (default: all)")
+    ap.add_argument("--priority", choices=("auto", "low", "normal"), default="auto", help="how chdman shares the computer with other programs "
+                    "(default: auto, low on a modest computer)")
     ap.add_argument("--level", type=int, choices=range(10), metavar="0-9", help="PBP compression (default 6)")
     ap.add_argument("--switch-keys", metavar="FILE", help="your own prod.keys, used to turn Switch NSP files that have tickets into XCI or NSZ, and to unpack Switch games (NUP, game folder)")
     ap.add_argument("--licences", metavar="PATH", help="PS Vita packages: a licence list (a NoPayStation .tsv, a text file of zRIFs, or a folder "
@@ -23603,6 +23617,7 @@ def cli_run(argv, out):
     ap.add_argument("--no-space-check", action="store_true", help="don't check for enough free disk space before each conversion")
     ap.add_argument("--ps3-split", action="store_true", help="PS3: split ISOs of more than 4 GB into .iso.0, .iso.1 ... parts (for FAT32 drives)")
     ap.add_argument("--ps3-update", action="store_true", help="PS3: keep the PS3_UPDATE folder when making an ISO, ZAR or SquashFS")
+    ap.add_argument("--psp-drop-update", action="store_true", help="PSP: leave the firmware update that discs carry out of a CHD, CSO or ZSO")
     ap.add_argument("--no-scrub", action="store_true", help="WBFS: keep all data, don't leave out what nothing uses")
     ap.add_argument("--art", metavar="DIR", help="your PBP artwork folder (one subfolder per game)")
     ap.add_argument("--no-cards", action="store_true", help="don't draw title cards for PBPs without artwork")
@@ -23622,7 +23637,7 @@ def cli_run(argv, out):
             return 2
     a = ap.parse_args(argv)
     out.step = a.progress if a.progress is not None else 10 if a.json else 0
-    out.verbose = a.verbose
+    out.verbose, out.deletes = a.verbose, bool(a.delete_source)
     if a.log:
         try:
             out.logf = open(a.log, "a", encoding="utf-8")
@@ -23630,6 +23645,9 @@ def cli_run(argv, out):
         except OSError as e:
             out.fail(f"can't write the log file: {e}")
             return 2
+    if a.delete_source and a.no_verify:
+        out.fail("--delete-source only deletes what has been verified, so it can't be used with --no-verify")
+        return 2
     try:
         rules, rest = cli_targets(a.to)
     except ValueError as e:
@@ -23699,6 +23717,11 @@ def cli_run(argv, out):
             v["nsz_level"].set(a.nsz_level)
         if a.no_scrub:
             v["wbfs_scrub"].set(False)
+        v["extract_subfolder"].set(a.subfolder)
+        v["auto_cue"].set(not a.no_auto_cue)
+        v["psp_drop_update"].set(a.psp_drop_update)
+        v["delete_src"].set(bool(a.delete_source))
+        v["delete_forever"].set(a.delete_source == "permanent")
         if a.no_m3u:
             v["make_m3u"].set(False)
         if a.no_space_check:
@@ -23723,9 +23746,14 @@ def cli_run(argv, out):
             app.chd_version, app.has_dvd = chdman_info()
 
         app.add_inputs(a.inputs)
+        if a.priority != "auto":                        # after the inputs: adding them applies what suits this computer
+            v["low_priority"].set(a.priority == "low")
         if not app.jobs:
             out.fail("no usable files found in the inputs")
             return 1
+        for j in app.jobs:
+            if a.disc_type != "auto" and j.kind == "convert":
+                j.override = a.disc_type.upper()
         if a.list:
             for j in app.jobs:
                 out.tell("item", f"{j.path}\n  {j.platform or '?'} · {j.type_label()} · {fmt_size(j.size)}" + "".join(
@@ -23744,6 +23772,8 @@ def cli_run(argv, out):
                 continue
             if to:
                 j.set_target(to)
+            if a.disc_type != "auto" and j.kind == "convert":       # again: what it becomes was only chosen now
+                j.override = a.disc_type.upper()
             out.todo.append(j)
         if out.todo:
             app.start(out.todo)
