@@ -55,6 +55,7 @@ Everything in this section is by Xarishark and is not in the original project. *
 
 - **The command line needs no display any more,** and no tkinter: it runs over SSH, on a server, in a container, and on systems whose Python has no tkinter (Bazzite, SteamOS). The conversions are the same ones; only the hidden window they used to run in is gone.
 - Command line: **An input that can't be used now ends the run with exit code 1:** one that is missing, unreadable, an archive that can't be unpacked, or a kind of file the program doesn't convert. Such a file used to be left out with exit code 0 when another input was fine. The others are still converted, and a stray file inside a folder you give (a text file, a `.zip` of manuals) is still just left out.
+- Command line: **For scripts and agents:** `--json` writes one JSON object per line (what each file can become, progress, each result with its output file, what was refused and why, and the exit code at the end). `--progress N` reports every N percent, and `--to "*.iso=cso"` sets the target for the files whose name fits, so one run can make several formats. Each result is now told as soon as it is ready instead of at the end.
 
 ## What's new in 2.1.1.2
 
@@ -245,10 +246,33 @@ chdm game.cue --to chd -o D:\chd
 chdm game.chd --to pbp --level 9 -o D:\psp
 chdm D:\roms --to chd --exists overwrite --log convert.txt
 chdm game.chd game2.iso --list
+chdm D:\roms --to "*.iso=cso" --to "*.cue=chd" -o D:\out
 chdm --help
 ```
 
 It needs no display and no tkinter, so it also runs over SSH or on a server. `--list` shows what each file can become. In `cmd`, run it as `.\chdm` (or put the folder on your PATH). On Linux use `./chd-manager.sh cli ...`, or `./Game-Format-Converter-Enhanced-<version>-x86_64.AppImage cli ...`. `--setup <your emulator's folder, program, .zip, .7z, AppImage or .dmg, or on Linux a Flatpak's app id such as net.rpcs3.RPCS3>` (also `--keys-from`) is Console setup from the command line: it takes the keys from your own Dolphin, RPCS3, Vita3K, PPSSPP, shadPS4 or SharpEmu (SharpEmu holds the PS4 package keys; KytyPS5 holds none; each checked against its fingerprint and kept in the `keys` folder; the emulator is never run). `--licences <file or folder>` adds a PS Vita licence list for that run. `--dolphintool`, `--rpcs3`, `--wii-key` and `--pkg-key` were removed. chdman is only needed for the items that use it, so ZAR, game folder and other direct conversions run without it. Options for the new formats (`--switch-keys`, `--ps3-split`, `--ps3-update`, `--no-m3u`, `--no-space-check`) are listed by `--help`.
+
+`--to` can be given several times with a file name pattern (`--to "*.iso=cso"`); a plain `--to chd` is for every file no pattern fits. `--progress 10` says how far each file is every 10 percent.
+
+### For scripts and agents
+
+`--json` writes one JSON object per line instead of text, each with an `event`. File paths are always whole paths, and everything is plain ASCII (other letters are escaped), whatever the console's code page. Nothing ever asks a question.
+
+```
+chdm D:\roms --list --json
+chdm D:\roms --to "*.iso=cso" -o D:\out --json
+```
+
+| `event` | When | Fields |
+|---|---|---|
+| `item` | `--list`: one per input | `path`, `platform`, `type`, `size`, `files`, `missing`, `warning`, `needs_keys`, `default`, `targets` (each with `id`, for `--to`, and `label`) |
+| `refused` | an input isn't used | `path`, `reason`, `failure` (`false` for a stray file in a folder or a repeat: it doesn't change the exit code) |
+| `note` | an input is used, but there is something to know | `path`, `reason` |
+| `start`, `progress` | while converting (`--progress N`, every 10 percent unless you say otherwise) | `path`, `target`, `index`, `total`; `path`, `stage`, `percent` |
+| `result` | one per file, as soon as it is finished | `path`, `target`, `status` (`ok`, `skipped`, `failed`, `stopped`), `output`, `output_size`, `input_size`, `detail`, `reason` |
+| `log` | with `-v` | `level`, `text` |
+| `error` | the run can't go on | `message` |
+| `end` | always last | `exit_code`, and how many were `ok`, `skipped`, `failed`, `stopped` and `refused` |
 
 ## How CD vs DVD is chosen for CHD
 

@@ -19257,6 +19257,7 @@ class App:
             if self.stop_flag:
                 job.status = "Stopped"
                 self.post("job", job)
+                self.post("job_end", job)
                 continue
             self.post("overall", i, total)
             self.post("label", f"[{i + 1}/{total}] {job.path.name}")
@@ -19268,6 +19269,7 @@ class App:
                 job.status, job.result = "Failed (disk space)", why
                 self.post("log", f"{job.path.name}: {why}", "err")
                 self.post("job", job)
+                self.post("job_end", job)
                 stats["fail"] += 1
                 continue
             job.status = "Working…"
@@ -19297,6 +19299,7 @@ class App:
             else:
                 stats["fail"] += 1
             self.post("job", job)
+            self.post("job_end", job)
         self.post("overall", total, total)
         if o.get("make_m3u", True):
             try:
@@ -23175,6 +23178,9 @@ class App:
             f"{n} of {total} item{'s' if total != 1 else ''} {'was' if n == 1 else 'were'} not converted:", rows,
             "Your original files were not changed or deleted for these. The log has the full details.")
 
+    def job_ended(self, job):
+        """An item of the run has its final status and result (the window shows them through refresh_job; the command line reports them here)."""
+
     # ------------------------------------------------------------------ UI pump
     def pump(self):
         try:
@@ -23183,6 +23189,8 @@ class App:
                 kind = ev[0]
                 if kind == "job":
                     self.refresh_job(ev[1])
+                elif kind == "job_end":
+                    self.job_ended(ev[1])
                 elif kind == "log":
                     self.log(ev[1], ev[2])
                 elif kind == "progress":
@@ -23286,7 +23294,8 @@ class HeadlessApp(App):
 
     WIDGETS = ("root", "tree", "empty", "status", "cur_bar", "all_bar", "start_btn", "stop_btn", "logbox")
 
-    def __init__(self):
+    def __init__(self, out):
+        self.out = out                  # a CliOutput
         for name in self.WIDGETS:
             setattr(self, name, _NoWidget())
         self.refused = []               # [(path, why)]: what was given and can't be used, so a run that leaves something out never looks like a success
@@ -23303,7 +23312,7 @@ class HeadlessApp(App):
 
     def add_inputs(self, paths):
         """add_paths, for files and folders typed on a command line: one that isn't there is said to be missing, whatever its name."""
-        paths = [Path(p) for p in paths]
+        paths = [Path(os.path.abspath(p)) for p in paths]       # whole paths, so what is reported can be used from any folder
         self.given = set(paths)
         for p in paths:
             if not p.exists():
@@ -23316,14 +23325,20 @@ class HeadlessApp(App):
         super().refuse(path, why, tag, logline, kind)
         # A file that merely lies in a folder that was given and isn't a game (a .zip of manuals, say) is left out without that being a failure;
         # one that couldn't be read or unpacked is a failure wherever it was found, and so is anything given by name.
-        if kind == "refused" and (tag == "err" or path in self.given):
+        failure = kind == "refused" and (tag == "err" or path in self.given)
+        if failure:
             self.refused.append((path, why))
+            self.out.counts["refused"] += 1
+        self.out.tell("note" if kind == "added" else "refused", None, path=str(path), reason=why, failure=failure)
 
     def save_settings(self):
         pass
 
     def refresh_job(self, job):
-        pass
+        self.out.job_moved(job)
+
+    def job_ended(self, job):
+        self.out.job_ended(job)
 
     def drop_job(self, job):
         if job in self.jobs:
@@ -23364,7 +23379,7 @@ def smoke_test(outfile):
     try:
         root = None
         if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):      # an update installed from the command line of a machine without a display
-            app = HeadlessApp()
+            app = HeadlessApp(CliOutput())
         else:
             root = tk.Tk()
             root.withdraw()
@@ -23394,11 +23409,23 @@ examples:
   Game Format Converter Enhanced cli game.chd --to pbp --level 9 -o D:\\psp
   Game Format Converter Enhanced cli D:\\roms --to chd --exists overwrite --log convert.txt
   Game Format Converter Enhanced cli game.chd game2.iso --list
+  Game Format Converter Enhanced cli D:\\roms --to "*.iso=cso" --to "*.cue=chd" -o D:\\out
   Game Format Converter Enhanced cli --setup D:\\Downloads\\dolphin-2509-x64.7z    (Console setup: the keys, taken once)
 
 targets (--list shows which ones a given file can become):
 """ + "\n".join(f"  {k:<11}{v}" for k, v in TARGET_LABELS.items()) + """
   chd_d2, cue_d2, ...   one disc (here the 2nd) of a multi-disc PBP
+
+--json writes one object per line, each with an "event":
+  item      (--list) path, platform, type, size, files, default, targets [{id, label}]
+  refused   an input that can't be used: path, reason, failure (false: a stray file in a folder, or a repeat)
+  note      something to know about an input that is used: path, reason
+  start     path, target, index, total
+  progress  path, stage, percent
+  result    path, target, status (ok, skipped, failed, stopped), output, output_size, input_size, detail, reason
+  log       (with -v) level, text
+  error     message: the run could not go on
+  end       always last: exit_code, and how many were ok, skipped, failed, stopped and refused
 
 exit code: 0 = everything done or skipped, 1 = something failed or couldn't be used, 2 = wrong command line
 """
@@ -23425,16 +23452,131 @@ def attach_console():
             pass
 
 
+class CliOutput:
+    """What a command line run says: lines for a person, or with --json one JSON object per line for a program."""
+
+    def __init__(self, as_json=False, step=0):
+        self.json, self.step = as_json, step          # step: report progress every this many percent (0: never)
+        self.logf, self.verbose = None, False
+        self.todo, self.now, self.at, self.ended = [], None, None, []
+        self.counts = {"ok": 0, "skipped": 0, "failed": 0, "stopped": 0, "refused": 0}
+
+    def tell(self, event, text, **fields):
+        """One thing that happened: the line of text (None: not worth one), or the event and its fields."""
+        if self.json:
+            print(json.dumps({"event": event, **fields}), flush=True)      # plain ASCII, so no code page can spoil a file name
+        elif text is not None:
+            print(text, flush=True)
+        if self.logf and text is not None:
+            self.logf.write(text + "\n")
+
+    def fail(self, text):
+        self.tell("error", text, message=text)
+
+    def echo(self, text, tag):
+        """The program's own log lines (the window's log)."""
+        if self.logf:
+            self.logf.write(text + "\n")
+        if text.startswith(("Added ", "Click the Action")):
+            return                                      # window hints that mean nothing here
+        if self.json:
+            if self.verbose and text.strip() and tag != "label":
+                print(json.dumps({"event": "log", "level": tag, "text": text.strip()}), flush=True)
+        elif self.verbose and tag != "cmd" or tag in ("label", "warn", "err"):
+            print(text, flush=True)
+
+    def job_moved(self, job):
+        """An item's status changed while it is worked on."""
+        if job not in self.todo or job in self.ended or job.status == "Queued":
+            return
+        if job is not self.now:
+            self.now, self.at = job, None
+            self.tell("start", None, path=str(job.home), target=job.target, index=self.todo.index(job) + 1, total=len(self.todo))
+        m = re.fullmatch(r"(.+?) (\d+)%", job.status)
+        if m and self.step:
+            stage, pct = m.group(1), int(m.group(2))
+            if self.at != (stage, pct // self.step):
+                self.at = (stage, pct // self.step)
+                self.tell("progress", f"  {stage} {pct}%", path=str(job.home), stage=stage, percent=pct)
+
+    def job_ended(self, job):
+        if job in self.ended:
+            return
+        self.ended.append(job)
+        st = job.status
+        what = "ok" if st.startswith("Done") else "skipped" if st.startswith("Skipped") else "stopped" if st.startswith("Stopped") else "failed"
+        self.counts[what] += 1
+        made = job.out_path if what == "ok" else None
+        word = {"ok": "OK  ", "skipped": "SKIP"}.get(what, "FAIL")
+        self.tell("result", f"{word} {job.path.name}: " + (job.result if what == "ok" else st if what == "skipped" else f"{st} {job.result}".strip()),
+                  path=str(job.home), target=job.target, status=what, detail=job.result or st, reason=None if what == "ok" else plain_reason(job),
+                  output=str(made) if made else None, input_size=job.size, output_size=(job.out_size or None) if made else None)
+
+
+def cli_item(job):
+    """What --list says about one input, for --json."""
+    return dict(path=str(job.home), platform=job.platform, type=job.type_label(), size=job.size, about=job.reason,
+                files=[str(f) for f in job.src_files], missing=list(job.missing), warning=job.warn or None,
+                needs_keys=job.container in ("swnsp", "swxci") and sw_locked(job.nsps),
+                default=job.default_target(), targets=[{"id": k, "label": label} for k, label in job.available_targets()])
+
+
+def cli_targets(values):
+    """The --to options -> ([(file name pattern, target)], the target for everything else or None). Raises ValueError with what is wrong."""
+    rules, rest = [], None
+    for v in values or ():
+        pattern, eq, target = v.rpartition("=")
+        if target.partition("_d")[0] not in TARGET_LABELS:
+            raise ValueError(f"unknown target '{target}'. Choose one of: {', '.join(TARGET_LABELS)}")
+        if eq:
+            rules.append((pattern.lower().replace("[", "[[]"), target))      # only * and ? are special: names like 'Game [!].iso' are common
+        elif rest:
+            raise ValueError(f"--to was given twice for every file ({rest} and {target}). To treat some files differently use --to \"*.iso={target}\"")
+        else:
+            rest = target
+    return rules, rest
+
+
 def cli_main(argv):
     """chdm cli ...: the same conversions as the window, without the window."""
-    import argparse
     attach_console()
-    ap = argparse.ArgumentParser(prog="Game Format Converter Enhanced cli", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=CLI_EPILOG,
+    out = CliOutput("--json" in argv)
+    code = 1
+    try:
+        code = cli_run(argv, out)
+    except SystemExit as e:                              # argparse: --help, --version, or a wrong command line
+        code = e.code or 0
+        if not code:
+            return 0
+    finally:
+        if out.logf:
+            out.logf.close()
+            out.logf = None
+    out.tell("end", None, exit_code=code, **out.counts)
+    return code
+
+
+def cli_run(argv, out):
+    import argparse
+    from fnmatch import fnmatchcase
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            if not out.json:
+                super().error(message)
+            out.fail(message)
+            raise SystemExit(2)
+
+    ap = Parser(prog="Game Format Converter Enhanced cli", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=CLI_EPILOG,
                                  description=f"{APP_NAME} {APP_VER}: convert disc images from the command line. "
                                              "Takes files, folders and archives; what each one becomes is chosen with --to.")
     ap.add_argument("inputs", nargs="*", help="files, folders or archives")
-    ap.add_argument("--to", metavar="TARGET", help="what to make (see below); default: each file's usual action")
+    ap.add_argument("--to", metavar="TARGET", action="append", help="what to make (see below); default: each file's usual action. "
+                    "\"PATTERN=TARGET\" is for the files whose name fits only, and can be given several times: --to \"*.iso=cso\" --to \"*.cue=chd\"")
     ap.add_argument("--list", action="store_true", help="only show what each input can become")
+    ap.add_argument("--json", action="store_true", help="for scripts and agents: write one JSON object per line instead of text (see below)")
+    ap.add_argument("--progress", type=int, choices=range(101), metavar="N", help="say how far each file is every N percent (default: 10 with --json, "
+                    "otherwise not at all; 0 = not at all)")
     ap.add_argument("-o", "--output", metavar="DIR", help="output folder (default: next to each source file)")
     ap.add_argument("--flat", action="store_true", help="with -o: don't recreate the input folders' structure")
     ap.add_argument("--name", metavar="PATTERN", help="output file name, e.g. \"%%GAMEID%% - %%TITLE%%\" (%%FILENAME%% %%GAMEID%% "
@@ -23476,44 +23618,42 @@ def cli_main(argv):
     for arg in argv:
         flag = arg.split("=", 1)[0]
         if flag in gone:
-            print(f"{flag} was removed: {gone[flag]}.")
+            out.fail(f"{flag} was removed: {gone[flag]}.")
             return 2
     a = ap.parse_args(argv)
+    out.step = a.progress if a.progress is not None else 10 if a.json else 0
+    out.verbose = a.verbose
+    if a.log:
+        try:
+            out.logf = open(a.log, "a", encoding="utf-8")
+            out.logf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')}  {' '.join(argv)} =====\n")
+        except OSError as e:
+            out.fail(f"can't write the log file: {e}")
+            return 2
+    try:
+        rules, rest = cli_targets(a.to)
+    except ValueError as e:
+        out.fail(str(e))
+        return 2
     for src in a.keys_from or []:                          # keys from the user's own emulator: found, checked, kept; the emulator is never run
         try:
             t0 = time.time()
             found = harvest_and_save(src)
         except (UnpackError, OSError, subprocess.SubprocessError) as e:
-            print(f"Keys from {src}: {e}")
+            out.fail(f"Keys from {src}: {e}")
             return 1
         names = {**{k: v[1] for k, v in KEY_INFO.items()}, **{k: v[1] for k, v in RSA_KEY_INFO.items()}}
-        print(f"Keys from {src}: " + (", ".join(names[k] for k in sorted(found)) + f" (checked and kept, {time.time() - t0:.1f} s)" if found
-                                      else "no known keys were found in it"))
+        out.tell("keys", f"Keys from {src}: " + (", ".join(names[k] for k in sorted(found)) + f" (checked and kept, {time.time() - t0:.1f} s)" if found
+                                                 else "no known keys were found in it"), path=str(src), found=[names[k] for k in sorted(found)])
     if a.keys_from and not a.inputs:
         return 0
     if not a.inputs:
-        ap.print_usage()
-        print("nothing to do: give at least one file, folder or archive (or --help)")
+        if not a.json:
+            ap.print_usage()
+        out.fail("nothing to do: give at least one file, folder or archive (or --help)")
         return 2
-    if a.to and a.to.partition("_d")[0] not in TARGET_LABELS:
-        print(f"unknown target '{a.to}'. Choose one of: {', '.join(TARGET_LABELS)}")
-        return 2
-    logf = None
-    if a.log:
-        try:
-            logf = open(a.log, "a", encoding="utf-8")
-            logf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')}  {' '.join(argv)} =====\n")
-        except OSError as e:
-            print(f"can't write the log file: {e}")
-            return 2
-
-    def say(text):
-        print(text, flush=True)
-        if logf:
-            logf.write(text + "\n")
-
-    app = HeadlessApp()
-    code = 1
+    app = HeadlessApp(out)
+    app.echo = out.echo
     try:
         for k, d in DEFAULTS.items():                    # only the machine's own paths come from the saved settings
             if k in app.v and k not in ("base_pbp", "art_dir", "switch_keys", "switch_keys_from", "vita_licences"):
@@ -23521,7 +23661,7 @@ def cli_main(argv):
         v = app.v
         if a.output:
             v["out_mode"].set("custom")
-            v["out_dir"].set(a.output)
+            v["out_dir"].set(os.path.abspath(a.output))
             v["keep_structure"].set(not a.flat)
         if a.name:
             v["name_format"].set(a.name)
@@ -23540,10 +23680,10 @@ def cli_main(argv):
             try:
                 ks = parse_switch_keys(Path(a.switch_keys).read_bytes())
             except OSError as e:
-                print(f"Can't read {a.switch_keys}: {e}")
+                out.fail(f"Can't read {a.switch_keys}: {e}")
                 return 1
             if not ks:
-                print(f"{a.switch_keys} doesn't look like a prod.keys file")
+                out.fail(f"{a.switch_keys} doesn't look like a prod.keys file")
                 return 1
             v["switch_keys"].set(switch_keys_text(ks))
         if a.licences:
@@ -23577,43 +23717,36 @@ def cli_main(argv):
             global CHDMAN
             found = find_chdman(a.chdman)
             if not found:
-                say(f"chdman not found: {a.chdman}")
+                out.fail(f"chdman not found: {a.chdman}")
                 return 2
             CHDMAN = found
             app.chd_version, app.has_dvd = chdman_info()
 
-        def echo(text, tag):
-            if logf:
-                logf.write(text + "\n")
-            if text.startswith(("Added ", "Click the Action")):
-                return                                  # window hints that mean nothing here
-            if a.verbose and tag != "cmd" or tag in ("label", "warn", "err"):
-                print(text, flush=True)
-        app.echo = echo
         app.add_inputs(a.inputs)
         if not app.jobs:
-            say("no usable files found in the inputs")
+            out.fail("no usable files found in the inputs")
             return 1
         if a.list:
             for j in app.jobs:
-                say(f"{j.path}\n  {j.platform or '?'} · {j.type_label()} · {fmt_size(j.size)}")
-                for k, label in j.available_targets():
-                    say(f"    {k:<11}{label}" + ("   (default)" if k == j.default_target() else ""))
+                out.tell("item", f"{j.path}\n  {j.platform or '?'} · {j.type_label()} · {fmt_size(j.size)}" + "".join(
+                    f"\n    {k:<11}{label}" + ("   (default)" if k == j.default_target() else "") for k, label in j.available_targets()), **cli_item(j))
             return 1 if app.refused else 0
-        todo, bad = [], len(app.refused)
         for j in app.jobs:
             ok = [k for k, _ in j.available_targets()]
-            if a.to and a.to not in ok:
+            to = next((t for pattern, t in rules if fnmatchcase(j.home.name.lower(), pattern)), rest)
+            if to and to not in ok:
                 hint = ("; RVZ, WIA and WBFS from a Wii disc need the Wii key: take it once from your own Dolphin with --setup PATH"
-                        if j.platform == "Wii" and a.to in ("rvz", "wia", "wbfs") else "")
-                say(f"FAIL {j.path.name}: can't become '{a.to}' (it can become: {', '.join(ok) or 'nothing'}){hint}")
-                bad += 1
+                        if j.platform == "Wii" and to in ("rvz", "wia", "wbfs") else "")
+                why = f"can't become '{to}' (it can become: {', '.join(ok) or 'nothing'}){hint}"
+                out.tell("result", f"FAIL {j.path.name}: {why}", path=str(j.home), target=to, status="failed", detail=why, reason=why,
+                         output=None, input_size=j.size, output_size=None)
+                out.counts["failed"] += 1
                 continue
-            if a.to:
-                j.set_target(a.to)
-            todo.append(j)
-        if todo:
-            app.start(todo)
+            if to:
+                j.set_target(to)
+            out.todo.append(j)
+        if out.todo:
+            app.start(out.todo)
             try:
                 app.wait()
             except KeyboardInterrupt:
@@ -23622,19 +23755,13 @@ def cli_main(argv):
                 while app.running and time.time() < end:
                     app.pump()
                     time.sleep(0.02)
-                say("stopped")
+                out.fail("stopped")
                 return 130
-        for j in todo:
-            word = "OK  " if j.status.startswith("Done") else "SKIP" if j.status.startswith("Skipped") else "FAIL"
-            if word == "FAIL":
-                bad += 1
-            say(f"{word} {j.path.name}: " + (j.result if word == "OK  " else j.status if word == "SKIP" else f"{j.status} {j.result}".strip()))
-        code = 1 if bad else 0
+            for j in out.todo:                          # what never got to run (it needs a chdman that isn't there) has its reason too
+                out.job_ended(j)
+        return 1 if app.refused or out.counts["failed"] or out.counts["stopped"] else 0
     finally:
         app.drop_all_arcs()
-        if logf:
-            logf.close()
-    return code
 
 
 def main():
