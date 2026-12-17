@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -193,14 +194,37 @@ def check_setup(m, tmp):
 
 
 def check_swap_script(m, tmp):
-    for reopen in (True, False):
-        p = m.write_swap_script(tmp / "new.exe", tmp / "old.exe", reopen)
-        text = p.read_bytes().decode("utf-8")
-        p.unlink()
-        assert "move /y" in text and ('start "" "%OLD%"' in text) is reopen and ("pause" in text) is reopen, text
+    """The script that puts a new exe in place of the old one: in a folder with a difficult name, while the old one is still in use, and
+    when it never lets go."""
+    text = m.SWAP_BAT
+    assert "timeout" not in text and "pause" not in text, "timeout and pause need a keyboard, which the script doesn't have"
+    if os.name == "nt":
+        def swap(folder, hold, tries):
+            d = tmp / folder
+            d.mkdir()
+            new, old = d / "Program.new.exe", d / "Program.exe"
+            new.write_bytes(b"new")
+            old.write_bytes(b"old")
+            held = open(old, "rb")                                  # Windows doesn't replace an open file, as it doesn't a running exe
+            bat = m.write_swap_script(new, old, reopen=False, tries=tries)
+            m.spawn_swap(bat)
+            time.sleep(hold)
+            if tries > 5:
+                assert new.exists(), "the new exe was moved while the old one was in use"
+                held.close()
+            end = time.time() + 30
+            while bat.exists() and time.time() < end:
+                time.sleep(0.1)
+            assert not bat.exists(), "the script didn't finish, or left itself behind"
+            held.close()
+            return new.exists(), old.read_bytes(), d / m.log_path().name
+        left, got, log = swap("Παιχνίδια é 100% & (1)", 2, 40)
+        assert (left, got) == (False, b"new") and not log.exists(), (left, got)
+        left, got, log = swap("in use é", 0, 2)
+        assert (left, got) == (True, b"old") and "could not be put in place" in log.read_text("utf-8"), (left, got)
     out = cli("--report")
     assert m.APP_VER in out and "latest lines of the log" in out and str(Path.home()) not in out, out
-    print("ok  the exe's update script, with and without opening the window; --report")
+    print("ok  the exe's update script" + (" (swapped in a folder with a difficult name; a failure is logged)" if os.name == "nt" else "") + "; --report")
 
 
 def check_ps4_zar(m, tmp):

@@ -59,6 +59,7 @@ Everything in this section is by Xarishark and is not in the original project. *
 - Command line: **Options only the window had:** `--delete-source` (Recycle Bin or for good, only after a verified result), `--disc-type`, `--subfolder`, `--no-auto-cue`, `--priority` and `--psp-drop-update`.
 - Command line: **Console setup in full:** `--setup` also takes your own `prod.keys` and keeps it, `--keys` shows what is set up and what is missing, `--forget-keys` and `--setup-licences` do the rest. `--info` shows what is known about a file, and `--download` gets the base PBP or the game titles. `--setup` now ends with exit code 1 when it finds no keys.
 - Command line: **The program itself:** `--check-updates`, `--update app` or `chdman`, `--right-click-menu add`, `remove` or `status`, and `--report`.
+- **Updating the Windows exe works in any folder:** it failed without a word when the folder's name had letters like `é` or Greek ones. No console windows flash any more while the new version is put in place, and if that fails, the log says so and the earlier version is opened again. The update to this version is still installed by the version you have, so this counts from the one after.
 
 ## What's new in 2.1.1.2
 
@@ -288,7 +289,7 @@ chdm D:\roms --to "*.iso=cso" -o D:\out --json
 | `result` | one per file, as soon as it is finished | `path`, `target`, `status` (`ok`, `skipped`, `failed`, `stopped`), `output`, `output_size`, `input_size`, `detail`, `reason` (and `source_deleted`, with `--delete-source`) |
 | `info` | `--info` | the fields of `item`, and `text` |
 | `setup`, `console`, `download` | `--setup`, `--setup-licences` and `--forget-keys`; `--keys`; `--download` | `ok`, `message`; `console`, `name`, `ready`, `missing`, `about`; `name`, `folder` |
-| `update`, `updated` | `--check-updates`, `--update` | `name`, `current`, `latest`, `available`, `page`; `name`, `version`, `message` |
+| `update`, `updated` | `--check-updates`, `--update` | `name`, `current`, `latest`, `available`, `page`; `name`, `version`, `pending` (`true` for the Windows exe, which is put in place once the command has ended), `message` |
 | `menu`, `report` | `--right-click-menu`; `--report` | `on`; `text` |
 | `log` | with `-v` | `level`, `text` |
 | `error` | the run can't go on | `message` |
