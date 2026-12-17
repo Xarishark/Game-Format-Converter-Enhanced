@@ -330,14 +330,21 @@ def check_ps3_squashfs(m, tmp):
     print("ok  PS3 folder -> SquashFS -> folder, every file identical")
 
 
-def aes_library_loads():
-    """False on a Mac that ends any program loading the system's libcrypto, which the NCZ check needs. Tried in a process of its own."""
-    if sys.platform != "darwin":
-        return True
-    r = subprocess.run([sys.executable, "-c", "import ctypes, ctypes.util; ctypes.CDLL(ctypes.util.find_library('crypto'))"], capture_output=True, text=True)
-    if r.returncode:
-        print(f"     loading libcrypto: exit code {r.returncode} {r.stderr.strip()[-200:]}")
-    return r.returncode == 0
+def check_aes(m):
+    """AES with whatever this system has (Windows' bcrypt, macOS's CommonCrypto, Linux's OpenSSL): the same known answers everywhere."""
+    h = bytes.fromhex
+    key, iv = h("2b7e151628aed2a6abf7158809cf4f3c"), h("000102030405060708090a0b0c0d0e0f")                  # NIST SP 800-38A, F.1 and F.2
+    plain = h("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")
+    ecb = h("3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf")
+    cbc = h("7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2")
+    enc, dec, c = m.aes_ecb(key), m.aes_ecb(key, decrypt=True), m.AesCbc(key)
+    for _ in range(2):                                                # a second call must not depend on the first
+        assert enc(plain) == ecb and dec(ecb) == plain, "AES-ECB gives a wrong answer"
+        assert c.crypt(plain, iv) == cbc and c.crypt(cbc, iv, decrypt=True) == plain, "AES-CBC gives a wrong answer"
+    data = bytes(range(256)) * (3 * m.PS4_SECTOR // 256)
+    got = hashlib.sha256(m.ps4_xts(key, iv)(data, 5)).hexdigest()
+    assert got == "c1b35bd28fa7714f188db5e756a93c7c2e2649fe3f7932e3b840b9733a490b5d", f"AES-XTS gives a wrong answer: {got}"
+    print(f"ok  AES: ECB, CBC and XTS give the known answers ({c.kind})")
 
 
 def check_ncz_module(m, tmp):
@@ -451,10 +458,8 @@ def main():
         check_swap_script(m, tmp)
         check_ps4_zar(m, tmp)
         check_ps3_squashfs(m, tmp)
-        if aes_library_loads():
-            check_ncz_module(m, tmp)
-        else:
-            print("skip NCZ: macOS doesn't let a program load its AES library")
+        check_aes(m)
+        check_ncz_module(m, tmp)
         check_nsz(m, tmp)
     print("all checks passed")
 

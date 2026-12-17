@@ -2228,12 +2228,36 @@ def _bcrypt():
     return _BC
 
 
+_CC = None
+
+
+def _mac_aes(key, data, iv=None, decrypt=False):
+    """AES on a Mac with macOS's own CommonCrypto: CBC from iv, or ECB without one; no padding, data is whole 16-byte blocks. macOS ends a program
+    that loads its libcrypto, so the OpenSSL way can't be used there. Every call stands on its own, so threads can share a key."""
+    global _CC
+    if _CC is None:
+        try:
+            fn = ctypes.CDLL("/usr/lib/libSystem.B.dylib").CCCrypt
+        except (OSError, AttributeError):
+            raise UnpackError("macOS's own encryption code (CommonCrypto) wasn't found; Python's 'cryptography' package can be used instead") from None
+        U, Z, P = ctypes.c_uint32, ctypes.c_size_t, ctypes.c_char_p
+        fn.restype = ctypes.c_int32
+        fn.argtypes = [U, U, U, P, Z, P, P, Z, ctypes.c_void_p, Z, ctypes.POINTER(Z)]
+        _CC = fn
+    n = len(data)
+    out, got = ctypes.create_string_buffer(n), ctypes.c_size_t(0)
+    if _CC(1 if decrypt else 0, 0, 2 if iv is None else 0, bytes(key), len(key), None if iv is None else bytes(iv), bytes(data), n,      # 0: AES; 2: ECB
+           out, n, ctypes.byref(got)):
+        raise UnpackError("macOS's own encryption code (CommonCrypto) failed")
+    return out.raw[:got.value]
+
+
 _SSL = None
 
 
 def _libcrypto():
     """The system's OpenSSL (libcrypto) through ctypes, loaded once, with the few functions AES needs described to ctypes; None when there is none.
-    Linux and macOS have it; on Windows the other two ways (the 'cryptography' package, bcrypt) come first, so it is hardly ever needed there."""
+    For Linux: on a Mac loading it ends the program (see _mac_aes), and on Windows the other two ways (the 'cryptography' package, bcrypt) come first, so it is hardly ever needed there."""
     global _SSL
     if _SSL is None:
         import ctypes.util
@@ -2260,8 +2284,8 @@ def _libcrypto():
 
 class AesCbc:
     """AES-128 in CBC mode (no padding; the data is a whole number of 16-byte blocks), made with what this computer already has, in the same order as
-    aes_ecb: the 'cryptography' package if it is installed, then Windows' own crypto library (bcrypt), then the system's OpenSSL (Linux and macOS
-    always have one). Nothing is bundled. Every way gives the same bytes; each crypt() call starts afresh from the iv it is given, so one AesCbc can
+    aes_ecb: the 'cryptography' package if it is installed, then Windows' own crypto library (bcrypt), macOS's (CommonCrypto), or on Linux the
+    system's OpenSSL. Nothing is bundled. Every way gives the same bytes; each crypt() call starts afresh from the iv it is given, so one AesCbc can
     be used from several threads at once."""
 
     def __init__(self, key):
@@ -2286,6 +2310,9 @@ class AesCbc:
             dll.BCryptGenerateSymmetricKey(alg, ctypes.byref(self.key), None, 0, self.raw, 16, 0)
             self.kind = "bcrypt"
             return
+        if sys.platform == "darwin":
+            self.kind = "commoncrypto"
+            return
         if not _libcrypto():
             raise UnpackError("this computer has no AES library the program can use (on Linux install OpenSSL, or Python's 'cryptography' package)")
         self.kind = "openssl"
@@ -2304,6 +2331,8 @@ class AesCbc:
             if fn(self.key, bytes(data), n, None, ivb, 16, out, n, ctypes.byref(res), 0):
                 raise UnpackError("AES failed")
             return out.raw
+        if self.kind == "commoncrypto":
+            return _mac_aes(self.raw, data, iv, decrypt)
         lib = _libcrypto()
         ctx = lib.EVP_CIPHER_CTX_new()
         try:
@@ -7904,7 +7933,7 @@ PS4_ENTRY_NAMES = _ps4_entry_names()
 def ps4_xts(data_key, tweak_key):
     """-> dec(data, sector): AES-128-XTS decryption as a PS4 PFS image uses it (sectors of 0x1000 bytes, numbered from the image's start,
     the number little endian as the tweak); data is whole sectors, the first one numbered `sector`. Made with what this computer already
-    has: the 'cryptography' package, Windows' own bcrypt, or the system's OpenSSL; failing those, plain AES blocks (much slower)."""
+    has: the 'cryptography' package, Windows' own bcrypt, or on Linux the system's OpenSSL; failing those, and on a Mac, plain AES blocks (slower)."""
     S = PS4_SECTOR
     try:
         from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -7935,7 +7964,7 @@ def ps4_xts(data_key, tweak_key):
                 return dec_nt
         except (OSError, AttributeError):
             pass                                                    # Windows 8 and older have no XTS in bcrypt
-    else:
+    elif sys.platform != "darwin":                                  # (a Mac ends a program that loads its OpenSSL: see _mac_aes)
         from ctypes.util import find_library
         name = find_library("crypto")
         if name:
@@ -10287,7 +10316,7 @@ def parse_hex_key(data):
 
 def aes_ecb(key, decrypt=False):
     """-> a function that AES-128-ECB encrypts (or, with decrypt=True, decrypts) data (a multiple of 16 bytes, no padding), made with what this computer already has
-    (the 'cryptography' package if installed, Windows' own bcrypt, or the system's OpenSSL). Nothing is bundled."""
+    (the 'cryptography' package if installed, Windows' own bcrypt, macOS's CommonCrypto, or on Linux the system's OpenSSL). Nothing is bundled."""
     import ctypes
     try:
         from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -10310,6 +10339,8 @@ def aes_ecb(key, decrypt=False):
                 raise UnpackError("Windows' own encryption code (bcrypt) failed")
             return out.raw[:got.value]
         return enc_nt
+    if sys.platform == "darwin":
+        return lambda data: _mac_aes(key, data, decrypt=decrypt)
     import ctypes.util
     name = ctypes.util.find_library("crypto")
     if not name:
