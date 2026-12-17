@@ -192,7 +192,7 @@ How it was checked: CHD, CSO and ZSO were taken from ISO and back to ISO on made
 
 ## Download and use
 
-> **Beta:** the Windows on ARM and ARM64 Linux builds are built and pass their checks on GitHub's machines, and on macOS (from source) the program is only seen to start there. None of them has been tried on a real ARM PC, ARM Linux device or Mac yet. Please report what you find.
+> **Beta:** the Windows on ARM and ARM64 Linux builds are built and pass their checks on GitHub's machines, and GitHub's Macs convert a few small made-up files with the program run from source. None of them has been tried on a real ARM PC, ARM Linux device or Mac yet. Please report what you find.
 
 ### Windows
 
@@ -214,7 +214,7 @@ Windows 10/11, 64-bit (x64), or Windows 11 on ARM. Python is not needed. Setting
 
 I could only test Linux on Ubuntu 24.04 under WSL2. It has **not** been tried on a Steam Deck or ARM64 Linux hardware, or in a real Dolphin, GNOME Files or Thunar right-click menu. Treat it as experimental and please report what you find.
 
-**macOS (beta):** run it from the source zip like on Linux (`./chd-manager.sh`, with your own Python with Tk and chdman). It has never been run on a Mac; GitHub's automatic checks only see it start.
+**macOS (beta):** run it from the source zip like on Linux (`./chd-manager.sh`, with your own Python with Tk and chdman). GitHub's automatic checks convert a few small made-up files with it on a Mac, from the command line; nobody has tried the window or a real game there yet.
 
 ## Coming from CHD Manager?
 
