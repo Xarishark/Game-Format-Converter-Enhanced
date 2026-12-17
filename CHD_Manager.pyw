@@ -341,35 +341,90 @@ def ref_path(folder, name):
     return f
 
 
+SHEET_NAME = {".cue": r'(\s*FILE\s+)(?:"([^"]+)"|(\S+))(.*)', ".gdi": r'(\s*\d+\s+\d+\s+\d+\s+\d+\s+)(?:"([^"]+)"|(\S+))(.*)',
+              ".toc": r'(.*?(?:DATA)?FILE\s+)(?:"([^"]+)")()(.*)'}              # where the file names are in each kind of sheet
+
+
+def sheet_text(path):
+    """The text of a .cue/.gdi/.toc: UTF-8, or else the code page of this Windows, which older programs save a sheet in."""
+    raw = Path(path).read_bytes()
+    for enc in ("utf-8-sig", "mbcs" if os.name == "nt" else "cp1252"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            pass
+    else:
+        text = raw.decode("utf-8", "replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def renamed_sheet(path, new_name):
+    """The lines of a .cue/.gdi/.toc with each file name in it replaced by new_name(name)."""
+    ext = path.suffix.lower()
+    lines = sheet_text(path).splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(SHEET_NAME[ext], line, re.I) if i or ext != ".gdi" else None      # (a .gdi begins with the number of tracks)
+        name = m and (m.group(2) or m.group(3))
+        if name and new_name(name) != name:
+            lines[i] = f'{m.group(1)}"{new_name(name)}"{m.group(4)}'
+    return lines
+
+
 def case_fixed_sheet(path):
     """Linux: chdman wants the file names in a .cue/.gdi/.toc spelled exactly as they are on disk. When some differ only in
     upper/lower case, write a temporary copy with the real names and return it (the caller deletes it); None when nothing needs fixing."""
     path = Path(path)
-    pat = {".cue": r'(\s*FILE\s+)(?:"([^"]+)"|(\S+))(.*)', ".gdi": r'(\s*\d+\s+\d+\s+\d+\s+\d+\s+)(?:"([^"]+)"|(\S+))(.*)',
-           ".toc": r'(.*?(?:DATA)?FILE\s+)(?:"([^"]+)")()(.*)'}.get(path.suffix.lower())
-    if os.name == "nt" or not pat:
+    if os.name == "nt" or path.suffix.lower() not in SHEET_NAME:
         return None
-    try:
-        lines = path.read_text("utf-8", "replace").splitlines()
-    except OSError:
-        return None
-    changed = False
-    for i, line in enumerate(lines):
-        if path.suffix.lower() == ".gdi" and i == 0:
-            continue
-        m = re.match(pat, line, re.I)
-        if not m:
-            continue
-        name = m.group(2) or m.group(3)
+
+    def on_disk(name):
         real = ref_path(path.parent, name).name
-        if real != name and (path.parent / real).exists():
-            lines[i] = f'{m.group(1)}"{real}"{m.group(4)}'
-            changed = True
-    if not changed:
+        return real if (path.parent / real).exists() else name
+
+    try:
+        lines = renamed_sheet(path, on_disk)
+        if lines == sheet_text(path).splitlines():
+            return None
+    except OSError:
         return None
     out = path.with_name(f".{path.stem}.__chdm_case__{path.suffix}")
     out.write_text("\n".join(lines) + "\n", "utf-8")
     return out
+
+
+def iso_track_mode(size):
+    """The kind of track chdman's createcd takes an .iso of this size for, checked in its order; None when it would refuse it."""
+    return next((mode for sector, mode in ((2048, "MODE1/2048"), (2336, "MODE2/2336"), (2352, "MODE2/2352")) if size and size % sector == 0), None)
+
+
+def createcd_sheet(src, folder, windows=os.name == "nt"):
+    """chdman's createcd can't open every disc it is given: on Windows not one whose path has letters outside plain ASCII (é, Greek,
+    Japanese), and nowhere one whose sheet isn't plain UTF-8 when names in it have such letters, or that begins with a byte order mark.
+    For such a disc: a temporary sheet in folder that it can open, with a plain name and the full paths of the disc's files in it (those
+    it reads correctly). chdman has to run in that folder, and the caller deletes the sheet. None when the disc can be used as it is."""
+    src = Path(src)
+    ext = src.suffix.lower()
+    if ext in SHEET_NAME:
+        raw = src.read_bytes()
+        try:
+            readable = not raw.startswith(b"\xef\xbb\xbf") and raw.decode("utf-8") is not None
+        except UnicodeDecodeError:
+            readable = False
+        if readable and (not windows or str(src).isascii()):
+            return None
+        lines = renamed_sheet(src, lambda name: os.path.abspath(ref_path(src.parent, name)))
+    elif ext == ".iso" and windows and not str(src).isascii():
+        mode = iso_track_mode(src.stat().st_size)
+        if not mode:
+            raise UnpackError("this ISO's size isn't a whole number of disc sectors (2048, 2336 or 2352 bytes): it may be cut short")
+        ext, lines = ".cue", [f'FILE "{os.path.abspath(src)}" BINARY', f"  TRACK 01 {mode}", "    INDEX 01 00:00:00"]
+    else:
+        return None
+    fd, name = tempfile.mkstemp(prefix="chdm_", suffix=ext, dir=folder)
+    with open(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    return Path(name)
 
 
 def sheet_refs(files):
@@ -387,7 +442,7 @@ def sheet_refs(files):
 def parse_cue(p):
     refs = []
     try:
-        for line in p.read_text("utf-8", "replace").splitlines():
+        for line in sheet_text(p).splitlines():
             m = re.match(r'\s*FILE\s+(?:"([^"]+)"|(\S+))', line, re.I)
             if m:
                 refs.append(ref_path(p.parent, m.group(1) or m.group(2)))
@@ -399,7 +454,7 @@ def parse_cue(p):
 def parse_gdi(p):
     refs = []
     try:
-        for line in p.read_text("utf-8", "replace").splitlines()[1:]:
+        for line in sheet_text(p).splitlines()[1:]:
             m = re.match(r'\s*\d+\s+\d+\s+\d+\s+\d+\s+(?:"([^"]+)"|(\S+))', line)
             if m:
                 refs.append(ref_path(p.parent, m.group(1) or m.group(2)))
@@ -411,7 +466,7 @@ def parse_gdi(p):
 def parse_toc(p):
     refs = []
     try:
-        for line in p.read_text("utf-8", "replace").splitlines():
+        for line in sheet_text(p).splitlines():
             m = re.search(r'(?:DATA)?FILE\s+"([^"]+)"', line, re.I)
             if m:
                 refs.append(ref_path(p.parent, m.group(1)))
@@ -427,7 +482,7 @@ def cue_data_start(p):
     sizes = {"MODE1/2352": 2352, "MODE2/2352": 2352, "MODE1/2048": 2048, "MODE2/2336": 2336}
     cur_file, cur_type = None, None
     try:
-        for line in p.read_text("utf-8", "replace").splitlines():
+        for line in sheet_text(p).splitlines():
             t = line.strip()
             m = re.match(r'FILE\s+(?:"([^"]+)"|(\S+))', t, re.I)
             if m:
@@ -4540,7 +4595,7 @@ def parse_cue_tracks(p):
     """[(bin file, track type)] for each TRACK in a .cue"""
     out, cur = [], None
     try:
-        for line in p.read_text("utf-8", "replace").splitlines():
+        for line in sheet_text(p).splitlines():
             t = line.strip()
             m = re.match(r'FILE\s+(?:"([^"]+)"|(\S+))', t, re.I)
             if m:
@@ -19694,7 +19749,7 @@ class App:
                     + self.common_args(o, "DVD" if iso else "CD")
                 job.out_path = out
                 self.post("log", "$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd), "cmd")
-                rc = self.run_proc(cmd, job, "Compressing")
+                rc = self.run_create(cmd, job, "Compressing")
                 if self.stop_flag or rc != 0:
                     job.status = "Stopped" if self.stop_flag else f"Failed (code {rc})"
                     if out.exists():
@@ -19780,7 +19835,7 @@ class App:
             job.out_path = out
             self.post("log", f"\n{job.path.name}  [{typ}{' ' + job.platform if job.platform else ''}]", "info")
             self.post("log", "$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd), "cmd")
-            rc = self.run_proc(cmd, job, "Compressing")
+            rc = self.run_create(cmd, job, "Compressing")
         finally:
             if tmp_psp is not None:
                 shutil.rmtree(tmp_psp, ignore_errors=True)
@@ -20079,7 +20134,7 @@ class App:
         cmd = [CHDMAN, "createdvd" if typ == "DVD" and self.has_dvd else "createcd", "-i", str(src), "-o", str(tchd), "-c", "none"]
         self.post("log", "$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd), "cmd")
         try:
-            rc = self.run_proc(cmd, job, "Preparing")
+            rc = self.run_create(cmd, job, "Preparing")
         finally:
             if temp_cue:
                 temp_cue.unlink(missing_ok=True)
@@ -22262,7 +22317,7 @@ class App:
                 dst = out_cue.with_name(names[f.name.lower()])
                 part_files.append(dst)
                 changed += repair_bin(f, dst, prog("Rebuilding"), lambda: self.stop_flag)
-            text = cue.read_text("utf-8", "replace")
+            text = sheet_text(cue)
             text = re.sub(r'(FILE\s+)(?:"([^"]+)"|(\S+))', lambda mt: mt.group(1) + '"' + names.get(Path(mt.group(2) or mt.group(3)).name.lower(), "x.bin") + '"', text, flags=re.I)
             out_cue.write_text(text, "utf-8")
             made = out_cue
@@ -22618,14 +22673,37 @@ class App:
         job.status = "Done"
         self.post("log", f"OK  {out.name}  ({fmt_size(job.size)} → {fmt_size(job.out_size)})", "ok")
 
-    def run_proc(self, cmd, job, label, capture=None):
+    def run_create(self, cmd, job, label):
+        """run_proc for [chdman, createcd or createdvd, "-i", disc, "-o", CHD, ...]: a disc createcd can't open by its name goes
+        through a temporary sheet next to the CHD."""
+        sheet = None
+        try:
+            if cmd[1] == "createcd":
+                sheet = createcd_sheet(cmd[3], Path(cmd[5]).parent)
+            if not sheet:
+                return self.run_proc(cmd, job, label)
+            self.post("log", "chdman can't open this disc by its name or sheet (letters outside plain ASCII): using a temporary sheet.", "info")
+            return self.run_proc([os.path.abspath(cmd[0]), "createcd", "-i", sheet.name, "-o", os.path.abspath(cmd[5])] + cmd[6:], job, label,
+                                 cwd=str(sheet.parent))
+        except (UnpackError, OSError) as e:
+            job.result = str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+            return 1
+        finally:
+            if sheet:
+                try:
+                    sheet.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def run_proc(self, cmd, job, label, capture=None, cwd=None):
         low = bool(getattr(self, "cur_opts", {}).get("low_priority"))
         if os.name == "nt":
             extra = dict(creationflags=CREATE_NO_WINDOW | (0x00004000 if low else 0))          # BELOW_NORMAL
         else:
             extra = dict(preexec_fn=(lambda: os.nice(10)) if low else None)
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                     bufsize=0, **extra)
+                                     bufsize=0, cwd=cwd, **extra)
         buf, last = b"", -1
         self.last_msg = self.reason_msg = ""
         while True:
