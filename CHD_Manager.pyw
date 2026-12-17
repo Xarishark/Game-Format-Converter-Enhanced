@@ -17479,6 +17479,38 @@ class App:
             _Tip(lab, lambda u=link: f"Opens {u} in your browser. This program never downloads anything itself.")
         return made
 
+    def setup_state(self, row, src):
+        """How far one console of Console setup is -> ('ready', 'partly' or 'needs', [what to say about it]). src: key_sources()."""
+        cid, ready = row["id"], console_ready(row["id"])
+        lines, state = [], "ready" if ready else "needs"
+        if row["pick"] == "keys_file":
+            k = SWITCH_KEYS[0] or {}
+            if ready:
+                lines.append(f"Keys from {self.v['switch_keys_from'].get() or 'your prod.keys'}, for games up to firmware {sw_fw(sw_level(k))}.")
+            elif k:
+                state = "partly"
+                lines.append("These keys have no header_key line, so they can't be used. Choose a complete prod.keys file.")
+            else:
+                lines.append(f"For {row['what']}. Choose {row['source']}.")
+        elif ready:
+            first = next((src[k] for k in CONSOLE_KEYS.get(cid, ()) if k in src), None)
+            lines.append(f"Keys from {first[0] or 'your emulator'}" + (f", added {first[1]}" if first[1] else "") + "." if first
+                         else f"Key from the keys folder ({KEYS_DIR}).")
+            if cid == "wii":
+                lines.append("Korean key found too." if WII_KEYS[1] else "No Korean key (only Korean Wii discs need it).")
+        else:
+            lines.append(f"For {row['what']}. Choose {row['source']}.")
+            if any(k in src for k in CONSOLE_KEYS.get(cid, ())):
+                state = "partly"
+                lines.append("Still missing: " + ", ".join(keys_missing(cid)) + ".")
+        if row.get("note") and (row.get("note_always") or not ready):
+            lines.append(row["note"])
+        if row.get("also") and ready:                     # keys for more conversions, which may come from another emulator
+            lines.append(row["also"][2] if all(stored_key(k) for k in row["also"][0]) else row["also"][1])
+        if row.get("list"):
+            lines.append(row["list"]["describe"](self.v[row["list"]["setting"]].get().strip()))
+        return state, lines
+
     def render_setup_rows(self):
         """(Re)draw the cards of the Console setup window from what is set up now: one per entry of SETUP_ROWS, then the formats that need nothing."""
         box = getattr(self, "_setup_rows", None)
@@ -17491,39 +17523,15 @@ class App:
             c.destroy()
         src, busy, btns = key_sources(), bool(getattr(self, "_setup_job", None)), []
         for i, row in enumerate(SETUP_ROWS):
-            cid, ready = row["id"], console_ready(row["id"])
-            lines, state = [], "ready" if ready else "needs"
-            if row["pick"] == "keys_file":
-                k = SWITCH_KEYS[0] or {}
-                if ready:
-                    lines.append(f"Keys from {self.v['switch_keys_from'].get() or 'your prod.keys'}, for games up to firmware {sw_fw(sw_level(k))}.")
-                elif k:
-                    state = "partly"
-                    lines.append("These keys have no header_key line, so they can't be used. Choose a complete prod.keys file.")
-                else:
-                    lines.append(f"For {row['what']}. Choose {row['source']}.")
-            elif ready:
-                first = next((src[k] for k in CONSOLE_KEYS.get(cid, ()) if k in src), None)
-                lines.append(f"Keys from {first[0] or 'your emulator'}" + (f", added {first[1]}" if first[1] else "") + "." if first
-                             else f"Key from the keys folder ({KEYS_DIR}).")
-                if cid == "wii":
-                    lines.append("Korean key found too." if WII_KEYS[1] else "No Korean key (only Korean Wii discs need it).")
-            else:
-                lines.append(f"For {row['what']}. Choose {row['source']}.")
-                if any(k in src for k in CONSOLE_KEYS.get(cid, ())):
-                    state = "partly"
-                    lines.append("Still missing: " + ", ".join(keys_missing(cid)) + ".")
-            if row.get("note") and (row.get("note_always") or not ready):
-                lines.append(row["note"])
-            if row.get("also") and ready:                     # keys for more conversions, which may come from another emulator
-                lines.append(row["also"][2] if all(stored_key(k) for k in row["also"][0]) else row["also"][1])
+            cid = row["id"]
+            state, lines = self.setup_state(row, src)
+            ready = state == "ready"
             pick = (lambda b, c=cid: self.setup_switch_file()) if row["pick"] == "keys_file" else (lambda b, c=cid: self.setup_pick_menu(c, b))
             if ready:
                 buttons = [("Change…", pick, False), ("Remove", lambda b, c=cid: self.setup_remove(c), False)]
             else:
                 buttons = [("Set up…", pick, True)]
             if row.get("list"):
-                lines.append(row["list"]["describe"](self.v[row["list"]["setting"]].get().strip()))
                 buttons.append((row["list"]["button"], lambda b, c=cid: self.setup_list_menu(c, b), False))
             btns += self.setup_card(i, row["name"], state, lines, buttons, None if ready else row["url"] or None, cid)
         self.setup_card(len(SETUP_ROWS), "Everything else", "none", ["No setup is needed for " + SETUP_NONE])
@@ -22648,17 +22656,21 @@ class App:
         if not sel:
             return
         job = sel[0]
-        if job.path.suffix.lower() == ".chd":
-            def work():
-                rc, text = run_capture([CHDMAN, "info", "-v", "-i", str(job.path)])
-                self.post("info", job.path.name, text)
-            threading.Thread(target=work, daemon=True).start()
+        if job.path.suffix.lower() == ".chd":             # chdman reads it: not in the window's own thread
+            threading.Thread(target=lambda: self.post("info", job.path.name, self.info_text(job)), daemon=True).start()
         else:
-            lines = [f"File:       {job.path}", f"Platform:   {job.platform or 'unknown'}",
-                     f"Disc type:  {job.type}{'  (forced)' if job.override != 'Auto' else '  (auto)'}",
-                     f"Why:        {job.reason}", f"Total size: {fmt_size(job.size)}", "", "Files:"]
-            lines += [f"  {'(MISSING) ' if not f.exists() else ''}{f}" for f in job.src_files]
-            self.show_info(job.path.name, "\n".join(lines))
+            self.show_info(job.path.name, self.info_text(job))
+
+    @staticmethod
+    def info_text(job):
+        """What is known about an item: for a CHD what chdman says about it."""
+        if job.path.suffix.lower() == ".chd":
+            return run_capture([CHDMAN, "info", "-v", "-i", str(job.path)])[1] if CHDMAN else "chdman wasn't found, and only it can read what a CHD holds."
+        lines = [f"File:       {job.path}", f"Platform:   {job.platform or 'unknown'}",
+                 f"Disc type:  {job.type}{'  (forced)' if job.override != 'Auto' else '  (auto)'}",
+                 f"Why:        {job.reason}", f"Total size: {fmt_size(job.size)}", "", "Files:"]
+        lines += [f"  {'(MISSING) ' if not f.exists() else ''}{f}" for f in job.src_files]
+        return "\n".join(lines)
 
     def show_info(self, title, text):
         win = tk.Toplevel(self.root)
@@ -23298,6 +23310,8 @@ class HeadlessApp(App):
         self.out = out                  # a CliOutput
         for name in self.WIDGETS:
             setattr(self, name, _NoWidget())
+        self.keep = False               # True while a Console setup step runs: what it sets is saved
+        self.said = ("", "")
         self.refused = []               # [(path, why)]: what was given and can't be used, so a run that leaves something out never looks like a success
         self.given = set()              # the inputs as they were given
         old_folders = self.load_state(silent=True)
@@ -23331,8 +23345,24 @@ class HeadlessApp(App):
             self.out.counts["refused"] += 1
         self.out.tell("note" if kind == "added" else "refused", None, path=str(path), reason=why, failure=failure)
 
+    def setup_say(self, text, tone="info"):
+        """What Console setup's own steps report. self.said: the last of it, so the command line knows how it went."""
+        self.said = (text, tone)
+        file_log(text, tone)
+
+    KEPT = ("switch_keys", "switch_keys_from", "vita_licences")
+
     def save_settings(self):
-        pass
+        """Only what Console setup keeps in the settings is ever saved from here; the window's other settings stay as they are. (App's own
+        setup steps call this; conversions don't change these.)"""
+        if not self.keep:
+            return
+        try:
+            d = json.loads(SETTINGS_FILE.read_text("utf-8"))
+        except (OSError, ValueError):
+            d = {}
+        d.update({k: self.v[k].get() for k in self.KEPT})
+        SETTINGS_FILE.write_text(json.dumps(d, indent=2), "utf-8")
 
     def refresh_job(self, job):
         self.out.job_moved(job)
@@ -23424,6 +23454,10 @@ targets (--list shows which ones a given file can become):
   progress  path, stage, percent
   result    path, target, status (ok, skipped, failed, stopped), output, output_size, input_size, detail, reason
             (and source_deleted, with --delete-source)
+  info      (--info) what item has, and text
+  setup     (--setup, --setup-licences, --forget-keys) ok, message
+  console   (--keys) console, name, ready, missing, about
+  download  (--download) name, folder
   log       (with -v) level, text
   error     message: the run could not go on
   end       always last: exit_code, and how many were ok, skipped, failed, stopped and refused
@@ -23453,6 +23487,9 @@ def attach_console():
             pass
 
 
+CLI_DOWNLOADS = {"base-pbp": ("BASE.PBP and DATA.PSP", download_base_pbp), "game-titles": ("gameInfo.db", download_gamedb)}
+
+
 class CliOutput:
     """What a command line run says: lines for a person, or with --json one JSON object per line for a program."""
 
@@ -23462,7 +23499,7 @@ class CliOutput:
         self.todo, self.now, self.at, self.ended = [], None, None, []
         self.counts = {"ok": 0, "skipped": 0, "failed": 0, "stopped": 0, "refused": 0}
 
-    def tell(self, event, text, **fields):
+    def tell(self, event, text, /, **fields):
         """One thing that happened: the line of text (None: not worth one), or the event and its fields."""
         if self.json:
             print(json.dumps({"event": event, **fields}), flush=True)      # plain ASCII, so no code page can spoil a file name
@@ -23523,7 +23560,7 @@ def cli_item(job):
     return dict(path=str(job.home), platform=job.platform, type=job.type_label().rstrip("*"), size=job.size, about=job.reason,
                 files=[str(f) for f in job.src_files], missing=list(job.missing), warning=job.warn or None,
                 needs_keys=job.container in ("swnsp", "swxci") and sw_locked(job.nsps),
-                default=job.default_target(), targets=[{"id": k, "label": label} for k, label in job.available_targets()])
+                default=job.default_target(), targets=[{"id": k, "label": job_target_label(job, k)} for k, _ in job.available_targets()])
 
 
 def cli_targets(values):
@@ -23542,6 +23579,52 @@ def cli_targets(values):
     return rules, rest
 
 
+def cli_setup(app, a, out):
+    """Console setup and the optional downloads, from the command line -> whether all of it worked. It stops at the first thing that didn't."""
+    app.keep = True
+    for cid in a.forget_keys or ():
+        app.setup_remove(cid)
+        out.tell("setup", app.said[0], console=cid, ok=app.said[1] != "warn", message=app.said[0])
+    for src in a.keys_from or ():
+        if find_prod_keys(src, quick=True) or (Path(src).suffix.lower() in (".keys", ".txt") and find_prod_keys(src)):
+            app.setup_switch_file(src)
+        else:                                            # keys from the user's own emulator: found, checked, kept; the emulator is never run
+            looked = []
+            try:
+                found = harvest_and_save(src, log=lambda s: looked.append(s.split(":", 1)[0]))
+            except (UnpackError, OSError, subprocess.SubprocessError) as e:
+                app.said = (f"{Path(src).name or src}: {e}", "err")
+            else:
+                app.said = harvest_report(found, src, looked)
+        text, tone = app.said
+        out.tell("setup", text, path=os.path.abspath(src), ok=tone == "ok", message=text)
+        if tone != "ok":
+            return False
+    if a.setup_licences:
+        app.setup_set_list("vita", "" if a.setup_licences.lower() == "none" else a.setup_licences)
+        text, tone = app.said
+        out.tell("setup", text, console="vita", ok=tone != "warn", message=text)
+        if tone == "warn":
+            return False
+    app.keep = False
+    for name in a.download or ():
+        files, fetch = CLI_DOWNLOADS[name]
+        try:
+            fetch(HERE)
+        except Exception as e:  # noqa: BLE001  (no connection, a checksum that doesn't match, a folder that can't be written)
+            out.fail(f"Could not get {files}: {e}")
+            return False
+        out.tell("download", f"Saved {files} next to the program ({HERE}).", name=name, folder=str(HERE))
+    if a.keys:
+        src = key_sources()
+        for row in SETUP_ROWS:
+            state, lines = app.setup_state(row, src)
+            word = {"ready": "ready", "partly": "incomplete", "needs": "not set up"}[state]
+            out.tell("console", f"{row['id']:<8}{row['name']}: {word}\n          " + "\n          ".join(lines),
+                     console=row["id"], name=row["name"], ready=state == "ready", missing=keys_missing(row["id"]), about=" ".join(lines))
+    return True
+
+
 def cli_main(argv):
     """chdm cli ...: the same conversions as the window, without the window."""
     attach_console()
@@ -23553,6 +23636,9 @@ def cli_main(argv):
         code = e.code or 0
         if not code:
             return 0
+    except Exception as e:  # noqa: BLE001  (a fault in the program: said in one line, and kept whole in the log for a report)
+        file_log(traceback.format_exc(), "err")
+        out.fail(f"Something went wrong in the program itself ({type(e).__name__}: {e}). The details are in {log_path()}")
     finally:
         if out.logf:
             out.logf.close()
@@ -23579,6 +23665,7 @@ def cli_run(argv, out):
     ap.add_argument("--to", metavar="TARGET", action="append", help="what to make (see below); default: each file's usual action. "
                     "\"PATTERN=TARGET\" is for the files whose name fits only, and can be given several times: --to \"*.iso=cso\" --to \"*.cue=chd\"")
     ap.add_argument("--list", action="store_true", help="only show what each input can become")
+    ap.add_argument("--info", action="store_true", help="show what is known about each input (for a CHD, all that chdman says about it)")
     ap.add_argument("--json", action="store_true", help="for scripts and agents: write one JSON object per line instead of text (see below)")
     ap.add_argument("--progress", type=int, choices=range(101), metavar="N", help="say how far each file is every N percent (default: 10 with --json, "
                     "otherwise not at all; 0 = not at all)")
@@ -23608,7 +23695,14 @@ def cli_run(argv, out):
     ap.add_argument("--setup", "--keys-from", dest="keys_from", metavar="PATH", action="append",
                     help="Console setup: take the keys from your own emulator release (Dolphin, RPCS3, Vita3K, PPSSPP, shadPS4 0.7.0 or older; its folder, "
                          "program file, .zip, .7z, AppImage or .dmg, or on Linux a Flatpak's app id such as net.rpcs3.RPCS3) and keep them in the "
-                         "keys folder; nothing is run (can be given more than once)")
+                         "keys folder; nothing is run. Your own prod.keys (or the folder or .zip it is in) sets up the Switch, for every later run "
+                         "and for the window (can be given more than once)")
+    ap.add_argument("--setup-licences", metavar="PATH", help="Console setup: keep using this PS Vita licence list (see --licences); \"none\" to stop")
+    ap.add_argument("--keys", action="store_true", help="show which consoles are set up, and what the others need (never the keys themselves)")
+    ap.add_argument("--forget-keys", action="append", choices=[r["id"] for r in SETUP_ROWS], help="Console setup: forget one console's keys (can be given more than once)")
+    ap.add_argument("--download", action="append", choices=tuple(CLI_DOWNLOADS), help="get an optional extra from its public GitHub project, checked against a fixed "
+                    "checksum, and keep it next to the program: base-pbp (a loader, so the PBPs you make run on a real PSP or Vita) or game-titles "
+                    "(PlayStation titles, for --name)")
     ap.add_argument("--rvz-method", choices=("zstd", "lzma", "lzma2", "bzip2", "none"), help="RVZ/WIA compression (default zstd)")
     ap.add_argument("--rvz-level", type=int, choices=range(1, 10), metavar="1-9", help="RVZ/WIA compression level (default 5)")
     ap.add_argument("--rvz-block", type=int, metavar="KIB", help="RVZ block size in KiB, 32 to 2048 (default 128)")
@@ -23653,24 +23747,18 @@ def cli_run(argv, out):
     except ValueError as e:
         out.fail(str(e))
         return 2
-    for src in a.keys_from or []:                          # keys from the user's own emulator: found, checked, kept; the emulator is never run
-        try:
-            t0 = time.time()
-            found = harvest_and_save(src)
-        except (UnpackError, OSError, subprocess.SubprocessError) as e:
-            out.fail(f"Keys from {src}: {e}")
-            return 1
-        names = {**{k: v[1] for k, v in KEY_INFO.items()}, **{k: v[1] for k, v in RSA_KEY_INFO.items()}}
-        out.tell("keys", f"Keys from {src}: " + (", ".join(names[k] for k in sorted(found)) + f" (checked and kept, {time.time() - t0:.1f} s)" if found
-                                                 else "no known keys were found in it"), path=str(src), found=[names[k] for k in sorted(found)])
-    if a.keys_from and not a.inputs:
-        return 0
-    if not a.inputs:
+    extras = bool(a.keys_from or a.setup_licences or a.forget_keys or a.download or a.keys)
+    if not a.inputs and not extras:
         if not a.json:
             ap.print_usage()
         out.fail("nothing to do: give at least one file, folder or archive (or --help)")
         return 2
     app = HeadlessApp(out)
+    if extras:                                           # these come first, so a conversion in the same command can use what they set up
+        if not cli_setup(app, a, out):
+            return 1
+        if not a.inputs:
+            return 0
     app.echo = out.echo
     try:
         for k, d in DEFAULTS.items():                    # only the machine's own paths come from the saved settings
@@ -23754,10 +23842,15 @@ def cli_run(argv, out):
         for j in app.jobs:
             if a.disc_type != "auto" and j.kind == "convert":
                 j.override = a.disc_type.upper()
+        if a.info:
+            for j in app.jobs:
+                text = app.info_text(j).strip()
+                out.tell("info", f"{j.path}\n{text}\n", text=text, **cli_item(j))
+            return 1 if app.refused else 0
         if a.list:
             for j in app.jobs:
                 out.tell("item", f"{j.path}\n  {j.platform or '?'} · {j.type_label()} · {fmt_size(j.size)}" + "".join(
-                    f"\n    {k:<11}{label}" + ("   (default)" if k == j.default_target() else "") for k, label in j.available_targets()), **cli_item(j))
+                    f"\n    {k:<11}{job_target_label(j, k)}" + ("   (default)" if k == j.default_target() else "") for k, _ in j.available_targets()), **cli_item(j))
             return 1 if app.refused else 0
         for j in app.jobs:
             ok = [k for k, _ in j.available_targets()]

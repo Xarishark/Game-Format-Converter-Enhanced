@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -37,9 +38,9 @@ def block_tkinter(tmp):
     NO_TK.append(str(d))
 
 
-def cli(*args, timeout=180, code=0):
+def cli(*args, timeout=180, code=0, program=PROGRAM):
     """Runs the command line without tkinter and without a display -> what it wrote. code: the exit code it has to end with."""
-    cmd = [sys.executable, "-X", "faulthandler", str(PROGRAM), "cli", *map(str, args)]
+    cmd = [sys.executable, "-X", "faulthandler", str(program), "cli", *map(str, args)]
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
     env["PYTHONPATH"] = os.pathsep.join(NO_TK + [p for p in (os.environ.get("PYTHONPATH"),) if p])
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env)
@@ -121,9 +122,9 @@ def make_rom(path, size=1 << 20):
     return path
 
 
-def events(*args, code=0):
+def events(*args, code=0, program=PROGRAM):
     """Runs the command line with --json -> its events; every line has to be one, and the last has to tell the exit code."""
-    evs = [json.loads(line) for line in cli(*args, "--json", code=code).splitlines()]
+    evs = [json.loads(line) for line in cli(*args, "--json", code=code, program=program).splitlines()]
     assert evs[-1]["event"] == "end" and evs[-1]["exit_code"] == code, evs[-1]
     return evs
 
@@ -162,6 +163,33 @@ def check_source_deletion(tmp):
     for args, want in (((), "CD"), (("--disc-type", "dvd"), "DVD")):
         assert events(iso, "--list", *args)[0]["type"] == want, f"{args} isn't {want}"
     print("ok  --delete-source only after a verified result; --disc-type")
+
+
+def check_setup(m, tmp):
+    """Console setup from the command line, on a copy of the program, so the settings and keys beside this one aren't touched. The keys are made up."""
+    d = tmp / "setup"
+    d.mkdir()
+    shutil.copy(PROGRAM, d / PROGRAM.name)
+    (d / m.SETTINGS_FILE.name).write_text(json.dumps({"theme": "light", "out_dir": "kept"}), "utf-8")
+
+    def state(cid, *args):
+        return next(e for e in events(*args, "--keys", program=d / PROGRAM.name) if e["event"] == "console" and e["console"] == cid)
+    assert not state("switch")["ready"] and {"wii", "ps3", "vita", "switch"} <= {r["id"] for r in m.SETUP_ROWS}
+    made_up = os.urandom(32).hex()
+    keys = d / "dump" / "prod.keys"
+    keys.parent.mkdir()
+    keys.write_text(f"header_key = {made_up}\nmaster_key_00 = {os.urandom(16).hex()}\n", "utf-8")
+    assert state("switch", "--setup", keys.parent)["ready"] and state("switch")["ready"], "the Switch keys weren't kept for the next run"
+    saved = json.loads((d / m.SETTINGS_FILE.name).read_text("utf-8"))
+    assert saved["theme"] == "light" and saved["out_dir"] == "kept", "setting up keys changed other settings"
+    assert made_up not in cli("--keys", program=d / PROGRAM.name).lower(), "--keys must never show a key"
+    assert not state("switch", "--forget-keys", "switch")["ready"] and not state("switch")["ready"], "the Switch keys weren't forgotten"
+    (d / "empty").mkdir()
+    ev = events("--setup", d / "empty", program=d / PROGRAM.name, code=1)
+    assert ev[0]["event"] == "setup" and not ev[0]["ok"], ev
+    info = events(make_rom(d / "a.z64"), "--info", program=d / PROGRAM.name)[0]
+    assert info["event"] == "info" and "a.z64" in info["text"] and info["platform"] == "N64", info
+    print("ok  --setup with a prod.keys is kept and forgotten again, other settings stay; --keys; --info")
 
 
 def check_ps4_zar(m, tmp):
@@ -340,6 +368,7 @@ def main():
             check_refused_inputs(tmp)
             check_json(tmp)
             check_source_deletion(tmp)
+            check_setup(m, tmp)
             check_ps4_zar(m, tmp)
             check_ps3_squashfs(m, tmp)
             check_ncz_module(m, tmp)                  # uses the computer's AES library; macOS's is not one a program may load, so not with --no-conversions
