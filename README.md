@@ -56,6 +56,7 @@ Everything in this section is by Xarishark and is not in the original project. *
 - **The command line needs no display any more,** and no tkinter: it runs over SSH, on a server, in a container, and on systems whose Python has no tkinter (Bazzite, SteamOS). The conversions are the same ones; only the hidden window they used to run in is gone.
 - Command line: **An input that can't be used now ends the run with exit code 1:** one that is missing, unreadable, an archive that can't be unpacked, or a kind of file the program doesn't convert. Such a file used to be left out with exit code 0 when another input was fine. The others are still converted, and a stray file inside a folder you give (a text file, a `.zip` of manuals) is still just left out.
 - Command line: **For scripts and agents:** `--json` writes one JSON object per line (what each file can become, progress, each result with its output file, what was refused and why, and the exit code at the end). `--progress N` reports every N percent, and `--to "*.iso=cso"` sets the target for the files whose name fits, so one run can make several formats. Each result is now told as soon as it is ready instead of at the end.
+- Command line: **Options only the window had:** `--delete-source` (Recycle Bin or for good, only after a verified result), `--disc-type`, `--subfolder`, `--no-auto-cue`, `--priority` and `--psp-drop-update`.
 
 ## What's new in 2.1.1.2
 
@@ -254,6 +255,17 @@ It needs no display and no tkinter, so it also runs over SSH or on a server. `--
 
 `--to` can be given several times with a file name pattern (`--to "*.iso=cso"`); a plain `--to chd` is for every file no pattern fits. `--progress 10` says how far each file is every 10 percent.
 
+Settings the window has too:
+
+| Option | What it does |
+|---|---|
+| `--delete-source recycle` or `permanent` | Once a result has been verified, sends its source files to the Recycle Bin (the desktop's trash) or deletes them for good. It can't be combined with `--no-verify`, and some formats (CSO, RVZ, PBP and others) always keep their source; each result says which it was |
+| `--disc-type cd` or `dvd` | Making a CHD: what kind of disc it is, when the program gets it wrong |
+| `--subfolder` | Always puts a converted disc in a folder of its own |
+| `--no-auto-cue` | Doesn't make up a CUE for a `.bin` that has none |
+| `--priority low` or `normal` | How chdman shares the computer (by default it is low on a modest one) |
+| `--psp-drop-update` | Leaves the firmware update out of a PSP CHD, CSO or ZSO |
+
 ### For scripts and agents
 
 `--json` writes one JSON object per line instead of text, each with an `event`. File paths are always whole paths, and everything is plain ASCII (other letters are escaped), whatever the console's code page. Nothing ever asks a question.
@@ -269,7 +281,7 @@ chdm D:\roms --to "*.iso=cso" -o D:\out --json
 | `refused` | an input isn't used | `path`, `reason`, `failure` (`false` for a stray file in a folder or a repeat: it doesn't change the exit code) |
 | `note` | an input is used, but there is something to know | `path`, `reason` |
 | `start`, `progress` | while converting (`--progress N`, every 10 percent unless you say otherwise) | `path`, `target`, `index`, `total`; `path`, `stage`, `percent` |
-| `result` | one per file, as soon as it is finished | `path`, `target`, `status` (`ok`, `skipped`, `failed`, `stopped`), `output`, `output_size`, `input_size`, `detail`, `reason` |
+| `result` | one per file, as soon as it is finished | `path`, `target`, `status` (`ok`, `skipped`, `failed`, `stopped`), `output`, `output_size`, `input_size`, `detail`, `reason` (and `source_deleted`, with `--delete-source`) |
 | `log` | with `-v` | `level`, `text` |
 | `error` | the run can't go on | `message` |
 | `end` | always last | `exit_code`, and how many were `ok`, `skipped`, `failed`, `stopped` and `refused` |
