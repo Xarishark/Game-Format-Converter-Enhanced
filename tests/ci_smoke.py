@@ -432,8 +432,8 @@ def main():
         check_version(m)
         check_updater(m)
         check_switch_labels(m)
-        check_squashfs_module(m, tmp)
         check_accented_names(m, tmp)
+        check_squashfs_module(m, tmp)
         if "--no-conversions" in sys.argv:
             # From when the command line still needed Tk, whose event loop never returns in a background job on GitHub's macOS
             # machines. It needs none now, so this can go once the workflow stops asking for it.
