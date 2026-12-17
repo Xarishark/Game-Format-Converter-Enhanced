@@ -2,7 +2,7 @@
 Game Format Converter Enhanced (formerly CHD Manager) - convert game images and files between formats (CHD, PBP, CSO/ZSO, ECM, RVZ, WBFS, Xbox, PS3, Switch, 3DS and more)
 
 Put this file next to chdman.exe (or point it at chdman.exe in Settings, Output page).
-Needs only Python 3 (tkinter is included with it). Double-click to run.
+Needs only Python 3 (tkinter is included with it). Double-click to run. The command line (cli) needs no tkinter and no display.
 
 What it does
   * Queue of disc images (.cue .gdi .iso .toc, lone .bin) -> .chd, and .chd -> extract / verify
@@ -33,10 +33,19 @@ import traceback
 import urllib.request
 import zlib
 import webbrowser
-import tkinter as tk
 from ctypes import wintypes
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+except ImportError:                             # a Python without tkinter (a server, Bazzite): the command line works without it, only the window can't open
+    class tk:                                   # noqa: N801  (stands in for the module where its error class is named)
+        TkVersion = None
+
+        class TclError(Exception):
+            pass
+    filedialog = messagebox = ttk = None
 
 APP_NAME = "Game Format Converter Enhanced"          # this fork's name, so it isn't mistaken for the original; files, menus and the .exe keep the old name
 APP_VER = "2.1.1.2"
@@ -16421,8 +16430,33 @@ def plain_reason(job):
 
 class App:
     def __init__(self, root, silent=False, initial_paths=None, auto_start=False, target=None, listener=None):
-        global CHDMAN
         self.root = root
+        old_folders = self.load_state(silent)
+        root.report_callback_exception = self.on_ui_error
+        self.build_ui()
+        self.finish_start(old_folders)
+        if initial_paths:
+            self.root.after(400, lambda: self.handle_external([str(x) for x in initial_paths], auto_start, target))
+        self.ipc_q, self.pending_start, self.start_due = queue.Queue(), [], 0.0
+        if listener is not None:
+            threading.Thread(target=self.ipc_serve, args=(listener,), daemon=True).start()
+            self.root.after(300, self.poll_ipc)
+        self.root.after(80, self.pump)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if self.v["auto_update_check"].get() and not silent:
+            self.root.after(1500, lambda: self.check_update_async(manual=False))
+        if self.v["auto_app_check"].get() and not silent:
+            self.root.after(2500, lambda: self.check_app_update_async(manual=False))
+        if not silent:
+            self.root.after(900, self.refresh_old_menu)
+            self.root.after(1200, self.setup_at_start)
+            if os.name != "nt" and not CHDMAN and not self.v["linux_help_off"].get():
+                self.root.after(1800, lambda: self.show_linux_setup(auto=True))
+
+    def load_state(self, silent):
+        """The part of starting up that has nothing to do with a window: the list, the saved settings and chdman. What there is to say about
+        it waits in self.start_lines for finish_start. -> the emulator folders old settings pointed to, whose keys are still to be taken."""
+        global CHDMAN
         self.silent = silent
         self.notices = []               # every "this was refused" window (headline, rows, outro); the self-test reads it
         self._problems = []             # refusals collected while files are being added
@@ -16433,7 +16467,6 @@ class App:
         self._add_queue = []            # drops that arrive meanwhile wait here
         self._close_when_done = False
         self.echo = None                # the command-line mode prints log lines through this
-        self.no_save = False
         self.jobs = []
         self.q = queue.Queue()
         self.running = False
@@ -16461,68 +16494,66 @@ class App:
         CHDMAN = find_chdman(self.settings.get("chdman", ""))
         file_log(f"==== {APP_NAME} {APP_VER} started: {platform.platform()}, Python {platform.python_version()}, "
                  f"{'packaged exe' if FROZEN else 'source'}, chdman: {Path(CHDMAN).name if CHDMAN else 'NOT FOUND'}")
-        root.report_callback_exception = self.on_ui_error
         threading.excepthook = lambda a: file_log("".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)), "err")
         restored = None
         if not CHDMAN:
             restored = restore_bundled_chdman()
             CHDMAN = find_chdman("")
         self.chd_version, self.has_dvd = chdman_info()
-        self.build_ui()
+        self.latest = None
+        self.start_lines = []
+
+        def say(text, tag):
+            self.start_lines.append((text, tag))
         if moved:
-            self.log(f"The program folder has moved, so {len(moved)} saved path(s) were updated to the new location.", "info")
+            say(f"The program folder has moved, so {len(moved)} saved path(s) were updated to the new location.", "info")
         if restored:
-            self.log(f"chdman.exe was missing, so the spare copy built into this program was restored: {restored}", "warn")
+            say(f"chdman.exe was missing, so the spare copy built into this program was restored: {restored}", "warn")
         if CHDMAN:
-            self.log(f"Using {CHDMAN}  (chdman {self.chd_version})", "info")
+            say(f"Using {CHDMAN}  (chdman {self.chd_version})", "info")
             if not self.has_dvd:
-                self.log("This chdman is too old to have 'createdvd'. DVD images will fall back to "
-                         "'createcd'. Get a newer chdman (MAME 0.255 or later).", "warn")
+                say("This chdman is too old to have 'createdvd'. DVD images will fall back to "
+                    "'createcd'. Get a newer chdman (MAME 0.255 or later).", "warn")
         else:
             if os.name == "nt":
-                self.log("chdman.exe not found. Put it next to this script or set it in Settings, Output page.", "err")
+                say("chdman.exe not found. Put it next to this script or set it in Settings, Output page.", "err")
             else:
-                self.log("chdman wasn't found, so CHD files can't be made or read yet. More, 'What to install' says what to do and why.", "err")
-        self.latest = None
+                say("chdman wasn't found, so CHD files can't be made or read yet. More, 'What to install' says what to do and why.", "err")
+        for line in old_said:
+            say(line, "info")
+        return old_folders
+
+    def finish_start(self, old_folders):
+        """Once there is somewhere to write to (the window, or the command line's output)."""
+        for text, tag in self.start_lines:
+            self.log(text, tag)
         self.refresh_suggestions()
         ensure_keys_dir()
-        for line in old_said:
-            self.log(line, "info")
         if old_folders:
             self.migrate_folders(old_folders)
         self.refresh_keys()
-        if initial_paths:
-            self.root.after(400, lambda: self.handle_external([str(x) for x in initial_paths], auto_start, target))
-        self.ipc_q, self.pending_start, self.start_due = queue.Queue(), [], 0.0
-        if listener is not None:
-            threading.Thread(target=self.ipc_serve, args=(listener,), daemon=True).start()
-            self.root.after(300, self.poll_ipc)
-        self.root.after(80, self.pump)
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        if self.v["auto_update_check"].get() and not silent:
-            self.root.after(1500, lambda: self.check_update_async(manual=False))
-        if self.v["auto_app_check"].get() and not silent:
-            self.root.after(2500, lambda: self.check_app_update_async(manual=False))
-        if not silent:
-            self.root.after(900, self.refresh_old_menu)
-            self.root.after(1200, self.setup_at_start)
-            if os.name != "nt" and not CHDMAN and not self.v["linux_help_off"].get():
-                self.root.after(1800, lambda: self.show_linux_setup(auto=True))
 
     # ------------------------------------------------------------------ UI
+    def make_vars(self, make):
+        """self.v: one variable per setting. make(default, saved value) -> the variable (Tk's, or the command line's plain ones)."""
+        self.v = {}
+        for k, d in DEFAULTS.items():
+            if k not in ("last_dir", "geometry", "chdman"):
+                self.v[k] = make(d, self.settings.get(k, d))
+
+    def watch_vars(self):
+        """Settings other parts of the program keep a copy of: a change reaches them at once."""
+        for key in ("wbfs_scrub", "switch_keys"):
+            self.v[key].trace_add("write", lambda *a: self.refresh_keys())
+        PSP_DROP[0] = bool(self.v["psp_drop_update"].get())
+        self.v["psp_drop_update"].trace_add("write", lambda *a: self.psp_drop_changed())
+
     def build_ui(self):
         root = self.root
         root.title(f"{APP_NAME} {APP_VER}")
         root.geometry(self.settings.get("geometry") or "1100x720")
         root.minsize(940, 580)
-        # variables
-        self.v = {}
-        for k, d in DEFAULTS.items():
-            if k in ("last_dir", "geometry", "chdman"):
-                continue
-            val = self.settings.get(k, d)
-            var = (tk.BooleanVar if isinstance(d, bool) else tk.IntVar if isinstance(d, int) else tk.StringVar)(value=val)
-            self.v[k] = var
+        self.make_vars(lambda d, val: (tk.BooleanVar if isinstance(d, bool) else tk.IntVar if isinstance(d, int) else tk.StringVar)(value=val))
         if self.v["theme"].get() not in THEMES:
             self.v["theme"].set("dark")
         self.t = THEMES[self.v["theme"].get()]
@@ -16702,10 +16733,7 @@ class App:
         for key in ("compression", "custom_comp", "hunk", "threads", "verify_after", "low_priority", "delete_src", "delete_forever",
                     "exists", "out_mode", "out_dir", "auto_suggest"):
             self.v[key].trace_add("write", lambda *a: self.refresh_summary())
-        for key in ("wbfs_scrub", "switch_keys"):
-            self.v[key].trace_add("write", lambda *a: self.refresh_keys())
-        PSP_DROP[0] = bool(self.v["psp_drop_update"].get())
-        self.v["psp_drop_update"].trace_add("write", lambda *a: self.psp_drop_changed())
+        self.watch_vars()
         self.style_widgets()
         self.refresh_summary()
         self.refresh_chd_controls()
@@ -18156,8 +18184,6 @@ class App:
 
     # ------------------------------------------------------------------ settings
     def save_settings(self):
-        if self.no_save:
-            return
         d = {k: var.get() for k, var in self.v.items()}
         d["chdman"] = self.chd_path_var.get() if hasattr(self, "chd_path_var") else ""
         d["last_dir"] = self.settings.get("last_dir", "")
@@ -23223,15 +23249,107 @@ class App:
             pass
 
 
+class _Var:
+    """A setting of the command line: what a Tk variable is to the window, with nothing of Tk in it."""
+
+    def __init__(self, value):
+        self.value, self.watchers = value, []
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+        for fn in self.watchers:
+            fn()
+
+    def trace_add(self, _mode, fn):
+        self.watchers.append(fn)
+
+
+class _NoWidget:
+    """Stands where the window and its widgets would be when there are none: it takes any call and does nothing."""
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return lambda *a, **k: None
+
+    def __setitem__(self, key, value):
+        pass
+
+
+class HeadlessApp(App):
+    """The program without its window, for the command line. It reads, converts and checks with App's own code; only what would draw or ask
+    something is replaced here, so no tkinter and no display are needed. Nothing it does changes the window's saved settings."""
+
+    WIDGETS = ("root", "tree", "empty", "status", "cur_bar", "all_bar", "start_btn", "stop_btn", "logbox")
+
+    def __init__(self):
+        for name in self.WIDGETS:
+            setattr(self, name, _NoWidget())
+        old_folders = self.load_state(silent=True)
+        self.make_vars(lambda _default, saved: _Var(saved))
+        self.watch_vars()
+        self.finish_start(old_folders)
+
+    def log(self, text, tag="info"):
+        file_log(text, tag)
+        if self.echo:
+            self.echo(text.rstrip("\n"), tag)
+
+    def save_settings(self):
+        pass
+
+    def refresh_job(self, job):
+        pass
+
+    def drop_job(self, job):
+        if job in self.jobs:
+            self.jobs.remove(job)
+
+    def tags_for(self, iid, job):
+        return ()
+
+    def render_suggestions(self):
+        pass
+
+    def set_state(self, state):
+        pass
+
+    def show_log(self, show):
+        pass
+
+    def wait(self):
+        """Until the run that start() began has finished (nothing else pumps the queue here)."""
+        while self.running:
+            self.pump()
+            time.sleep(0.02)
+        self.pump()
+
+    def run_blocking(self, jobs=None, timeout=600):
+        self.start(jobs)
+        end = time.time() + timeout
+        while self.running and time.time() < end:
+            self.pump()
+            time.sleep(0.02)
+        return not self.running
+
+
 def smoke_test(outfile):
     """Hidden self-check used to verify the packaged exe: convert + verify a tiny disc, write a JSON report."""
     report = {"frozen": FROZEN, "here": str(HERE), "app_version": APP_VER}
     tmp = Path(tempfile.mkdtemp(prefix="chdm_smoke_"))
     try:
-        root = tk.Tk()
-        root.withdraw()
-        app = App(root, silent=True)
-        app.v["theme"].set("light")
+        root = None
+        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):      # an update installed from the command line of a machine without a display
+            app = HeadlessApp()
+        else:
+            root = tk.Tk()
+            root.withdraw()
+            app = App(root, silent=True)
+            app.v["theme"].set("light")
+        report["window"] = root is not None
         report.update(chdman=CHDMAN, chdman_version=app.chd_version, has_dvd=app.has_dvd)
         iso = tmp / "Smoke Test.iso"
         iso.write_bytes((b"CHD MANAGER SMOKE TEST " * 100)[:2048] * 600)
@@ -23240,7 +23358,8 @@ def smoke_test(outfile):
         report["finished"] = app.run_blocking(timeout=120)
         report["status"] = app.jobs[0].status if app.jobs else "no job"
         report["chd_made"] = (tmp / "Smoke Test.chd").is_file()
-        root.destroy()
+        if root is not None:
+            root.destroy()
     except Exception:  # noqa: BLE001
         report["error"] = traceback.format_exc()
     finally:
@@ -23372,10 +23491,7 @@ def cli_main(argv):
         if logf:
             logf.write(text + "\n")
 
-    root = tk.Tk()
-    root.withdraw()
-    app = App(root, silent=True)
-    app.no_save = True                                  # a command-line run never changes the window's saved settings
+    app = HeadlessApp()
     code = 1
     try:
         for k, d in DEFAULTS.items():                    # only the machine's own paths come from the saved settings
@@ -23478,15 +23594,12 @@ def cli_main(argv):
         if todo:
             app.start(todo)
             try:
-                while app.running:
-                    root.update()
-                    time.sleep(0.02)
-                root.update()
+                app.wait()
             except KeyboardInterrupt:
                 app.stop()
                 end = time.time() + 15
                 while app.running and time.time() < end:
-                    root.update()
+                    app.pump()
                     time.sleep(0.02)
                 say("stopped")
                 return 130
@@ -23497,11 +23610,7 @@ def cli_main(argv):
             say(f"{word} {j.path.name}: " + (j.result if word == "OK  " else j.status if word == "SKIP" else f"{j.status} {j.result}".strip()))
         code = 1 if bad else 0
     finally:
-        try:
-            app.drop_all_arcs()
-            root.destroy()
-        except tk.TclError:
-            pass
+        app.drop_all_arcs()
         if logf:
             logf.close()
     return code
@@ -23523,6 +23632,9 @@ def main():
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:  # noqa: BLE001
             pass
+    if ttk is None:
+        sys.exit(f"{APP_NAME}'s window needs tkinter, which this Python doesn't have. On Linux, install python3-tk (Debian, Ubuntu), "
+                 "python3-tkinter (Fedora) or tk (Arch), or use the AppImage. The command line works without it: CHD_Manager.pyw cli --help")
     files, start, to, args, i = [], False, None, sys.argv[1:], 0
     while i < len(args):
         if args[i] == "--start":
