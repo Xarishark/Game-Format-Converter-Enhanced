@@ -60,6 +60,7 @@ Everything in this section is by Xarishark and is not in the original project. *
 - Command line: **Console setup in full:** `--setup` also takes your own `prod.keys` and keeps it, `--keys` shows what is set up and what is missing, `--forget-keys` and `--setup-licences` do the rest. `--info` shows what is known about a file, and `--download` gets the base PBP or the game titles. `--setup` now ends with exit code 1 when it finds no keys.
 - Command line: **The program itself:** `--check-updates`, `--update app` or `chdman`, `--right-click-menu add`, `remove` or `status`, and `--report`.
 - **Updating the Windows exe works in any folder:** it failed without a word when the folder's name had letters like `é` or Greek ones. No console windows flash any more while the new version is put in place, and if that fails, the log says so and the earlier version is opened again. The update to this version is still installed by the version you have, so this counts from the one after.
+- **macOS: encrypted games no longer end the program.** macOS stops any program that loads its OpenSSL, which the app did for Switch and other encrypted formats unless Python's `cryptography` package was installed. It now uses macOS's own encryption library.
 
 ## What's new in 2.1.1.2
 
