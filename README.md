@@ -51,7 +51,9 @@ Everything in this section is by Xarishark and is not in the original project. *
 - **A Linux AppImage:** one file with Python, Tk and chdman inside, so it runs on Bazzite, SteamOS and other systems where nothing can be installed. It keeps its settings next to itself and updates itself. See [Linux](#linux-experimental).
 - **Version numbers follow the original's:** the first three numbers are the original's version this fork is based on, and a fourth counts this fork's own releases on top of it: 2.1.1.1 is the original's 2.1.1 plus this fork's first release of its own, then 2.1.1.2 and so on. Once the original's next version is merged in, this fork releases it under the same number (2.1.2), then 2.1.2.1. The updater reads this repository's releases and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2, so every one is offered. See [Versioning](#versioning).
 
-## Coming in the next release (not released yet)
+## What's new in 2.1.1.3
+
+This fork's third release of its own on top of 2.1.1.
 
 - **The command line needs no display any more,** and no tkinter: it runs over SSH, on a server, in a container, and on systems whose Python has no tkinter (Bazzite, SteamOS). The conversions are the same ones; only the hidden window they used to run in is gone.
 - Command line: **An input that can't be used now ends the run with exit code 1:** one that is missing, unreadable, an archive that can't be unpacked, or a kind of file the program doesn't convert. Such a file used to be left out with exit code 0 when another input was fine. The others are still converted, and a stray file inside a folder you give (a text file, a `.zip` of manuals) is still just left out.
@@ -61,7 +63,7 @@ Everything in this section is by Xarishark and is not in the original project. *
 - Command line: **The program itself:** `--check-updates`, `--update app` or `chdman`, `--right-click-menu add`, `remove` or `status`, and `--report`.
 - **CDs with letters like `é`, Greek or Japanese in their name or folder convert on Windows:** chdman can't open such a `.cue`, `.gdi`, `.toc` or CD `.iso` ("No such file or directory"), so the app gives it a temporary sheet it can open. The CHD is the same as with a plain name. Sheets saved by older programs in the Windows code page, or with a byte order mark, work as well.
 - **Updating the Windows exe works in any folder:** it failed without a word when the folder's name had letters like `é` or Greek ones. No console windows flash any more while the new version is put in place, and if that fails, the log says so and the earlier version is opened again. The update to this version is still installed by the version you have, so this counts from the one after.
-- **macOS: encrypted games no longer end the program.** macOS stops any program that loads its OpenSSL, which the app did for Switch and other encrypted formats unless Python's `cryptography` package was installed. It now uses macOS's own encryption library.
+- **macOS: encrypted games no longer end the program.** macOS stops any program that loads its OpenSSL, which the app did for Switch and other encrypted formats unless Python's `cryptography` package was installed. It now uses macOS's own encryption library. Not tried on a Mac yet.
 
 ## What's new in 2.1.1.2
 
@@ -429,6 +431,7 @@ This fork **follows the original project's version numbers** ([Game Format Conve
 | 2.1.1 | The original's 2.1.1, plus this fork's changes up to then |
 | 2.1.1.1 | This fork's first release of its own on top of 2.1.1 |
 | 2.1.1.2 | Its second |
+| 2.1.1.3 | Its third |
 | 2.1.2 | The original's 2.1.2 merged in, with everything above |
 | 2.1.2.1 | This fork's first release of its own on top of 2.1.2 |
 
@@ -438,7 +441,7 @@ Releases are tagged `v` and the version (`v2.1.1.1`). The built-in updater only 
 
 Every release is built by **GitHub Actions** from this repository's code, not on anyone's own computer:
 
-- **Every pull request** is checked on Windows (x64 and ARM64), Linux (x64 and ARM64) and macOS (ARM64): the program must compile and start, an N64 ROM must convert and come back identical, a test PS4 folder must become a ZAR and unpack to identical files, and the updater must pick the right download for each kind of install (`tests/ci_smoke.py`). The command line is run with tkinter blocked and without a display, so it can't come to need them again. On macOS only the start and updater checks run: they were limited to those when the command line still needed Tk's event loop, which GitHub's Macs don't give background jobs. A pull request can only be merged into `main` once that check, *CI passed*, has succeeded. One exception: when GitHub has no macOS ARM64 machine free, it cancels that job without running it, and *CI passed* then notes it with a warning instead of failing. A macOS job that ran and failed still blocks.
+- **Every pull request** is checked on Windows (x64 and ARM64), Linux (x64 and ARM64) and macOS (ARM64): the program must compile and start, an N64 ROM must convert and come back identical, a test PS4 folder must become a ZAR and unpack to identical files, and the updater must pick the right download for each kind of install (`tests/ci_smoke.py`). The command line is run with tkinter blocked and without a display, so it can't come to need them again. macOS runs the same checks. A pull request can only be merged into `main` once that check, *CI passed*, has succeeded. One exception: when GitHub has no macOS ARM64 machine free, it cancels that job without running it, and *CI passed* then notes it with a warning instead of failing. A macOS job that ran and failed still blocks.
 - **A release** starts from a version tag (`v2.1.1.1`) that must match the version in the program. The *Release* workflow runs `build.ps1` on Windows x64 and Windows ARM64 and `build-appimage.sh` on Linux x86_64 and ARM64, has each build convert a test disc with its bundled chdman, and makes a draft release with the description from `docs/releases/<version>.md` and the SHA-256 of every file. It is published by hand after a look, and only then do installed copies see it.
 
 ## Credits and license
