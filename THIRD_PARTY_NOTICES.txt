@@ -1347,6 +1347,10 @@ inside them. This was written from public descriptions of the Xbox 360 package f
 from any other converter was used or copied. No Microsoft code, keys or
 signatures are included, and nothing is decrypted.
 
+Making such a package came later. iso2god-next (George Woodall and Ilia Pozdnyakov,
+MIT) was read for the values the header needs, and its output was compared with this
+program's; its source code, its header template and its list of titles are not included.
+
 Nothing from Nintendo, Sony, Microsoft or Sega is included: no keys, no certificates,
 no firmware, no BIOS files and no game data. The CIA files this program writes have
 an empty certificate area and unsigned (zeroed) signatures, on purpose.

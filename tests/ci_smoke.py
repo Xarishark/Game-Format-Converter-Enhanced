@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -440,6 +441,83 @@ def check_switch_labels(m):
     print("ok  Switch rows: '" + got + "', older update marked, encrypted files without keys flagged")
 
 
+def make_xbox360_folder(game):
+    """A made-up Xbox 360 game: a default.xex with only its IDs, an nxeart with a name and a picture, and some files."""
+    (game / "data" / "sub").mkdir(parents=True)
+    ids = struct.pack(">IIIIBBBB", 0x1234ABCD, 0, 0, 0x58580001, 2, 0, 2, 3)
+    (game / "default.xex").write_bytes(b"XEX2" + struct.pack(">IIIII", 1, 0x1000, 0, 0x40, 1) + struct.pack(">II", 0x00040006, 0x80) + bytes(0x60) + ids + os.urandom(9_000))
+    icon = b"\x89PNG\r\n\x1a\n" + os.urandom(500)
+    art = bytearray(0xB000)
+    art[0:4] = b"PIRS"
+    title = "CI Gamé".encode("utf-16-be")
+    art[0x1691:0x1691 + len(title)] = title
+    art[0x1712:0x1716] = struct.pack(">I", len(icon))
+    art[0x171A:0x171A + len(icon)] = icon
+    (game / "nxeart").write_bytes(art)
+    (game / "data" / "big.bin").write_bytes(os.urandom(3_000_001))                       # more blocks than one hash table covers
+    (game / "data" / "sub" / "text.txt").write_bytes(b"hello " * 5_000)
+    (game / "data" / "empty.bin").write_bytes(b"")
+    return icon
+
+
+def check_god(m, tmp):
+    d = tmp / "god"
+    game = d / "CI 360 (USA) (Disc 2)"
+    icon = make_xbox360_folder(game)
+    same = tree(game)
+    cli(game, "--to", "iso", "-o", d / "iso")
+    cli(game, "--to", "zar", "-o", d / "zar")
+    iso, zar = next((d / "iso").glob("*.iso")), next((d / "zar").glob("*.zar"))
+    made = {}
+    for kind, src in (("folder", game), ("iso", iso), ("zar", zar)):
+        assert "god" in cli(src, "--list"), f"the Xbox 360 {kind} isn't offered Games on Demand"
+        cli(src, "--to", "god", "-o", d / kind)
+        header = d / kind / "58580001" / "00007000" / "1234ABCD"
+        assert header.is_file(), f"no package from the {kind}: {sorted(tree(d / kind))}"
+        assert not list((d / kind).glob(".*")), f"temporary files were left behind: {list((d / kind).iterdir())}"
+        made[kind] = header
+    packs = [tree(h.parent) for h in made.values()]
+    assert packs[0] == packs[1] == packs[2], "the package isn't the same from a folder, an ISO and a ZAR"
+    header = made["iso"]
+    raw, info = header.read_bytes(), m.god_info(header)
+    assert (info["name"], info["title_id"], info["media_id"], info["disc"], info["discs"]) == ("CI Gamé", "58580001", "1234ABCD", 2, 3), info
+    assert raw[0x171A:0x171A + len(icon)] == raw[0x571A:0x571A + len(icon)] == icon, "the game's icon isn't in the header"
+    assert raw[0x32C:0x340] == hashlib.sha1(raw[0x344:]).digest(), "the header's own hash is wrong"
+    cli(header, "--to", "god_iso", "-o", d / "back")
+    back = next((d / "back").glob("*.iso"))
+    a, b = back.read_bytes(), iso.read_bytes()
+    assert a == b[:len(a)] and not any(b[len(a):]), "the package didn't give the same disc image back"
+    for to in ("folder", "zar"):
+        cli(header, "--to", to, "-o", d / "from")
+    cli(next((d / "from").glob("*.zar")), "--to", "folder", "-o", d / "from zar")
+    for out in [x for x in (d / "from").iterdir() if x.is_dir()] + list((d / "from zar").iterdir()):
+        assert tree(out) == same, f"{out} doesn't hold the game's files"
+    m.CHDMAN = m.find_chdman()
+    chdman = bool(m.CHDMAN) and m.chdman_info()[1]            # not every machine has one, and an old one can't make DVDs
+    if chdman:
+        cli(header, "--to", "chd", "-o", d / "chd")
+        cli(next((d / "chd").glob("*.chd")), "--to", "god", "-o", d / "from chd")
+        assert tree(d / "from chd" / "58580001" / "00007000") == packs[0], "the package isn't the same through a CHD"
+    assert "SKIP" in cli(iso, "--to", "god", "-o", d / "iso"), "an existing package wasn't left alone"
+    cli(iso, "--to", "god", "-o", d / "iso", "--exists", "overwrite")
+    assert tree(header.parent) == packs[0], "the package wasn't replaced with the same one"
+    data = header.with_name(header.name + ".data") / "Data0000"
+    bad = bytearray(data.read_bytes())
+    bad[500_000] ^= 1
+    data.write_bytes(bad)
+    cli(header, "--to", "folder", "-o", d / "bad", code=1)
+    assert not [x for x in (d / "bad").rglob("*") if x.is_file()], "a damaged package left files behind"
+    full = m.GOD_SUBS, m.GOD_FILE_BLOCKS                      # smaller data files, so a small game needs several of them
+    try:
+        m.GOD_SUBS, m.GOD_FILE_BLOCKS = 1, 1 + 1 + m.GOD_PER_SUB
+        src = m.god_source(iso)
+        m.write_god(iso, src, "x", d / "many")
+        assert len(m.god_info(d / "many")["files"]) > 3 and m.god_holds(d / "many", iso, src), "a package in several data files didn't read back"
+    finally:
+        m.GOD_SUBS, m.GOD_FILE_BLOCKS = full
+    print("ok  Xbox 360 folder, ISO and ZAR -> Games on Demand -> ISO, folder and ZAR" + (", and through a CHD" if chdman else ""))
+
+
 def check_bulk_targets(m):
     """Setting several files at once: what is offered, how many files each choice fits, and which target each file then gets."""
     class Row:
@@ -464,6 +542,8 @@ def check_bulk_targets(m):
     assert got["nsz"][1] == {switch: "nsz"}, "formats of every console are offered"
     checks = [m.is_check(k) for k in got]
     assert checks == sorted(checks) and any(checks), list(got)
+    disc, zar = Row("Game.iso", "Xbox 360", "chd", "god"), Row("Game.zar", "Xbox 360", "iso", "god")
+    assert {k: p for k, _l, p in m.bulk_targets([disc, zar, one])}["god"] == {disc: "god", zar: "god"}, "Games on Demand is not offered together"
     assert m.bulk_targets([]) == []
     print("ok  set together:", ", ".join(got))
 
@@ -487,6 +567,7 @@ def main():
         check_swap_script(m, tmp)
         check_ps4_zar(m, tmp)
         check_ps3_squashfs(m, tmp)
+        check_god(m, tmp)
         check_aes(m)
         check_ncz_module(m, tmp)
         check_nsz(m, tmp)
