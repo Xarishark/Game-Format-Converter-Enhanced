@@ -4600,6 +4600,33 @@ def job_target_label(job, key):
     return text
 
 
+# Targets that are one choice when set for several files at once: each file takes the one it offers.
+BULK_SAME = {"cue": ("cue", "cue_split"), "iso": ("iso", "god_iso")}
+BULK_LABELS = {"zar": "→ ZAR", "folder": "→ Game folder (loose files)"}       # when the files' own labels differ (another console each)
+
+
+def bulk_targets(jobs):
+    """[(key, label, {job: its own target key})]: what these files can become when set together, conversions first, checks last.
+    Only what at least one of them offers. A choice for one disc of a multi-disc file is left to that row's own drop-down."""
+    group = {k: g for g, keys in BULK_SAME.items() for k in keys}
+    found = {}
+    for j in jobs:
+        for k, _ in j.available_targets():
+            if not re.search(r"_d\d+$", k):
+                found.setdefault(group.get(k, k), {}).setdefault(j, k)
+    order = list(TARGET_LABELS)
+    out = []
+    for g, picks in found.items():
+        own = {job_target_label(j, k) for j, k in picks.items()}
+        out.append((g, own.pop() if len(own) == 1 else BULK_LABELS.get(g) or TARGET_LABELS.get(g, g), picks))
+    return sorted(out, key=lambda c: (is_check(c[0]), order.index(c[0]) if c[0] in order else len(order)))
+
+
+def is_check(key):
+    """A choice that makes no new format: only looks at the file, or compresses a CHD again."""
+    return key in ("verify", "recompress") or key.endswith("_check")
+
+
 # How faithful a result is, shown after the target's name in the Action drop-down. Only targets where the answer is the same for every source are listed:
 # 'exact copy' = everything is kept and the original can be rebuilt bit for bit; 'trimmed' = parts of the original are left out; 'repacked' = the game's
 # files are kept but the container is built anew, so it is not the same file a dump would be; 'files only' = just the files, not the disc around them.
@@ -16828,6 +16855,10 @@ class App:
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=(4, 12))
         btn("Remove", self.remove_selected)
         btn("Clear all", self.clear_all)
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=(4, 12))
+        self.all_btn = btn("Set all to  ▾", self.show_all_menu)
+        _Tip(self.all_btn, lambda: "Choose once what every file in the list becomes. For only some of them, select those and right-click.")
+        self.all_menu = tk.Menu(root, tearoff=0)
         self.more_btn = ttk.Button(bar, text="More  ▾", command=self.show_more_menu)
         self.more_btn.pack(side="right")
         self.setup_btn = ttk.Button(bar, text="Console setup", command=self.show_console_setup)
@@ -16941,6 +16972,9 @@ class App:
         root.bind("<Control-o>", lambda e: self.add_files_dialog())
 
         self.menu = tk.Menu(root, tearoff=0)
+        self.sel_menu = tk.Menu(self.menu, tearoff=0)
+        self.menu.add_cascade(label="Convert selected to", menu=self.sel_menu)
+        self.menu.add_separator()
         self.menu.add_command(label="Disc type: Auto-detect", command=lambda: self.set_override("Auto"))
         self.menu.add_command(label="Disc type: force CD", command=lambda: self.set_override("CD"))
         self.menu.add_command(label="Disc type: force DVD", command=lambda: self.set_override("DVD"))
@@ -17313,8 +17347,9 @@ class App:
             cv.configure(bg=t["bg"])
         self.more_menu.configure(bg=t["panel"], fg=t["fg"], activebackground=t["accent"], activeforeground="#ffffff",
                                  bd=0, relief="flat")
-        self.menu.configure(bg=t["panel"], fg=t["fg"], activebackground=t["accent"], activeforeground="#ffffff",
-                            bd=0, relief="flat")
+        for menu in (self.menu, self.sel_menu, self.all_menu):
+            menu.configure(bg=t["panel"], fg=t["fg"], activebackground=t["accent"], activeforeground="#ffffff",
+                           bd=0, relief="flat")
         self.draw_header()
 
     def make_icon(self):
@@ -18155,33 +18190,57 @@ class App:
         self.update_action_labels()
         self.update_status_idle()
 
-    GENERIC_TARGETS = (("chd", "→ CHD"), ("cue", "→ CUE/BIN"), ("iso", "→ ISO"), ("pbp", "→ PlayStation PBP"),
-                       ("cdi", "→ DiscJuggler CDI"), ("vcd", "→ POPStarter VCD"), ("cso", "→ CSO"), ("cso2", "→ CSO version 2 (real PSP only)"), ("zar", "→ ZAR (Xbox 360, PS4; PS3 experimental)"), ("squashfs", "→ SquashFS (PS3, for Batocera)"), ("folder", "→ Game folder (Xbox 360)"), ("god", "→ Games on Demand (Xbox 360)"), ("zso", "→ ZSO"), ("ecm", "→ ECM"),
-                       ("rvz", "→ RVZ (Wii / GameCube)"), ("wbfs", "→ WBFS (Wii)"), ("gcz", "→ GCZ"), ("wux", "→ WUX (Wii U)"), ("wud", "→ WUD (Wii U)"), ("verify", "Verify (CHD files)"),
-                       ("recompress", "Recompress (CHD files)"))
+    def fill_bulk_menu(self, menu, jobs):
+        """Every target these files can become, for the Action heading, the "Set all to" button and the right-click menu. False if there is none."""
+        menu.delete(0, "end")
+        jobs = [j for j in jobs if not j.status.startswith("Done")]
+        choices = bulk_targets(jobs)
+        for i, (key, label, picks) in enumerate(choices):
+            if i and is_check(key) and not is_check(choices[i - 1][0]):
+                menu.add_separator()
+            some = f"   ·   {len(picks)} of {len(jobs)} files" if len(picks) < len(jobs) else ""
+            menu.add_command(label=label + some, command=lambda k=key: self.set_targets(jobs, k))
+        return bool(choices)
 
-    def set_all_targets(self, key, label):
-        """From the Action heading: give every file that can do it the same target; the rest keep their own."""
+    def show_all_menu(self, x=None, y=None):
+        """The menu that sets every file in the list, below its button or where the Action heading was clicked."""
+        if self.running or self.adding:
+            self.busy_notice("changing what the files become")
+            return
+        if not self.jobs:
+            self.status.config(text="Add files first, then choose what they all become.")
+            return
+        self.close_picker()
+        if not self.fill_bulk_menu(self.all_menu, self.jobs):
+            self.status.config(text="Every file in the list is already done.")
+            return
+        if x is None:
+            x, y = self.all_btn.winfo_rootx(), self.all_btn.winfo_rooty() + self.all_btn.winfo_height()
+        self.all_menu.tk_popup(x, y)
+
+    def set_targets(self, jobs, key):
+        """Gives each of these files that can do it the same target; the rest keep their own."""
+        if self.running or self.adding:
+            self.busy_notice("changing what the files become")
+            return
         if key == "cso2" and not self.confirm_cso2():
             return
-        done = 0
-        for j in self.jobs:
-            have = [k for k, _ in j.available_targets()]
-            pick = next((k for k in (("cue", "cue_split") if key == "cue" else (key,)) if k in have), None)
-            if pick and not j.status.startswith("Done"):
-                j.set_target(pick)
-                done += 1
+        jobs = [j for j in jobs if j in self.jobs and not j.status.startswith("Done")]
+        label, picks = next(((lab, p) for k, lab, p in bulk_targets(jobs) if k == key), ("", {}))
+        if not picks:
+            return
+        for j, k in picks.items():
+            j.set_target(k)
+        self.close_picker()
         self.update_action_labels()
         self.update_status_idle()
-        self.status.config(text=f"{done} of {len(self.jobs)} item(s) set to “{label}”; the others can't do that and keep their own choice.")
-        left = [j for j in self.jobs if not j.status.startswith("Done") and j.target not in (key, "cue_split" if key == "cue" else key)]
-        if left and done:
+        left = [j for j in jobs if j not in picks]
+        self.status.config(text=f"{len(picks)} of {len(jobs)} item(s) set to “{label}”" + ("; the others can't do that and keep their own choice." if left else "."))
+        if left:
             self.report_problems(
                 f"{len(left)} item{'s' if len(left) != 1 else ''} can't become “{label}”:",
-                [(j.path.name, sentence(f"this kind of file can't be turned into that, so it keeps its own choice ({target_label(j.target).lstrip('→ ')})")) for j in left],
+                [(j.path.name, sentence(f"this kind of file can't be turned into that, so it keeps its own choice ({target_label(j.target or '').lstrip('→ ')})")) for j in left],
                 "The other items were changed as you asked.")
-        elif left and not done:
-            self.notify(f"None of the items in the list can become “{label}”, so nothing was changed.")
 
     def close_picker(self):
         pk = getattr(self, "picker", None)
@@ -18229,11 +18288,7 @@ class App:
         self.close_picker()
         region = self.tree.identify_region(e.x, e.y)
         if region == "heading" and self.tree.identify_column(e.x) == "#2" and self.jobs and not self.running:
-            m = tk.Menu(self.root, tearoff=0)
-            m.add_command(label="Set every file that can, to:", state="disabled")
-            for key, label in self.GENERIC_TARGETS:
-                m.add_command(label=label, command=lambda k=key, lab=label: self.set_all_targets(k, lab))
-            m.tk_popup(e.x_root, e.y_root)
+            self.show_all_menu(e.x_root, e.y_root)
         self.sep_drag = region == "separator"
         self.press_w = {c: self.tree.column(c, "width") for c in self.tree["displaycolumns"]}
 
@@ -18904,7 +18959,7 @@ class App:
         self.update_action_labels()
         self.update_status_idle()
         if added:
-            self.log("Click the Action cell of a file to choose what it becomes; click the Action heading to set them all.", "info")
+            self.log("Click the Action cell of a file to choose what it becomes; use “Set all to” to set them all, or select some and right-click.", "info")
         if added:
             self.refresh_suggestions(first_add=was_empty)
         return added
@@ -18982,6 +19037,8 @@ class App:
         if iid and iid not in self.tree.selection():
             self.tree.selection_set(iid)
         if self.tree.selection():
+            can = self.fill_bulk_menu(self.sel_menu, self.selected_jobs()) and not (self.running or self.adding)
+            self.menu.entryconfigure(0, state="normal" if can else "disabled")
             self.menu.tk_popup(e.x_root, e.y_root)
 
     def open_selected_folder(self):

@@ -51,9 +51,11 @@ Everything in this section is by Xarishark and is not in the original project. *
 - **A Linux AppImage:** one file with Python, Tk and chdman inside, so it runs on Bazzite, SteamOS and other systems where nothing can be installed. It keeps its settings next to itself and updates itself. See [Linux](#linux-experimental).
 - **Version numbers follow the original's:** the first three numbers are the original's version this fork is based on, and a fourth counts this fork's own releases on top of it: 2.1.1.1 is the original's 2.1.1 plus this fork's first release of its own, then 2.1.1.2 and so on. Once the original's next version is merged in, this fork releases it under the same number (2.1.2), then 2.1.2.1. The updater reads this repository's releases and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2, so every one is offered. See [Versioning](#versioning).
 
-## Coming in the next release (not released yet)
+## Coming in the next release
 
 - **Xbox 360 games to Games on Demand:** an ISO, a ZAR, a game folder or a CHD becomes a Games on Demand package, the form a modified Xbox 360 plays a game in from its own drive. A package can now also become a CHD, a ZAR or a game folder, not only an ISO. The result is a folder named after the game's title ID; copy it to `Content\0000000000000000` on the console's drive. The unused end of the disc is left out, so it is often much smaller than the ISO. Every package is read back against the disc after it is made. The game's name and icon are taken from the disc when it has them in the open (newer discs do); otherwise the name comes from the file name and there is no icon. A console that hasn't been modified refuses these packages, because only Microsoft can sign them.
+- **One format for the whole list:** a *Set all to* button chooses once what every file becomes, for example ISO for a list of CHDs. To change only some files, select them, right-click and use *Convert selected to* ([#43](https://github.com/Xarishark/Game-Format-Converter-Enhanced/issues/43)).
+- **The formats of every console are in that menu now,** Switch, 3DS and cartridge ROMs included. It lists only what your files can become, and says how many can when not all of them do.
 
 ## What's new in 2.1.1.3
 
@@ -183,7 +185,7 @@ How it was checked: CHD, CSO and ZSO were taken from ISO and back to ISO on made
 ## Features
 
 - **Drag and drop** files or folders onto the window or the exe, or use Add Files / Add Folder. Folders are searched recursively.
-- **One Action choice per file.** Click the cell to change it, or the *Action* heading to set it for every file that can do it.
+- **One Action choice per file, or one for all of them.** Click a file's Action cell to change it. *Set all to* (or the *Action* heading) sets every file in the list that can do it; to set only some, select them, right-click and use *Convert selected to*. Both menus offer what your files can become, and say how many of them can.
 - **Detected automatically:** CD or DVD for CHD, and the platform (PS1, PS2, PSP, Dreamcast, Saturn, Sega CD, GameCube, Wii, Wii U, Xbox, Xbox 360, PS3, PS4, PS5, PS Vita, Switch, 3DS). Right-click to force CD or DVD.
 - **Any format to any format it can produce.** Where there is no direct route the program goes through a temporary, uncompressed CHD.
 - **Plain refusals.** A file that can't be converted is not silently skipped: a window lists each one and says why (damaged, encrypted, not a disc, the wrong kind of package, a missing piece).
