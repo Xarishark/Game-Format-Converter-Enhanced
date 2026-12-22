@@ -4580,7 +4580,7 @@ TARGET_LABELS = {"chd": "→ CHD", "cue": "→ CUE/BIN", "cue_split": "→ CUE/B
                  "nds_check": "Check DS ROM (header and size)", "nds_trim": "→ .nds (trimmed: the padding removed)", "nds_untrim": "→ .nds (full size: padded with 0xFF)",
                  "pce_strip": "→ .pce (copier header removed)", "pce_add": "→ .pce (copier header added)", "pce_check": "Check PC Engine ROM (structure only)",
                  "md_normal": "→ .md (normal layout)", "md_smd": "→ .smd (shuffled, with header)", "md_check": "Check Mega Drive ROM (checksum only)",
-                 "god_iso": "→ ISO (Xbox 360 disc image, for Xenia)", "squashfs": "→ SquashFS (PS3, for Batocera)"}
+                 "god_iso": "→ ISO (Xbox 360 disc image, for Xenia)", "god": "→ Games on Demand package (for a modified Xbox 360, and Xenia)", "squashfs": "→ SquashFS (PS3, for Batocera)"}
 PSP_DROP = [False]          # the setting that leaves the firmware UPDATE folder out of PSP images (it makes the result differ from the original)
 
 
@@ -4606,10 +4606,10 @@ def job_target_label(job, key):
 TARGET_NOTE = {"chd": "exact copy", "recompress": "exact copy", "cso": "exact copy", "cso2": "exact copy", "zso": "exact copy", "ecm": "exact copy",
                "rvz": "exact copy", "wia": "exact copy", "gcz": "exact copy", "ciso": "exact copy", "z3ds": "exact copy", "unz3ds": "exact copy",
                "wbfs": "trimmed by default", "zar": "files only", "cia": "repacked", "cci": "repacked", "xci": "repacked", "nsp": "repacked", "nsz": "repacked",
-               "split": "repacked", "pkg": "repacked", "nup": "repacked", "nup_raw": "repacked", "god_iso": "repacked", "squashfs": "files only"}
+               "split": "repacked", "pkg": "repacked", "nup": "repacked", "nup_raw": "repacked", "god_iso": "repacked", "god": "repacked", "squashfs": "files only"}
 # how the CHD extraction code names each target
 TARGET_FMT = {"cue": "auto", "cue_split": "split", "cue_single": "single", "iso": "iso", "gdi": "auto", "pbp": "pbp",
-              "cdi": "cdi", "vcd": "vcd", "cso": "cso", "cso2": "cso2", "zar": "zar", "folder": "folder", "auto": "auto", "cue_fix": "fix", "zso": "zso", "ecm": "ecm"}
+              "cdi": "cdi", "vcd": "vcd", "cso": "cso", "cso2": "cso2", "zar": "zar", "folder": "folder", "god": "god", "auto": "auto", "cue_fix": "fix", "zso": "zso", "ecm": "ecm"}
 CUE_TYPE = {"AUDIO": "AUDIO", "MODE1/2048": "MODE1", "MODE1/2352": "MODE1_RAW", "MODE2/2352": "MODE2_RAW"}
 
 
@@ -4848,14 +4848,14 @@ class Job:
         if self.container == "pszar":               # a PS4, PS3 or PS Vita ZAR: its files, back out as the game folder they came from
             return [] if self.no_target else [("folder", "→ Game folder (loose files)")]
         if self.container == "zar":                 # Xbox 360: the files become a disc image, or a CHD of one
-            return [(k, target_label(k)) for k in ("chd", "iso", "folder")]
+            return [(k, target_label(k)) for k in ("chd", "iso", "folder", "god")]
         if self.container == "z3ds":                # a 3DS file: compressed for Azahar, or back to the plain file
             keys = ["unz3ds"] if self.path.suffix.lower() in Z3_PACKED else ["z3ds"] + (["cia"] if self.z3_cia else [])
             return [(k, target_label(k)) for k in keys]
         if self.container == "cia3ds":              # a decrypted 3DS game CIA: back to a cartridge image
             return [("cci", target_label("cci"))]
-        if self.container == "god":                 # an Xbox 360 Games on Demand package: the disc image inside it
-            return [("god_iso", target_label("god_iso"))]
+        if self.container == "god":                 # an Xbox 360 Games on Demand package: the disc image inside it, or what that image can become
+            return [(k, target_label(k)) for k in ("god_iso", "chd", "zar", "folder")]
         if self.container == "n64":                 # a Nintendo 64 ROM: the two other byte orders (the one it already has is left out)
             # the first choice is what a ROM does when nobody picks: a z64 (the order most tools want) is only checked, never copied into another order unasked
             keys = ["n64_check", "n64_v64", "n64_n64"] if self.n64_order == "z64" else ["n64_z64"] + [k for k in ("n64_v64", "n64_n64") if k[4:] != self.n64_order] + ["n64_check"]
@@ -4877,7 +4877,7 @@ class Job:
                 keys = ["md_check"] + (["md_smd"] if self.md["size"] % MD_BLOCK == 0 and self.md["size"] <= MD_MAX else [])
             return [(k, target_label(k)) for k in keys]
         if self.container == "xfolder":
-            return [(k, target_label(k)) for k in (("chd", "iso") if self.platform == "Xbox" else ("chd", "iso", "zar"))]
+            return [(k, target_label(k)) for k in (("chd", "iso") if self.platform == "Xbox" else ("chd", "iso", "zar", "god"))]
         if self.platform == "Xbox" and self.path.suffix.lower() == ".iso" and self.container != "disc":
             # an original Xbox disc image: a CHD of it, its files, or (for a full dump) a trimmed ISO that holds just the game
             return [(k, target_label(k)) for k in ("chd",) + (("xiso",) if self.xiso_base else ()) + ("folder",)]
@@ -4915,8 +4915,8 @@ class Job:
             return [(k, target_label(k)) for k in (("iso", "chd") if self.ps3_info.get("encrypted") else ("iso", "chd", "folder", "squashfs"))]
         if self.ps3:                                # a PS3 disc image: a CHD of it, or its files, loose or in a SquashFS (not while they are still encrypted)
             return [(k, target_label(k)) for k in (("chd",) if self.ps3_info.get("encrypted") else ("chd", "folder", "squashfs"))]
-        if self.xbox:                               # an Xbox 360 ISO: a CHD of it, or Xenia's ZAR
-            return [(k, target_label(k)) for k in ("chd", "zar", "folder")]
+        if self.xbox:                               # an Xbox 360 ISO: a CHD of it, Xenia's ZAR, its files, or a Games on Demand package
+            return [(k, target_label(k)) for k in ("chd", "zar", "folder", "god")]
         if self.container == "disc":                # GameCube / Wii: Dolphin's formats (a CHD of these runs nowhere)
             own = self.disc_info.get("format", "ISO").lower()
             if self.platform == "Wii U":
@@ -4948,7 +4948,7 @@ class Job:
             elif self.disc == "GD-ROM":
                 keys.append("gdi")
             elif self.disc == "DVD":
-                keys += ["iso", "cso", "zso", "cso2", "zar", "folder"]
+                keys += ["iso", "cso", "zso", "cso2", "zar", "folder", "god"]
             else:
                 keys.append("auto")
             keys.append("verify")
@@ -5862,8 +5862,9 @@ def build_xiso(entries, out_path, read, progress=lambda x: None, stopped=lambda:
     progress(1.0)
 
 
-def xiso_files(path, root_only=False):
-    """-> (base offset, [(path parts as bytes, is_file, absolute offset, size)]) of an XISO or an Xbox disc dump."""
+def xiso_files(path, root_only=False, tables=None):
+    """-> (base offset, [(path parts as bytes, is_file, absolute offset, size)]) of an XISO or an Xbox disc dump.
+    tables: a list that gets the (absolute offset, size) of every directory table read."""
     with open(path, "rb") as f:
         for base in XISO_BASES:
             f.seek(base + 0x10000)
@@ -5882,6 +5883,8 @@ def xiso_files(path, root_only=False):
                 raise UnpackError("this disc image's folders are damaged")
             f.seek(base + sector * XISO_SECTOR)
             tab = f.read(size)
+            if tables is not None:
+                tables.append((base + sector * XISO_SECTOR, size))
             stack = [0]
             visited = set()
             while stack:
@@ -7320,6 +7323,151 @@ def god_check_iso(path):
     if any(e[2] + e[3] > size for e in files):
         raise UnpackError("the disc image ends before one of the game's files does, so the package is incomplete")
     return len(files)
+
+
+# ---- Making a Games on Demand package. The disc's game partition goes in from its first sector (the plain layout above), up to the last byte a file or folder uses, so every
+# sector number in the file system stays right and nothing in it is changed. The console looks for a package in Content/0000000000000000/<title ID>/00007000/, under any name;
+# the media ID is what converters use. The header isn't signed (only Microsoft can do that), so a console has to be modified to accept it. The name and the icon come from
+# nxeart, a small package on newer discs that holds both in the open: the icon inside default.xex is encrypted, and this program holds no key for it.
+GOD_HEADER = 0xB000                                        # the header file's size
+GOD_ICON_MAX = 0x4000                                      # the room for each of its two pictures
+
+
+def xex_ids(head):
+    """The execution ID in the first bytes of a default.xex -> {'media', 'title', 'platform', 'exe', 'disc', 'discs'}, or None when it has none."""
+    try:
+        if head[:4] != b"XEX2":
+            return None
+        for i in range(min(struct.unpack(">I", head[20:24])[0], 4096)):
+            key, off = struct.unpack(">II", head[24 + 8 * i:32 + 8 * i])
+            if key == 0x00040006:
+                media, _ver, _base, title, plat, exe, disc, discs = struct.unpack(">IIIIBBBB", head[off:off + 20])
+                return {"media": media, "title": title, "platform": plat, "exe": exe, "disc": disc, "discs": discs}
+    except struct.error:
+        pass
+    return None
+
+
+def god_source(iso):
+    """What a package made from this Xbox 360 disc image needs to know: {'base', 'size' (bytes used from there on), 'ids', 'name', 'icon'}."""
+    tables = []
+    base, ents = xiso_files(iso, tables=tables)
+    end = max(off + size for off, size in tables + [(o, s) for _p, f, o, s in ents if f and s] + [(base + 0x10000, XISO_SECTOR)])
+    if end > os.path.getsize(iso):
+        raise UnpackError("the disc image ends before one of the game's files does, so it wasn't copied completely")
+    if end - base > GOD_MAX_IMAGE:
+        raise UnpackError("this disc image says its files are further into the disc than any Xbox 360 disc reaches")
+    top = {p[0].lower(): (o, s) for p, f, o, s in ents if f and len(p) == 1}
+    if b"default.xex" not in top:
+        raise UnpackError("this isn't an Xbox 360 disc image (it has no default.xex at its top), so it can't become a Games on Demand package")
+
+    def head(name, n):
+        off, size = top.get(name, (0, 0))
+        with open(iso, "rb") as f:
+            f.seek(off)
+            return f.read(min(n, size))
+    ids = xex_ids(head(b"default.xex", 1 << 20))
+    if ids is None or not ids["title"]:
+        raise UnpackError("the game's default.xex has no title ID, and a console finds a Games on Demand package by that")
+    name, icon = "", b""
+    art = head(b"nxeart", 0x171A + GOD_ICON_MAX)
+    if len(art) > 0x171A and art[:4] in (b"LIVE", b"PIRS", b"CON "):
+        name = _god_text(art[0x1691:0x1691 + 0x80])
+        n = struct.unpack(">I", art[0x1712:0x1716])[0]
+        pic = art[0x171A:0x171A + n]
+        if n <= GOD_ICON_MAX and len(pic) == n and pic[:8] == b"\x89PNG\r\n\x1a\n":
+            icon = pic
+    return {"base": base, "size": end - base, "ids": ids, "name": name, "icon": icon}
+
+
+def god_header(ids, name, icon, blocks, files, total, root):
+    """The header file of a Games on Demand package. root: the hash of the first data file's master table; total: the size of all data files."""
+    h = bytearray(GOD_HEADER)
+    h[0:4] = b"LIVE"
+    h[0x22C:0x234] = b"\xff" * 8                           # not tied to one console or account
+    struct.pack_into(">III", h, 0x340, 0xAD0E, 0x7000, 2)  # the header's own size, Games on Demand, metadata version 2
+    struct.pack_into(">I", h, 0x354, ids["media"])
+    struct.pack_into(">IBBBB", h, 0x360, ids["title"], ids["platform"], ids["exe"], ids["disc"], ids["discs"])
+    h[0x379:0x37D] = bytes((0x24, 5, 5, 0x11))             # the volume descriptor: its size, then cache and thread settings
+    h[0x37D:0x391] = root
+    h[0x392:0x395] = blocks.to_bytes(3, "big")
+    struct.pack_into(">IQI", h, 0x39D, files, total, 1)    # 1: the data is in files beside the header
+    text = name.encode("utf-16-be")[:0x7E]
+    if len(text) >= 2 and 0xD8 <= text[-2] <= 0xDB:        # never half of a character that takes two
+        text = text[:-2]
+    for off in (0x411, 0x1691):
+        h[off:off + len(text)] = text
+    struct.pack_into(">II", h, 0x1712, len(icon), len(icon))
+    for off in (0x171A, 0x571A):
+        h[off:off + len(icon)] = icon
+    h[0x32C:0x340] = hashlib.sha1(h[0x344:]).digest()
+    return bytes(h)
+
+
+def write_god(iso, src, name, header, prog=None, stopped=lambda: False):
+    """Write the package of a disc image: the file `header` and the folder '<header>.data' beside it. src: god_source's findings."""
+    header = Path(header)
+    data = header.with_name(header.name + ".data")
+    data.mkdir(parents=True)
+    sha1 = hashlib.sha1
+    blocks = (src["size"] + GOD_BLOCK - 1) // GOD_BLOCK
+    left, done, masters, total = src["size"], 0, [], 0
+    with open(iso, "rb") as f:
+        f.seek(src["base"])
+        while left > 0:
+            master = bytearray()
+            with open(data / f"Data{len(masters):04d}", "wb") as g:
+                g.write(bytes(GOD_BLOCK))                  # its master table, written at the end
+                for _ in range(GOD_SUBS):
+                    if left <= 0:
+                        break
+                    if stopped():
+                        raise UnpackError("stopped")
+                    n = min(left, GOD_PER_SUB * GOD_BLOCK)
+                    buf = f.read(n)
+                    if len(buf) != n:
+                        raise UnpackError("the disc image is shorter than its file table says")
+                    left -= n
+                    done += n
+                    buf += bytes(-n % GOD_BLOCK)
+                    table = b"".join(sha1(buf[i:i + GOD_BLOCK]).digest() for i in range(0, len(buf), GOD_BLOCK)).ljust(GOD_BLOCK, b"\0")
+                    g.write(table)
+                    g.write(buf)
+                    master += sha1(table).digest()
+                    if prog:
+                        prog(done / src["size"])
+                total += g.tell()
+            masters.append(bytes(master))
+    root = b""
+    for i in range(len(masters) - 1, -1, -1):              # each master table ends with the hash of the next one, so they are finished from the last to the first
+        table = (masters[i] + root).ljust(GOD_BLOCK, b"\0")
+        with open(data / f"Data{i:04d}", "r+b") as g:
+            g.write(table)
+        root = sha1(table).digest()
+    header.write_bytes(god_header(src["ids"], name, src["icon"], blocks, len(masters), total, root))
+
+
+def god_holds(header, iso, src, prog=None, stopped=lambda: False):
+    """True when the package reads back whole (every hash in it matches) and holds exactly the used part of the disc image it was made from."""
+    info = god_info(header)
+    if info is None or info["blocks"] != (src["size"] + GOD_BLOCK - 1) // GOD_BLOCK:
+        return False
+    left = src["size"]
+    with open(iso, "rb") as f:
+        f.seek(src["base"])
+        for data in god_blocks(info, stopped):
+            n = min(left, len(data))
+            if f.read(n) != data[:n] or any(data[n:]):
+                return False
+            left -= n
+            if prog:
+                prog(1 - left / src["size"])
+    return left == 0
+
+
+def god_title(stem):
+    """A game's name from its file name: 'Game (USA) (Disc 1)' -> 'Game'."""
+    return re.sub(r"(\s*[(\[][^()\[\]]*[)\]])+\s*$", "", stem).strip() or stem
 
 
 def xbox_iso_kind(path):
@@ -16239,14 +16387,14 @@ CTX_CD = (".cue", ".gdi", ".toc", ".bin", ".mds", ".mdf", ".nrg", ".ccd", ".img"
 CTX_TARGETS = {**{e: ("chd", "cue", "iso", "pbp", "cdi", "vcd", "cso", "cso2", "zso", "ecm", "verify", "recompress") for e in CTX_CD},
                **{e: ("chd", "iso", "cso", "cso2", "zso") for e in (".cso", ".zso")},
                **{e: ("iso", "rvz", "gcz", "wia", "wbfs", "ciso", "wux", "wud") for e in (".gcm", ".gcz", ".rvz", ".wia", ".wbfs", ".ciso", ".wux", ".wud")},
-               ".iso": ("chd", "cso", "cso2", "zso", "rvz", "gcz", "wia", "wbfs", "ciso", "zar", "folder"), ".zar": ("chd", "iso", "folder"), ".pkg": ("folder",), ".nsp": ("xci", "nsz"), ".xci": ("nsp", "nsz"), ".nsz": ("nsp", "xci"), ".nup": ("folder",), ".3ds": ("z3ds", "cia"), ".cci": ("z3ds", "cia"), ".cxi": ("z3ds",), ".3dsx": ("z3ds",),
+               ".iso": ("chd", "cso", "cso2", "zso", "rvz", "gcz", "wia", "wbfs", "ciso", "zar", "folder", "god"), ".zar": ("chd", "iso", "folder", "god"), ".pkg": ("folder",), ".nsp": ("xci", "nsz"), ".xci": ("nsp", "nsz"), ".nsz": ("nsp", "xci"), ".nup": ("folder",), ".3ds": ("z3ds", "cia"), ".cci": ("z3ds", "cia"), ".cxi": ("z3ds",), ".3dsx": ("z3ds",),
                ".zcci": ("unz3ds",), ".zcxi": ("unz3ds",), ".z3dsx": ("unz3ds",), ".cia": ("cci",),
                **{e: ("n64_z64", "n64_v64", "n64_n64") for e in (".z64", ".v64", ".n64")},
                **{e: ("snes_strip", "snes_add") for e in (".smc", ".sfc")},
                ".smd": ("md_normal",),
                **{e: ("pce_strip", "pce_add") for e in (".pce", ".tg16")},
                **{e: ("nds_trim", "nds_untrim") for e in (".nds", ".dsi")}}
-CTX_FOLDER = ("chd", "cue", "iso", "zar")                              # what a folder's 'Convert to' offers
+CTX_FOLDER = ("chd", "cue", "iso", "zar", "god")                              # what a folder's 'Convert to' offers
 CTX_EXTS = tuple(CTX_TARGETS)                                    # archives are left out on purpose: no menu on every zip
 CTX_BASE = r"Software\Classes\SystemFileAssociations"          # per user (HKCU): no administrator needed, doesn't change what a double-click opens
 CTX_DIR = r"Software\Classes\Directory"
@@ -18008,7 +18156,7 @@ class App:
         self.update_status_idle()
 
     GENERIC_TARGETS = (("chd", "→ CHD"), ("cue", "→ CUE/BIN"), ("iso", "→ ISO"), ("pbp", "→ PlayStation PBP"),
-                       ("cdi", "→ DiscJuggler CDI"), ("vcd", "→ POPStarter VCD"), ("cso", "→ CSO"), ("cso2", "→ CSO version 2 (real PSP only)"), ("zar", "→ ZAR (Xbox 360, PS4; PS3 experimental)"), ("squashfs", "→ SquashFS (PS3, for Batocera)"), ("folder", "→ Game folder (Xbox 360)"), ("zso", "→ ZSO"), ("ecm", "→ ECM"),
+                       ("cdi", "→ DiscJuggler CDI"), ("vcd", "→ POPStarter VCD"), ("cso", "→ CSO"), ("cso2", "→ CSO version 2 (real PSP only)"), ("zar", "→ ZAR (Xbox 360, PS4; PS3 experimental)"), ("squashfs", "→ SquashFS (PS3, for Batocera)"), ("folder", "→ Game folder (Xbox 360)"), ("god", "→ Games on Demand (Xbox 360)"), ("zso", "→ ZSO"), ("ecm", "→ ECM"),
                        ("rvz", "→ RVZ (Wii / GameCube)"), ("wbfs", "→ WBFS (Wii)"), ("gcz", "→ GCZ"), ("wux", "→ WUX (Wii U)"), ("wud", "→ WUD (Wii U)"), ("verify", "Verify (CHD files)"),
                        ("recompress", "Recompress (CHD files)"))
 
@@ -19513,7 +19661,7 @@ class App:
         return (t == "cue" and job.container in ("pbp", "cdi", "image", "ecm")) or \
             (t in ("cso", "cso2", "zso") and (job.container == "cso" or (ext == ".iso" and not job.wrap_cue))) or \
             (t == "iso" and job.container in ("cso", "zar", "xfolder", "ps3folder", "ps3parts", "psppkg", "ps3sqfs")) or (t in ("nup", "nup_raw") and job.container in ("nup", "swfolder")) or \
-            (job.container in ("swnsp", "swxci") and t in ("xci", "nsp", "nsz", "split", "nup", "nup_raw")) or t in ("cue_fix", "art", "zar", "squashfs", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso")
+            (job.container in ("swnsp", "swxci") and t in ("xci", "nsp", "nsz", "split", "nup", "nup_raw")) or t in ("cue_fix", "art", "zar", "squashfs", "folder", "xiso", "z3ds", "unz3ds", "cia", "cci", "n64_z64", "n64_v64", "n64_n64", "n64_check", "snes_strip", "snes_add", "snes_check", "md_normal", "md_smd", "md_check", "pce_strip", "pce_add", "pce_check", "nds_check", "nds_trim", "nds_untrim", "god_iso", "god")
 
     def needs_chdman(self, job):
         """Whether this item's conversion runs chdman: making, reading or checking a CHD, or passing through one. The others work without it."""
@@ -19537,10 +19685,12 @@ class App:
         if job.container == "disc":
             pass
         elif ext == ".chd":
-            if t in ("cso", "cso2", "zso", "ecm", "pbp", "cdi", "vcd", "zar", "folder", "cue_fix") or (t == "iso" and job.disc == "CD"):
+            if t in ("cso", "cso2", "zso", "ecm", "pbp", "cdi", "vcd", "zar", "folder", "god", "cue_fix") or (t == "iso" and job.disc == "CD"):
                 extra = raw                                  # extracted to a temporary folder first
         elif job.kind == "convert":
             extra = raw if job.container else 0              # PBP / CDI / images are unpacked first
+        elif (job.container == "god" and t != "god_iso") or (t == "god" and job.container):
+            extra = raw                                      # through a temporary disc image
         else:
             if not self.direct_extract(job, t):                                   # through a temporary uncompressed CHD
                 extra = raw + (raw if job.container else 0)
@@ -19670,6 +19820,10 @@ class App:
             iso = Path(outdir) / f"{tag}.iso"
             self.xbox_to_xiso(job, iso, prog)
             return iso
+        if job.container == "god":
+            if not iso_ok:
+                raise UnpackError("an Xbox 360 disc is a DVD, and this chdman is too old to make those (get one from MAME 0.255 or later)")
+            return self.package_image(job, outdir, tag, prog)
         if job.container == "ecm":
             out_bin = Path(outdir) / f"{tag}.bin"
             ttype = ecm_decode(job.path, out_bin, prog, stopped) or "MODE1/2352"
@@ -19710,7 +19864,7 @@ class App:
                         self.post("job", job)
                         self.post("progress", pct)
 
-                self.post("log", f"\n{job.path.name}{label}  [{'joining the pieces' if job.container == 'ps3parts' else 'unpacking ' + job.path.suffix[1:].upper()}]", "info")
+                self.post("log", f"\n{job.path.name}{label}  [{'joining the pieces' if job.container == 'ps3parts' else 'unpacking the package' if job.container == 'god' else 'unpacking ' + job.path.suffix[1:].upper()}]", "info")
                 cues.append(self.unpack_job(job, bases[i], out, f"{stem} (Disc {i + 1})" if n > 1 else stem, prog))
         except UnpackError as e:
             if self.stop_flag:
@@ -19761,7 +19915,7 @@ class App:
                         self.post("progress", pct)
 
                 tag = f"{stem} (Disc {i + 1})" if n > 1 else stem
-                self.post("log", f"\n{job.path.name}{label}  [{'joining the pieces' if job.container == 'ps3parts' else 'unpacking ' + job.path.suffix[1:].upper()}]", "info")
+                self.post("log", f"\n{job.path.name}{label}  [{'joining the pieces' if job.container == 'ps3parts' else 'unpacking the package' if job.container == 'god' else 'unpacking ' + job.path.suffix[1:].upper()}]", "info")
                 try:
                     cue = self.unpack_job(job, bases[i], tmp, tag, prog, iso_ok=job.type == "DVD" and self.has_dvd)
                 except UnpackError as e:
@@ -19955,6 +20109,8 @@ class App:
             return self.extract_to_zar(job, o)
         if fmt == "folder":
             return self.extract_to_folder(job, o)
+        if fmt == "god":
+            return self.do_to_god(job, o)
         if fmt == "vcd":
             return self.extract_to_vcd(job, o)
         if fmt == "fix":
@@ -20032,6 +20188,8 @@ class App:
             return self.do_join_ps3(job, o)
         if job.container in PSN_PKG_TARGETS:
             return self.do_psn_pkg(job, o)
+        if t == "god":
+            return self.do_to_god(job, o)
         if t == "zar":
             return self.do_to_zar(job, o)
         if t == "pkg" and job.container == "psnfolder":
@@ -20114,7 +20272,7 @@ class App:
 
             unp = tmp / "unp"
             unp.mkdir()
-            self.post("log", f"\n{job.path.name}  [{'joining the pieces' if job.container == 'ps3parts' else 'unpacking ' + job.path.suffix[1:].upper()}]", "info")
+            self.post("log", f"\n{job.path.name}  [{'joining the pieces' if job.container == 'ps3parts' else 'unpacking the package' if job.container == 'god' else 'unpacking ' + job.path.suffix[1:].upper()}]", "info")
             try:
                 base = pbp_discs(job.path)[0] if job.container == "pbp" else None
                 src = self.unpack_job(job, base, unp, job.home.stem, prog, iso_ok=True)
@@ -20299,6 +20457,97 @@ class App:
         job.status, job.result = "Done", f"→ {out.name}"
         self.post("log", f"OK  {out}  ({fmt_size(job.out_size)}; the same game data as the package, rebuilt as a disc image)", "ok")
         if o["delete_src"]:
+            self.remove_sources(job, o)
+
+    def package_image(self, job, tmp, tag, prog):
+        """The disc image inside a Games on Demand package, as a temporary file in the folder tmp (every block is checked on the way) -> its path."""
+        Path(tmp).mkdir(parents=True, exist_ok=True)
+        iso = Path(tmp) / f"{tag}.iso"
+        god_to_iso(job.god, iso, prog, lambda: self.stop_flag)
+        god_check_iso(iso)
+        return iso
+
+    def do_to_god(self, job, o):
+        """An Xbox 360 disc (an ISO, a ZAR, a game folder or a CHD) -> a Games on Demand package, in the folders a console looks for it in:
+        <title ID>/00007000/<media ID> and <media ID>.data. It is made in a temporary folder and moved into place when it has been checked."""
+        if job.path.suffix.lower() == ".chd" and job.disc != "DVD":
+            job.status, job.result = "Failed (not possible)", f"A Games on Demand package is only possible for an Xbox 360 DVD; this CHD holds a {job.disc} disc."
+            self.post("log", f"{job.path.name}: {job.result}", "err")
+            return
+        base = self.output_path(job, o, ".x").parent
+        tmp = base / f".{job.home.stem[:40]}.chdm_tmp"
+        stop = lambda: self.stop_flag  # noqa: E731
+        shutil.rmtree(tmp, ignore_errors=True)
+        made = []                                              # the folders made here, taken away again if nothing ends up in them
+        self.post("log", f"\n{job.path.name}  [Xbox 360 → Games on Demand package]", "info")
+        try:
+            tmp.mkdir(parents=True)
+            iso = job.path
+            if job.path.suffix.lower() == ".chd":
+                iso = tmp / "t.iso"
+                cmd = [CHDMAN, "extractdvd", "-i", str(job.path), "-o", str(iso), "-f"]
+                self.post("log", "$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd), "cmd")
+                rc = self.run_proc(cmd, job, "Extracting")
+                if self.stop_flag or rc != 0:
+                    job.status = "Stopped" if self.stop_flag else f"Failed (code {rc})"
+                    return
+            elif job.container in ("zar", "xfolder"):
+                iso = tmp / "t.iso"
+                self.xbox_to_xiso(job, iso, self.cso_progress(job, "Building the disc"))
+            src = god_source(iso)
+            ids = src["ids"]
+            name = src["name"] or god_title(job.home.name if job.container == "xfolder" else job.home.stem)
+            folder = base / f"{ids['title']:08X}" / "00007000"
+            out, force, skip = self.handle_exists(job, self.clear_of_inputs(job, folder / f"{ids['media']:08X}", "new"), o)
+            if skip:
+                return
+            data = out.with_name(out.name + ".data")
+            if data.exists() and not force:
+                raise UnpackError(f"there is already a folder {data.name} in {folder}, without the header file that belongs to it. Move it away and try again")
+            new = tmp / out.name
+            write_god(iso, src, name, new, self.cso_progress(job, "Making the package"), stop)
+            if self.verify_wanted():
+                self.post("log", "Reading the package back against the disc…", "info")
+                if not god_holds(new, iso, src, self.cso_progress(job, "Verifying"), stop):
+                    job.status, job.result = "Verify failed", "the package didn't match the disc it was made from; it was discarded."
+                    self.post("log", f"{job.path.name}: {job.result}", "err")
+                    return
+                self.post("log", "Every hash in the package matches, and it holds the same data as the disc.", "ok")
+            for d in (folder.parent, folder):
+                if not d.exists():
+                    d.mkdir()
+                    made.insert(0, d)
+            if force:                                          # the old package goes only now that the new one is good
+                out.unlink(missing_ok=True)
+                if data.exists():
+                    shutil.rmtree(data)
+            os.replace(tmp / data.name, data)
+            os.replace(new, out)
+        except (UnpackError, ValueError) as e:
+            if self.stop_flag:
+                job.status = "Stopped"
+            else:
+                job.status, job.result = "Failed (can't build)", str(e)
+                self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        except OSError as e:
+            job.status, job.result = "Failed (disk)", str(e)
+            self.post("log", f"{job.path.name}: {e}", "err")
+            return
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            for d in made:
+                try:
+                    d.rmdir()                                  # only an empty one goes
+                except OSError:
+                    pass
+        job.out_path = out
+        job.out_size = out.stat().st_size + sum(f.stat().st_size for f in data.iterdir())
+        job.status, job.result = "Done", "→ " + str(out.relative_to(base))
+        disc = f", disc {ids['disc']}" if ids["discs"] > 1 else ""
+        self.post("log", f"OK  {out}  ({name}{disc}; {fmt_size(job.size)} → {fmt_size(job.out_size)})", "ok")
+        self.post("log", f"For the console, copy the folder {folder.parent.name} to Content\\0000000000000000 on its drive. Only a modified Xbox 360 starts a package that Microsoft hasn't signed.", "info")
+        if o["delete_src"] and job.path.suffix.lower() != ".chd":
             self.remove_sources(job, o)
 
     def do_n64(self, job, o):
@@ -20903,8 +21152,10 @@ class App:
         if job.container in VITA_TARGETS or job.container == "vitapkg":
             self.post("log", f"{job.path.name}: no PS Vita emulator or decompilation tool reads a ZAR yet. It keeps the dump's files as they are, "
                              "and Game Format Converter Enhanced turns it back into the folder.", "info")
+        tmp = out.parent / f".{out.stem[:40]}.chdm_tmp"
         try:
-            self.xbox_to_zar(job, part, self.cso_progress(job, "Making ZAR"))
+            iso = self.package_image(job, tmp, "t", self.cso_progress(job, "Rebuilding the disc image")) if job.container == "god" else None
+            self.xbox_to_zar(job, part, self.cso_progress(job, "Making ZAR"), iso=iso)
             os.replace(part, out)
         except UnpackError as e:
             if self.stop_flag:
@@ -20918,6 +21169,8 @@ class App:
             self.post("log", f"{job.path.name}: {e}", "err")
             return
         finally:
+            if job.container == "god":
+                shutil.rmtree(tmp, ignore_errors=True)
             part.unlink(missing_ok=True)
         job.out_path, job.out_size = out, out.stat().st_size
         job.status, job.result = "Done", f"→ {out.name}"
@@ -21926,9 +22179,11 @@ class App:
         created = not out.exists()
         self.post("log", f"\n{job.path.name}  [{job.platform or 'disc'} → game folder]", "info")
         ok = False
+        tmp = out.parent / f".{out.name[:40]}.chdm_tmp"
         try:
+            iso = self.package_image(job, tmp, "t", self.cso_progress(job, "Rebuilding the disc image")) if job.container == "god" else None
             out.mkdir(parents=True, exist_ok=True)
-            self.disc_to_folder(job, out, self.cso_progress(job, "Unpacking"))
+            self.disc_to_folder(job, out, self.cso_progress(job, "Unpacking"), iso=iso)
             ok = True
         except UnpackError as e:
             if self.stop_flag:
@@ -21940,6 +22195,8 @@ class App:
             job.status, job.result = "Failed (disk)", str(e)
             self.post("log", f"{job.path.name}: {e}", "err")
         finally:
+            if job.container == "god":
+                shutil.rmtree(tmp, ignore_errors=True)
             if not ok and created:
                 shutil.rmtree(out, ignore_errors=True)
         if ok:
