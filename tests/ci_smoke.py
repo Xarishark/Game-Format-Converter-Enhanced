@@ -440,6 +440,34 @@ def check_switch_labels(m):
     print("ok  Switch rows: '" + got + "', older update marked, encrypted files without keys flagged")
 
 
+def check_bulk_targets(m):
+    """Setting several files at once: what is offered, how many files each choice fits, and which target each file then gets."""
+    class Row:
+        container = ""
+
+        def __init__(self, name, platform, *keys):
+            self.path, self.platform, self.keys = Path(name), platform, keys
+
+        def available_targets(self):
+            return [(k, m.target_label(k)) for k in self.keys]
+    one = Row("One track.chd", "PS1", "cue", "iso", "verify", "recompress")
+    audio = Row("With audio.chd", "PS1", "cue_split", "cue_single", "verify", "recompress")
+    god = Row("Package", "Xbox 360", "god_iso")
+    ps4, ps5 = Row("a", "PS4", "folder", "zar"), Row("b", "PS5", "zar")
+    discs = Row("Discs.pbp", "PS1", "chd", "chd_d1", "chd_d2")
+    switch = Row("Game.nsp", "Switch", "xci", "nsz")
+    got = {k: (label, picks) for k, label, picks in m.bulk_targets([one, audio, god, ps4, ps5, discs, switch])}
+    assert got["iso"] == ("→ ISO", {one: "iso", god: "god_iso"}), got["iso"]
+    assert got["cue"] == ("→ CUE/BIN", {one: "cue", audio: "cue_split"}), got["cue"]
+    assert got["zar"] == ("→ ZAR", {ps4: "zar", ps5: "zar"}), got["zar"]
+    assert got["chd"][1] == {discs: "chd"} and not any(k.startswith("chd_d") for k in got), list(got)
+    assert got["nsz"][1] == {switch: "nsz"}, "formats of every console are offered"
+    checks = [m.is_check(k) for k in got]
+    assert checks == sorted(checks) and any(checks), list(got)
+    assert m.bulk_targets([]) == []
+    print("ok  set together:", ", ".join(got))
+
+
 def main():
     m = load_program()
     with tempfile.TemporaryDirectory(prefix="gfce-ci-") as t:
@@ -448,6 +476,7 @@ def main():
         check_version(m)
         check_updater(m)
         check_switch_labels(m)
+        check_bulk_targets(m)
         check_accented_names(m, tmp)
         check_squashfs_module(m, tmp)
         check_n64(tmp)
