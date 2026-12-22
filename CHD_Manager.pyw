@@ -4580,7 +4580,7 @@ TARGET_LABELS = {"chd": "→ CHD", "cue": "→ CUE/BIN", "cue_split": "→ CUE/B
                  "nds_check": "Check DS ROM (header and size)", "nds_trim": "→ .nds (trimmed: the padding removed)", "nds_untrim": "→ .nds (full size: padded with 0xFF)",
                  "pce_strip": "→ .pce (copier header removed)", "pce_add": "→ .pce (copier header added)", "pce_check": "Check PC Engine ROM (structure only)",
                  "md_normal": "→ .md (normal layout)", "md_smd": "→ .smd (shuffled, with header)", "md_check": "Check Mega Drive ROM (checksum only)",
-                 "god_iso": "→ ISO (Xbox 360 disc image, for Xenia)", "god": "→ Games on Demand package (for a modified Xbox 360, and Xenia)", "squashfs": "→ SquashFS (PS3, for Batocera)"}
+                 "god_iso": "→ ISO (Xbox 360 disc image, for Xenia)", "god": "→ Games on Demand (modified Xbox 360)", "squashfs": "→ SquashFS (PS3, for Batocera)"}
 PSP_DROP = [False]          # the setting that leaves the firmware UPDATE folder out of PSP images (it makes the result differ from the original)
 
 
