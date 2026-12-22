@@ -51,7 +51,9 @@ Everything in this section is by Xarishark and is not in the original project. *
 - **A Linux AppImage:** one file with Python, Tk and chdman inside, so it runs on Bazzite, SteamOS and other systems where nothing can be installed. It keeps its settings next to itself and updates itself. See [Linux](#linux-experimental).
 - **Version numbers follow the original's:** the first three numbers are the original's version this fork is based on, and a fourth counts this fork's own releases on top of it: 2.1.1.1 is the original's 2.1.1 plus this fork's first release of its own, then 2.1.1.2 and so on. Once the original's next version is merged in, this fork releases it under the same number (2.1.2), then 2.1.2.1. The updater reads this repository's releases and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2, so every one is offered. See [Versioning](#versioning).
 
-## Coming in the next release
+## What's new in 2.1.1.4
+
+This fork's fourth release of its own on top of 2.1.1.
 
 - **Xbox 360 games to Games on Demand:** an ISO, a ZAR, a game folder or a CHD becomes a Games on Demand package, the form a modified Xbox 360 plays a game in from its own drive. A package can now also become a CHD, a ZAR or a game folder, not only an ISO. The result is a folder named after the game's title ID; copy it to `Content\0000000000000000` on the console's drive. The unused end of the disc is left out, so it is often much smaller than the ISO. Every package is read back against the disc after it is made. The game's name and icon are taken from the disc when it has them in the open (newer discs do); otherwise the name comes from the file name and there is no icon. A console that hasn't been modified refuses these packages, because only Microsoft can sign them.
 - **One format for the whole list:** a *Set all to* button chooses once what every file becomes, for example ISO for a list of CHDs. To change only some files, select them, right-click and use *Convert selected to* ([#43](https://github.com/Xarishark/Game-Format-Converter-Enhanced/issues/43)).
@@ -440,6 +442,7 @@ This fork **follows the original project's version numbers** ([Game Format Conve
 | 2.1.1.1 | This fork's first release of its own on top of 2.1.1 |
 | 2.1.1.2 | Its second |
 | 2.1.1.3 | Its third |
+| 2.1.1.4 | Its fourth |
 | 2.1.2 | The original's 2.1.2 merged in, with everything above |
 | 2.1.2.1 | This fork's first release of its own on top of 2.1.2 |
 
