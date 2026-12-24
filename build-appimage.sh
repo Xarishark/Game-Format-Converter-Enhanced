@@ -143,7 +143,7 @@ done
 # pulls the log's text far apart with fonts like Noto Sans Mono (the default on Fedora and Bazzite).
 get "https://www.x.org/releases/individual/lib/libXft-$XFT_VER.tar.gz" "libXft-$XFT_VER.tar.gz" "$XFT_SHA"
 rm -rf "$work/xft" && mkdir -p "$work/xft"
-tar -xzf "$cache/libXft-$XFT_VER.tar.gz" -C "$work/xft" --strip-components=1
+tar -xzf "$cache/libXft-$XFT_VER.tar.gz" -C "$work/xft" --strip-components=1 --no-same-owner      # (or the unpacked files belong to an odd user outside the container)
 (cd "$work/xft" && ./configure --prefix=/usr --disable-static && make -j"$(nproc)") >"$work/xft-build.log" 2>&1 \
     || { tail -40 "$work/xft-build.log"; echo "The libXft build failed (whole log: build/appimage/xft-build.log)." >&2; exit 1; }
 strip --strip-unneeded -o "$app/usr/lib/libXft.so.2" "$work/xft/src/.libs/libXft.so.2"
