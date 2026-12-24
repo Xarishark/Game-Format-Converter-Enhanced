@@ -856,13 +856,13 @@ def release_notes_lines(body):
         line = raw.rstrip()
         m = re.match(r"(#{1,6})\s+(.*)", line)
         if m:
-            skip = bool(re.match(r"(downloads|checksums)\b", m.group(2), re.I))
+            skip = bool(re.match(r"(downloads|checksums|sha-?256)\b", m.group(2), re.I))
             if not skip:
                 while out and not out[-1][0]:          # a heading has its own space above it
                     out.pop()
                 out.append((m.group(2), "h1" if len(m.group(1)) <= 2 else "h2"))
             continue
-        if skip or line.lstrip().startswith("|"):
+        if skip or line.lstrip().startswith("|") or re.fullmatch(r"\s*-{3,}", line):
             continue
         kind = ""
         if line.startswith(">"):
