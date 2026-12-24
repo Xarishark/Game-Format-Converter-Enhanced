@@ -1,5 +1,6 @@
 """Reads the report a built program writes with --smoke (see smoke_test in CHD_Manager.pyw) and fails unless it is the right
-version and its test conversion (a small ISO to CHD with the bundled chdman, verified) worked. Used by the release workflow."""
+version, its test conversion (a small ISO to CHD with the bundled chdman, verified) worked and, in the AppImage, drag and drop
+loads. Used by the release workflow."""
 import json
 import sys
 
@@ -16,6 +17,8 @@ if r.get("app_version") != version:
     problems.append(f"it says it is {r.get('app_version')}, not {version}")
 if r.get("status") != "Done" or not r.get("chd_made"):
     problems.append(f"the test conversion didn't finish (status {r.get('status')!r}, CHD made: {r.get('chd_made')})")
+if "drag_drop" in r and not r["drag_drop"]:       # (only the AppImage reports it)
+    problems.append(f"drag and drop (tkdnd) didn't load: {r.get('drag_drop_error')}")
 if problems:
     sys.exit("Self-check failed: " + "; ".join(problems))
 print("Self-check passed.")

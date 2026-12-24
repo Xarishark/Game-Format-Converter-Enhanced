@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds the Linux AppImage:  dist/Game-Format-Converter-Enhanced-<version>-<x86_64 or aarch64>.AppImage
 # for the machine it runs on: an x86_64 Linux makes the x86_64 AppImage, an ARM64 (aarch64) Linux the aarch64 one.
-# One file with everything inside: the program, Python with Tk (python-build-standalone), zstandard, chdman built from
-# MAME's source, and gameInfo.db. Nothing has to be installed to run it (Bazzite, SteamOS and other image-based systems too).
+# One file with everything inside: the program, Python with Tk (python-build-standalone), tkdnd (drag and drop), zstandard,
+# chdman built from MAME's source, and gameInfo.db. Nothing has to be installed to run it (Bazzite, SteamOS and other image-based systems too).
 #
 # Usage, on any x86_64 or aarch64 Linux with podman or docker:   ./build-appimage.sh
 # The build runs inside Ubuntu 22.04, so the AppImage runs on Linux from 2022 on (glibc 2.35 or newer).
@@ -41,6 +41,8 @@ TKSRC_SHA_tkinter_h=e3ee25f18ddc2a6e3d48ebec11672d46729e9802250129b701504d20c710
 TKSRC_SHA_clinic__tkinter_c_h=7b7a43ef4badd3adf25a65867433458ab9e94438d07d0aac562abc8f3fe4c8bd
 XFT_VER=2.3.8
 XFT_SHA=32e48fe2d844422e64809e4e99b9d8aed26c1b541a5acf837c5037b8d9f278a8
+TKDND_VER=2.9.5
+TKDND_SHA=7ab2d1d7c0f57a5dc7f6d5542895b44762a31a01621c9d7f80f3bbd67c7bcc39
 TOOL_URL=https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$ARCH.AppImage
 RUNTIME_URL=https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$ARCH
 RUNTIME_LICENSE_SHA=aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1
@@ -67,7 +69,7 @@ if [ -n "${UBUNTU_MIRROR:-}" ]; then      # e.g. UBUNTU_MIRROR=http://mirrors.ed
 fi
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends build-essential python3 curl ca-certificates file icoutils \
-    pkg-config libsdl2-dev libfontconfig-dev tk8.6-dev libxss1 patchelf >/dev/null 2>&1   # (MAME's project generator asks for SDL even when only its tools are built)
+    pkg-config libsdl2-dev libfontconfig-dev tk8.6-dev libxcursor-dev libxss1 patchelf >/dev/null 2>&1   # (MAME's project generator asks for SDL even when only its tools are built)
 
 get() {   # get URL FILE SHA256: download into the cache (once) and check it
     if [ ! -f "$cache/$2" ]; then
@@ -83,6 +85,7 @@ get "$PY_URL" "$PY_FILE" "$PY_SHA"
 [ -f "$cache/$ZSTD_WHL" ] || zstd_url=$(curl -sSf https://pypi.org/pypi/zstandard/0.25.0/json \
     | python3 -c "import sys, json; print(next(u['url'] for u in json.load(sys.stdin)['urls'] if u['filename'] == '$ZSTD_WHL'))")
 get "${zstd_url:-}" "$ZSTD_WHL" "$ZSTD_SHA"
+get "https://github.com/petasis/tkdnd/archive/refs/tags/tkdnd-release-test-v$TKDND_VER.tar.gz" "tkdnd-$TKDND_VER.tar.gz" "$TKDND_SHA"
 get "$TOOL_URL" "appimagetool-$ARCH.AppImage" "$TOOL_SHA"
 get "$RUNTIME_URL" "runtime-$ARCH" "$RUNTIME_SHA"
 gamedb=$(python3 - "$root/CHD_Manager.pyw" <<'EOF'
@@ -134,9 +137,9 @@ inc=$(echo "$app"/usr/python/include/python3.*)
 gcc -O2 -shared -fPIC -DWITH_APPINIT=1 -DPy_BUILD_CORE_MODULE -I"$inc" -I"$inc/internal" -I/usr/include/tcl8.6 -o "$lib/lib-dynload/$(basename "$lib"/lib-dynload/_tkinter*.so)" \
     "$work/_tkinter.c" "$work/tkappinit.c" -ltk8.6 -ltcl8.6 -Wl,--disable-new-dtags,-rpath,'$ORIGIN/../../../../lib'
 mkdir -p "$app/usr/lib" "$app/usr/share/tcltk"
-for l in libtk8.6.so libtcl8.6.so libXss.so.1 libXrender.so.1; do cp -L "/usr/lib/$ARCH-linux-gnu/$l" "$app/usr/lib/"; done
+for l in libtk8.6.so libtcl8.6.so libXss.so.1 libXrender.so.1 libXcursor.so.1 libXfixes.so.3; do cp -L "/usr/lib/$ARCH-linux-gnu/$l" "$app/usr/lib/"; done
 cp -r /usr/share/tcltk/tcl8.6 /usr/share/tcltk/tk8.6 "$app/usr/share/tcltk/"
-for p in libtcl8.6 libtk8.6 libxss1 libxrender1; do      # their licenses travel with them
+for p in libtcl8.6 libtk8.6 libxss1 libxrender1 libxcursor1 libxfixes3; do      # their licenses travel with them
     mkdir -p "$app/usr/share/doc/$p" && cp "/usr/share/doc/$p/copyright" "$app/usr/share/doc/$p/"
 done
 # libXft is built here: Ubuntu 22.04's older one spaces every letter of a monospace font by the font's widest glyph, which
@@ -148,6 +151,19 @@ tar -xzf "$cache/libXft-$XFT_VER.tar.gz" -C "$work/xft" --strip-components=1 --n
     || { tail -40 "$work/xft-build.log"; echo "The libXft build failed (whole log: build/appimage/xft-build.log)." >&2; exit 1; }
 strip --strip-unneeded -o "$app/usr/lib/libXft.so.2" "$work/xft/src/.libs/libXft.so.2"
 mkdir -p "$app/usr/share/doc/libxft2" && cp "$work/xft/COPYING" "$app/usr/share/doc/libxft2/copyright"
+# Drag and drop: Tk has none of its own on Linux, the tkdnd package adds it. Built from source, because Ubuntu 22.04's tkdnd (2.6)
+# garbles every path with a non-English letter in it. It sits next to tcl8.6, where Tcl looks for packages by itself.
+rm -rf "$work/tkdnd" && mkdir -p "$work/tkdnd"
+tar -xzf "$cache/tkdnd-$TKDND_VER.tar.gz" -C "$work/tkdnd" --strip-components=1 --no-same-owner
+(cd "$work/tkdnd" && ./configure --with-tcl=/usr/lib/tcl8.6 --with-tk=/usr/lib/tk8.6 && make) >"$work/tkdnd-build.log" 2>&1 \
+    || { tail -40 "$work/tkdnd-build.log"; echo "The tkdnd build failed (whole log: build/appimage/tkdnd-build.log)." >&2; exit 1; }
+dnd=$app/usr/share/tcltk/tkdnd$TKDND_VER
+mkdir -p "$dnd" "$app/usr/share/doc/tkdnd"
+cp "$work/tkdnd/pkgIndex.tcl" "$work"/tkdnd/library/*.tcl "$dnd/"
+strip -o "$dnd/libtkdnd$TKDND_VER.so" "$work/tkdnd/libtkdnd$TKDND_VER.so"
+patchelf --set-rpath '$ORIGIN/../../../lib' "$dnd/libtkdnd$TKDND_VER.so"
+patchelf --set-rpath '$ORIGIN' "$app/usr/lib/libXcursor.so.1"
+cp "$work/tkdnd/license.terms" "$app/usr/share/doc/tkdnd/"
 get "https://raw.githubusercontent.com/AppImage/type2-runtime/20251108/LICENSE" type2-runtime-LICENSE "$RUNTIME_LICENSE_SHA"
 mkdir -p "$app/usr/share/doc/appimage-runtime" && cp "$cache/type2-runtime-LICENSE" "$app/usr/share/doc/appimage-runtime/LICENSE"
 rm -rf "$app"/usr/python/lib/libtcl9* "$app"/usr/python/lib/tcl9* "$app"/usr/python/lib/tk9* "$app"/usr/python/lib/itcl* "$app"/usr/python/lib/thread*
@@ -201,6 +217,9 @@ fi
 "$app/AppRun" cli --version
 env -i "$py" -I -c "import _tkinter, zstandard; print('Tk', _tkinter.TK_VERSION, '+ zstandard', zstandard.__version__)"
 ldd "$lib"/lib-dynload/_tkinter*.so | grep -E "not found|=> /usr/lib/$ARCH" && { echo "The Tk bridge doesn't load only the bundled Tk." >&2; exit 1; } || true
+if ldd "$dnd/libtkdnd$TKDND_VER.so" | grep -E "not found|libXcursor.* => /(usr/)?lib/"; then
+    echo "tkdnd doesn't load the bundled libXcursor." >&2; exit 1
+fi
 
 echo "== AppImage"
 out=$root/dist/Game-Format-Converter-Enhanced-$ver-$ARCH.AppImage
