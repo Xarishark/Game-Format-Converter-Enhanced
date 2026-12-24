@@ -1387,7 +1387,9 @@ The AppImage holds, besides the program:
   zstandard         the Python package; license as in its section above.
   Tcl/Tk 8.6        from Ubuntu 22.04 (libtcl8.6, libtk8.6), so the window can use
                     the desktop's fonts; Tcl/Tk license (BSD-style), as in section 3.
-  libXft, libXss,   from Ubuntu 22.04 (X.Org, MIT/X11-style licenses).
+  libXft 2.3.8      built from the X.Org source code (https://www.x.org/releases/
+                    individual/lib/); MIT/X11-style license.
+  libXss,           from Ubuntu 22.04 (X.Org, MIT/X11-style licenses).
   libXrender
   libSDL2-2.0.so.0  not SDL: a few lines written for this project that stand in for the SDL
                     clipboard functions chdman is linked with (it never uses them).
