@@ -48,7 +48,7 @@ except ImportError:                             # a Python without tkinter (a se
     filedialog = messagebox = ttk = None
 
 APP_NAME = "Game Format Converter Enhanced"          # this fork's name, so it isn't mistaken for the original; files, menus and the .exe keep the old name
-APP_VER = "2.1.1.4"
+APP_VER = "2.1.2.1"
 FROZEN = getattr(sys, "frozen", False)          # True when running as the packaged .exe
 HERE = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
 BUNDLE = HERE                                   # where the program's own files are (the same as HERE, except in the AppImage)
@@ -856,13 +856,13 @@ def release_notes_lines(body):
         line = raw.rstrip()
         m = re.match(r"(#{1,6})\s+(.*)", line)
         if m:
-            skip = bool(re.match(r"(downloads|checksums)\b", m.group(2), re.I))
+            skip = bool(re.match(r"(downloads|checksums|sha-?256)\b", m.group(2), re.I))
             if not skip:
                 while out and not out[-1][0]:          # a heading has its own space above it
                     out.pop()
                 out.append((m.group(2), "h1" if len(m.group(1)) <= 2 else "h2"))
             continue
-        if skip or line.lstrip().startswith("|"):
+        if skip or line.lstrip().startswith("|") or re.fullmatch(r"\s*-{3,}", line):
             continue
         kind = ""
         if line.startswith(">"):
