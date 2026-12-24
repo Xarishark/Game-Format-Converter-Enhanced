@@ -18255,7 +18255,7 @@ class App:
         def walk(w):
             yield w
             for c in w.winfo_children():
-                if not isinstance(c, tk.Toplevel):
+                if not isinstance(c, (tk.Toplevel, tk.Menu)):       # (registering a menu would put it on the screen, and leave it there)
                     yield from walk(c)
 
         for w in walk(win):
