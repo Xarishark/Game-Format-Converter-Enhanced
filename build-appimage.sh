@@ -39,6 +39,8 @@ TKSRC_SHA__tkinter_c=a52ac62ff1a6e09d9bed70be4043d08cadfb2dd5a3e9b1a8f010fb28843
 TKSRC_SHA_tkappinit_c=27f8a06f46cd8e4578999f7e3edbd862dfc18a98b2085a367afaf7c59899bb93
 TKSRC_SHA_tkinter_h=e3ee25f18ddc2a6e3d48ebec11672d46729e9802250129b701504d20c710abb4
 TKSRC_SHA_clinic__tkinter_c_h=7b7a43ef4badd3adf25a65867433458ab9e94438d07d0aac562abc8f3fe4c8bd
+XFT_VER=2.3.8
+XFT_SHA=32e48fe2d844422e64809e4e99b9d8aed26c1b541a5acf837c5037b8d9f278a8
 TOOL_URL=https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$ARCH.AppImage
 RUNTIME_URL=https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$ARCH
 RUNTIME_LICENSE_SHA=aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1
@@ -132,11 +134,20 @@ inc=$(echo "$app"/usr/python/include/python3.*)
 gcc -O2 -shared -fPIC -DWITH_APPINIT=1 -DPy_BUILD_CORE_MODULE -I"$inc" -I"$inc/internal" -I/usr/include/tcl8.6 -o "$lib/lib-dynload/$(basename "$lib"/lib-dynload/_tkinter*.so)" \
     "$work/_tkinter.c" "$work/tkappinit.c" -ltk8.6 -ltcl8.6 -Wl,--disable-new-dtags,-rpath,'$ORIGIN/../../../../lib'
 mkdir -p "$app/usr/lib" "$app/usr/share/tcltk"
-for l in libtk8.6.so libtcl8.6.so libXft.so.2 libXss.so.1 libXrender.so.1; do cp -L "/usr/lib/$ARCH-linux-gnu/$l" "$app/usr/lib/"; done
+for l in libtk8.6.so libtcl8.6.so libXss.so.1 libXrender.so.1; do cp -L "/usr/lib/$ARCH-linux-gnu/$l" "$app/usr/lib/"; done
 cp -r /usr/share/tcltk/tcl8.6 /usr/share/tcltk/tk8.6 "$app/usr/share/tcltk/"
-for p in libtcl8.6 libtk8.6 libxft2 libxss1 libxrender1; do      # their licenses travel with them
+for p in libtcl8.6 libtk8.6 libxss1 libxrender1; do      # their licenses travel with them
     mkdir -p "$app/usr/share/doc/$p" && cp "/usr/share/doc/$p/copyright" "$app/usr/share/doc/$p/"
 done
+# libXft is built here: Ubuntu 22.04's older one spaces every letter of a monospace font by the font's widest glyph, which
+# pulls the log's text far apart with fonts like Noto Sans Mono (the default on Fedora and Bazzite).
+get "https://www.x.org/releases/individual/lib/libXft-$XFT_VER.tar.gz" "libXft-$XFT_VER.tar.gz" "$XFT_SHA"
+rm -rf "$work/xft" && mkdir -p "$work/xft"
+tar -xzf "$cache/libXft-$XFT_VER.tar.gz" -C "$work/xft" --strip-components=1
+(cd "$work/xft" && ./configure --prefix=/usr --disable-static && make -j"$(nproc)") >"$work/xft-build.log" 2>&1 \
+    || { tail -40 "$work/xft-build.log"; echo "The libXft build failed (whole log: build/appimage/xft-build.log)." >&2; exit 1; }
+strip --strip-unneeded -o "$app/usr/lib/libXft.so.2" "$work/xft/src/.libs/libXft.so.2"
+mkdir -p "$app/usr/share/doc/libxft2" && cp "$work/xft/COPYING" "$app/usr/share/doc/libxft2/copyright"
 get "https://raw.githubusercontent.com/AppImage/type2-runtime/20251108/LICENSE" type2-runtime-LICENSE "$RUNTIME_LICENSE_SHA"
 mkdir -p "$app/usr/share/doc/appimage-runtime" && cp "$cache/type2-runtime-LICENSE" "$app/usr/share/doc/appimage-runtime/LICENSE"
 rm -rf "$app"/usr/python/lib/libtcl9* "$app"/usr/python/lib/tcl9* "$app"/usr/python/lib/tk9* "$app"/usr/python/lib/itcl* "$app"/usr/python/lib/thread*
