@@ -177,6 +177,144 @@ def open_folder(path, select=False):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+class DesktopFileDialogs:
+    """tkinter.filedialog for Linux, with the desktop's own file window. Tk draws its own there (a bare list, no places, no previews), so KDE's
+    kdialog or GNOME's zenity is asked instead, whichever fits the desktop; Tk's is only the fallback for a system with neither."""
+
+    @staticmethod
+    def programs():
+        order = ["zenity", "kdialog"]
+        if re.search(r"kde|lxqt", os.environ.get("XDG_CURRENT_DESKTOP", ""), re.I):
+            order.reverse()
+        return [(name, path) for name, path in ((n, shutil.which(n)) for n in order) if path]
+
+    @staticmethod
+    def patterns(spec):
+        """'*.pbp' -> ['*.pbp', '*.PBP']: file names are case-sensitive here. '*.*' is Windows' way to say every file."""
+        spec = spec.split() if isinstance(spec, str) else spec
+        return list(dict.fromkeys(p for s in spec for p in (("*",) if s in ("*", "*.*") else (s, s.lower(), s.upper()))))
+
+    @classmethod
+    def command(cls, name, path, kind, title, start, filetypes, window):
+        """The command line that asks for kind: 'open', 'many', 'folder' or 'save'. start: a folder (ends with /) or the file name to suggest."""
+        types = [(label, cls.patterns(spec)) for label, spec in filetypes]
+        if name == "kdialog":
+            cmd = [path, "--title", title] + (["--attach", str(window)] if window else [])
+            if kind == "folder":
+                return cmd + ["--getexistingdirectory", start]
+            if kind == "many":
+                cmd += ["--multiple", "--separate-output"]
+            cmd += ["--getsavefilename" if kind == "save" else "--getopenfilename", start]
+            return cmd + (["|".join(f"{label} ({' '.join(pats)})" for label, pats in types)] if types else [])
+        cmd = [path, "--file-selection", f"--title={title}", f"--filename={start}"]
+        cmd += {"folder": ["--directory"], "many": ["--multiple", "--separator=\n"], "save": ["--save", "--confirm-overwrite"]}.get(kind, [])
+        return cmd + [f"--file-filter={label} | {' '.join(pats)}" for label, pats in types]
+
+    @staticmethod
+    def window_id(w):
+        """The X window the window manager knows w by (Tk puts its own window inside that one), so the dialog stays above it. 0: unknown."""
+        try:
+            x = ctypes.CDLL("libX11.so.6")
+            x.XOpenDisplay.restype = ctypes.c_void_p
+            x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong] + [ctypes.c_void_p] * 4
+            x.XFree.argtypes = x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            display = x.XOpenDisplay(None)
+            if not display:
+                return 0
+            root, parent, kids, n = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p(), ctypes.c_uint()
+            ok = x.XQueryTree(display, w.winfo_id(), *(ctypes.byref(v) for v in (root, parent, kids, n)))
+            if kids:
+                x.XFree(kids)
+            x.XCloseDisplay(display)
+            return parent.value if ok and parent.value != root.value else 0
+        except (OSError, AttributeError):
+            return 0
+
+    @staticmethod
+    def run(cmd, w, env):
+        """Run the dialog while the program's window keeps drawing but takes no clicks or keys. Returns (exit code, the paths it printed)."""
+        with tempfile.TemporaryFile() as out:           # a file, not a pipe: a long selection would fill a pipe and hang both
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL, env=env)
+            try:
+                focused = w.focus_get()
+            except KeyError:                            # the focus is in a widget Tk made itself (an open menu)
+                focused = None
+            try:
+                grabbed, shield = w.grab_current(), tk.Frame(w, width=1, height=1)
+                shield.place(x=0, y=0)
+                shield.update()
+                shield.grab_set()
+                shield.focus_set()
+                while proc.poll() is None:
+                    w.update()
+                    if not shield.winfo_exists():       # (update itself doesn't fail when the window is gone)
+                        raise tk.TclError("the window was closed")
+                    time.sleep(0.02)
+                shield.destroy()
+                if grabbed:
+                    grabbed.grab_set()
+                if focused:
+                    focused.focus_set()
+            except tk.TclError:                         # the window was closed meanwhile: the dialog goes with it
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait()
+            out.seek(0)
+            return proc.returncode, [p.rstrip("/") or "/" for p in os.fsdecode(out.read()).split("\n") if p]     # (kdialog ends a folder with /)
+
+    def ask(self, kind, fallback, options):
+        w = (options.get("parent") or tk._get_default_root()).winfo_toplevel()
+        start = str(options.get("initialdir") or "")
+        start = (start if os.path.isdir(start) else str(Path.home())).rstrip("/") + "/" + (options.get("initialfile") or "")
+        title = options.get("title") or ("Save as" if kind == "save" else "Open")
+        for name, path in self.programs():
+            env, window = dict(os.environ), self.window_id(w) if name == "kdialog" else 0
+            if window:
+                env["QT_QPA_PLATFORM"] = "xcb"          # Tk's window is an X11 one, and only an X11 dialog can be attached to it
+            try:
+                code, paths = self.run(self.command(name, path, kind, title, start, options.get("filetypes") or [], window), w, env)
+            except OSError:
+                continue
+            if code == 0 and paths:
+                return paths
+            if code in (0, 1, -15):                     # cancelled, or closed with the program; anything else: it couldn't open, so the next one is tried
+                return []
+        try:                                            # Tk's own dialog lists every hidden file and folder unless told not to
+            try:
+                w.tk.call("tk_getOpenFile", "-foobar")  # (an error on purpose: it loads the dialog's variables)
+            except tk.TclError:
+                pass
+            w.tk.call("set", "::tk::dialog::file::showHiddenBtn", "1")
+            w.tk.call("set", "::tk::dialog::file::showHiddenVar", "0")
+        except tk.TclError:
+            pass
+        got = fallback(**options)
+        return [str(p) for p in got] if isinstance(got, (tuple, list)) else [str(got)] if got else []
+
+    def askopenfilename(self, **options):
+        return next(iter(self.ask("open", tk_filedialog.askopenfilename, options)), "")
+
+    def askopenfilenames(self, **options):
+        return tuple(self.ask("many", tk_filedialog.askopenfilenames, options))
+
+    def askdirectory(self, **options):
+        return next(iter(self.ask("folder", tk_filedialog.askdirectory, options)), "")
+
+    def asksaveasfilename(self, **options):
+        p = next(iter(self.ask("save", tk_filedialog.asksaveasfilename, options)), "")
+        ext = options.get("defaultextension", "")
+        if not p or not ext or Path(p).suffix:
+            return p
+        p += ext                                        # the dialog asked about replacing the name as typed, not this one
+        return p if not os.path.exists(p) or messagebox.askyesno(APP_NAME, f"{Path(p).name} already exists. Replace it?") else ""
+
+
+tk_filedialog = filedialog
+if filedialog and sys.platform.startswith("linux"):
+    filedialog = DesktopFileDialogs()
+
+
 def fmt_size(n):
     n = float(n or 0)
     for unit in ("B", "KB", "MB", "GB", "TB"):
