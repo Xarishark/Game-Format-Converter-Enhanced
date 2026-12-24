@@ -548,6 +548,20 @@ def check_bulk_targets(m):
     print("ok  set together:", ", ".join(got))
 
 
+def check_file_dialogs(m):
+    """Linux: what the desktop's file window is asked for (the window itself needs a desktop, so it isn't opened here)."""
+    d, types = m.DesktopFileDialogs, [("PBP files", "*.pbp"), ("All files", "*.*")]
+    assert d.command("kdialog", "kdialog", "many", "Add", "/roms/", types, 7) == [
+        "kdialog", "--title", "Add", "--attach", "7", "--multiple", "--separate-output", "--getopenfilename", "/roms/",
+        "PBP files (*.pbp *.PBP)|All files (*)"]
+    assert d.command("zenity", "zenity", "many", "Add", "/roms/", types, 0) == [
+        "zenity", "--file-selection", "--title=Add", "--filename=/roms/", "--multiple", "--separator=\n",
+        "--file-filter=PBP files | *.pbp *.PBP", "--file-filter=All files | *"]
+    assert d.command("kdialog", "kdialog", "folder", "Add", "/roms/", [], 0)[-2:] == ["--getexistingdirectory", "/roms/"]
+    assert "--directory" in d.command("zenity", "zenity", "folder", "Add", "/roms/", [], 0)
+    print("ok  the desktop's file windows are asked for the right thing")
+
+
 def main():
     m = load_program()
     with tempfile.TemporaryDirectory(prefix="gfce-ci-") as t:
@@ -557,6 +571,7 @@ def main():
         check_updater(m)
         check_switch_labels(m)
         check_bulk_targets(m)
+        check_file_dialogs(m)
         check_accented_names(m, tmp)
         check_squashfs_module(m, tmp)
         check_n64(tmp)
