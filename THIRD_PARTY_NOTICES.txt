@@ -1389,8 +1389,12 @@ The AppImage holds, besides the program:
                     the desktop's fonts; Tcl/Tk license (BSD-style), as in section 3.
   libXft 2.3.8      built from the X.Org source code (https://www.x.org/releases/
                     individual/lib/); MIT/X11-style license.
+  tkdnd 2.9.5       drag and drop for Tk, by Georgios Petasis (https://github.com/petasis/tkdnd),
+                    built from its source; Tcl/Tk-style license (BSD-style).
   libXss,           from Ubuntu 22.04 (X.Org, MIT/X11-style licenses).
-  libXrender
+  libXrender,
+  libXcursor,
+  libXfixes
   libSDL2-2.0.so.0  not SDL: a few lines written for this project that stand in for the SDL
                     clipboard functions chdman is linked with (it never uses them).
   gameInfo.db       from the PSXPackager project (MIT), as in the Windows zip.

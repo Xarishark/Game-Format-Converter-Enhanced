@@ -24011,6 +24011,12 @@ def smoke_test(outfile):
             app = App(root, silent=True)
             app.v["theme"].set("light")
         report["window"] = root is not None
+        if APPIMAGE and root is not None:            # the AppImage brings its own tkdnd: a release where it doesn't load must not go out
+            try:
+                report["drag_drop"] = str(root.tk.eval("package require tkdnd"))
+            except tk.TclError as e:
+                report["drag_drop"] = ""
+                report["drag_drop_error"] = str(e)
         report.update(chdman=CHDMAN, chdman_version=app.chd_version, has_dvd=app.has_dvd)
         iso = tmp / "Smoke Test.iso"
         iso.write_bytes((b"CHD MANAGER SMOKE TEST " * 100)[:2048] * 600)
