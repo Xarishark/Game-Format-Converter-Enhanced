@@ -238,6 +238,8 @@ Windows 10/11, 64-bit (x64), or Windows 11 on ARM. Python is not needed. Setting
 
 It needs `python3` with tkinter (the command line works without tkinter) and a `chdman` (for example the `mame-tools` package). Optional: `tkdnd` for drag and drop, `python3-zstandard` for RVZ, ZSO, ZAR, NUP and the 3DS compressed formats. The Windows-only parts are replaced or switched off (your desktop's trash instead of the Recycle Bin, no chdman updater). Settings, the log and the right-click menu (a KDE Dolphin service menu, GNOME Files scripts and an "Open with" entry, all inside your own `~/.local/share`) work on Linux; see *More, What to install (and why)* in the app.
 
+Files and folders are chosen in your desktop's own file window, through `kdialog` (KDE) or `zenity` (GNOME and others). Most desktops come with one of them; without either, a plain built-in one is used.
+
 I tested the source version on Ubuntu 24.04 under WSL2 and the AppImage on Bazzite. A user reports that on Arch Linux both the source version and the Windows exe under Wine work; I have not tested either there myself. Linux has **not** been tried on a Steam Deck or ARM64 Linux hardware, or in a real Dolphin, GNOME Files or Thunar right-click menu. Treat it as experimental and please report what you find.
 
 **macOS (beta):** run it from the source zip like on Linux (`./chd-manager.sh`, with your own Python with Tk and chdman). GitHub's automatic checks convert a few small made-up files with it on a Mac, from the command line; nobody has tried the window or a real game there yet.
