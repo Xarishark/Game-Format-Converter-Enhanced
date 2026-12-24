@@ -417,7 +417,7 @@ def check_updater(m):
         assert r["name"] == names[k] and r["sha"] == sums[k], f"{k}: got {r['name']} {r['sha'][:8]}"
     first = re.search(r"\b([0-9a-fA-F]{64})\b", body).group(1)
     assert first == sums["win64"], "the win64 line must come first: releases before 2.1.1.1 take the first checksum"
-    assert m.ver_tuple("v2.1.1") < m.ver_tuple("v2.1.1.1") < m.ver_tuple("v2.1.1.2") < m.ver_tuple("v2.1.2")
+    assert m.ver_tuple("v2.1.1") < m.ver_tuple("v2.1.1.1") < m.ver_tuple("v2.1.1.2") < m.ver_tuple("v2.1.2") < m.ver_tuple("v2.1.2.1")
     print("ok  updater picks", ", ".join(kinds), "| this machine:", m.app_asset_kind())
 
 

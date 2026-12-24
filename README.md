@@ -49,11 +49,11 @@ Everything in this section is by Xarishark and is not in the original project. *
 - **Fixes:** a damaged romfs whose folder or file table loops back on itself no longer makes the program run forever. An empty folder that already has the output's name no longer makes the last step fail on Windows; this also fixes PS3 package and Switch split folder outputs. After a NUP or a game folder, the original Switch game file is never sent to the Recycle Bin, because neither output holds its icon and name data or its ticket.
 - **Updates come from this fork:** the built-in updater checks this repository's releases, not the original's.
 - **A Linux AppImage:** one file with Python, Tk and chdman inside, so it runs on Bazzite, SteamOS and other systems where nothing can be installed. It keeps its settings next to itself and updates itself. See [Linux](#linux-experimental).
-- **Version numbers follow the original's:** the first three numbers are the original's version this fork is based on, and a fourth counts this fork's own releases on top of it: 2.1.1.1 is the original's 2.1.1 plus this fork's first release of its own, then 2.1.1.2 and so on. Once the original's next version is merged in, this fork releases it under the same number (2.1.2), then 2.1.2.1. The updater reads this repository's releases and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2, so every one is offered. See [Versioning](#versioning).
+- **Version numbers follow the original's:** the first three numbers are the original's version this fork is based on, and a fourth counts this fork's own releases on top of it: 2.1.1.1 is the original's 2.1.1 plus this fork's first release of its own, then 2.1.1.2 and so on. Once the original's next version is merged in, the count starts again on top of it: the first release with the original's 2.1.2 inside is 2.1.2.1. The updater reads this repository's releases and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2.1, so every one is offered. See [Versioning](#versioning).
 
-## What's new in 2.1.2
+## What's new in 2.1.2.1
 
-The original's 2.1.2 is merged in. Its new features (uncompressed NUP, every file type in *Add Files*, chdman only when it is needed, release notes in the update window) came from this fork, so they were already here. What is new is for Linux:
+This fork's first release on top of the original's 2.1.2. The original's new features (uncompressed NUP, every file type in *Add Files*, chdman only when it is needed, release notes in the update window) came from this fork, so they were already here. What is new is for Linux:
 
 - **Drag and drop works in the Linux AppImage:** files and folders can be dropped onto the window, and emulators or keys onto *Console setup*. The AppImage was missing the part Tk needs for it (`tkdnd`), which is now inside.
 - **The desktop's own file window (Linux):** *Add Files*, *Add Folder* and every other file prompt open KDE's or GNOME's file window (through `kdialog` or `zenity`) instead of a bare list. Without either program, the plain one is still used.
@@ -458,8 +458,8 @@ Everything below was run on Windows 11 with chdman 0.289 unless it says otherwis
 This fork **follows the original project's version numbers** ([Game Format Converter](https://github.com/Mr-Shizzy/Game-Format-Converter) by Mr-Shizzy), so a version number always tells you which original release it is built on:
 
 - **The first three numbers are the original's version** that this fork is based on. This fork's 2.1.1 is the original's 2.1.1, with this fork's own changes added.
-- **A fourth number counts this fork's own releases** made on top of that version: 2.1.1.1 is the first, 2.1.1.2 the second, and so on. They hold this fork's own changes, not anything new from the original.
-- **When the original's next version is merged in**, this fork releases it under the same number (for example 2.1.2), and its own releases on top start again at 2.1.2.1. A number from the original is only used once that version's changes are really in this fork.
+- **A fourth number counts this fork's own releases** made on top of that version: 2.1.1.1 is the first, 2.1.1.2 the second, and so on. The first one after a merge also brings in the original's changes; the others hold only this fork's own.
+- **When the original's next version is merged in**, the count starts again on top of it: the first release with the original's 2.1.2 inside is 2.1.2.1. There is no plain 2.1.2 of this fork, so the two projects' releases can't be mixed up. A number from the original is only used once that version's changes are really in this fork.
 
 | Version | What it is |
 |---|---|
@@ -468,10 +468,9 @@ This fork **follows the original project's version numbers** ([Game Format Conve
 | 2.1.1.2 | Its second |
 | 2.1.1.3 | Its third |
 | 2.1.1.4 | Its fourth |
-| 2.1.2 | The original's 2.1.2 merged in, with everything above |
-| 2.1.2.1 | This fork's first release of its own on top of 2.1.2 |
+| 2.1.2.1 | The original's 2.1.2 merged in, with everything above |
 
-Releases are tagged `v` and the version (`v2.1.1.1`). The built-in updater only reads **this repository's** releases, never the original's, and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2 < 2.1.2.1, so every release of this fork is offered to an installed copy. A version written with a fourth number of 0 (2.1.1.0) is the same as 2.1.1. The version you have is shown in the window's title, on the program's version button and on the *About* page of the settings.
+Releases are tagged `v` and the version (`v2.1.1.1`). The built-in updater only reads **this repository's** releases, never the original's, and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2.1, so every release of this fork is offered to an installed copy. A version written with a fourth number of 0 (2.1.1.0) is the same as 2.1.1. The version you have is shown in the window's title, on the program's version button and on the *About* page of the settings.
 
 ## How releases are made
 
