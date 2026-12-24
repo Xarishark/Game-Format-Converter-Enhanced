@@ -243,6 +243,7 @@ class DesktopFileDialogs:
             try:
                 grabbed, shield = w.grab_current(), tk.Frame(w, width=1, height=1)
                 shield.place(x=0, y=0)
+                shield.bindtags((str(shield),))         # or the window's own shortcuts (Ctrl+O) would still work through it
                 shield.update()
                 shield.grab_set()
                 shield.focus_set()
