@@ -878,6 +878,8 @@ def check_file_dialogs(m):
 def main():
     sys.stdout.reconfigure(line_buffering=True)        # each result is in the log at once, so a run that hangs shows how far it got
     faulthandler.dump_traceback_later(HANG_AFTER, exit=True)       # and then every thread says where it is; a normal run takes about a minute
+    if sys.platform == "darwin":            # temporary: see mac_probe.py
+        raise SystemExit(subprocess.run([sys.executable, str(ROOT / "tests" / "mac_probe.py")]).returncode)
     m = load_program()
     with tempfile.TemporaryDirectory(prefix="gfce-ci-") as t:
         tmp = Path(t)
