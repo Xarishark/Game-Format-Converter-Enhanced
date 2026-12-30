@@ -521,6 +521,58 @@ def check_window(m, tmp):
     print("ok  the main window: empty, ready, working and finished each show their own controls")
 
 
+def check_settings(m, tmp):
+    """The settings window: its drop-downs in plain words store what the conversions read, and follow a setting changed elsewhere.
+    Skipped where no window can be opened."""
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+    except Exception as e:  # noqa: BLE001  (no tkinter, or no display)
+        print(f"--  the settings window: not checked here ({e})")
+        return
+    root.withdraw()
+    app = m.App(root, silent=True)
+    v = app.v
+
+    def pick(box, label):
+        assert label in box.cget("values"), (label, box.cget("values"))
+        box.set(label)
+        box.event_generate("<<ComboboxSelected>>")
+        root.update()
+        return box.get()
+
+    assert [app.nb.tab(i, "text") for i in range(app.nb.index("end"))] == ["General", "CHD", "Consoles", "Updates and about"]
+    for page in ("CHD", "Consoles", "Updates and about", "General"):
+        app.open_settings(page)
+        root.update()
+        assert app.nb.tab("current", "text") == page
+    for label, value in app.EXISTS:
+        pick(app.exists_box, label)
+        assert v["exists"].get() == value
+    pick(app.verify_box, "No")
+    assert not v["verify_after"].get()
+    for label, src, forever in (("Move them to the Recycle Bin", True, False), ("Delete them for good", True, True), ("Keep them", False, False)):
+        pick(app.originals_box, label)
+        assert (v["delete_src"].get(), v["delete_forever"].get(), v["verify_after"].get()) == (src, forever, True), label
+        assert str(app.verify_box.cget("state")) == ("disabled" if src else "readonly"), label
+    pick(app.names_box, "The game's title")
+    assert v["name_format"].get() == "%TITLE%"
+    pick(app.names_box, "My own pattern")
+    v["name_format"].set("%TITLE% [%GAMEID%]")
+    assert app.names_box.get() == "My own pattern"
+    pick(app.names_box, "Same as the original")
+    assert v["name_format"].get() == "%FILENAME%"
+    pick(app.compression_box, "Smallest")
+    assert v["compression"].get() == "Smallest"
+    pick(app.theme_box, "Light")
+    assert v["theme"].get() == "light" and app.t is m.THEMES["light"]
+    v["exists"].set("Rename")
+    app.apply_suggestions(False)
+    assert (app.exists_box.get(), app.compression_box.get()) == ("Skip it", "Normal (recommended)"), (app.exists_box.get(), app.compression_box.get())
+    root.destroy()
+    print("ok  the settings window: four pages, and every drop-down stores what it says")
+
+
 def check_steps(m, tmp):
     """While a game with an update becomes a NUP, every step says what it does and counts from 0 to 100 %: the checks before the unpacking too."""
     d = tmp / "steps"
@@ -803,6 +855,7 @@ def main():
         check_steps(m, tmp)
         check_rows(m, tmp)
         check_window(m, tmp)
+        check_settings(m, tmp)
     print("all checks passed")
 
 
