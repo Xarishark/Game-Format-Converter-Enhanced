@@ -512,7 +512,7 @@ def check_window(m, tmp):
     assert shown() == listed | {"stop_btn", "cur_bar"}, shown()
     end = time.time() + 60
     while app.running and time.time() < end:
-        root.update()
+        app.breathe()
         time.sleep(0.02)
     assert app.jobs[0].status == "Done", (app.jobs[0].status, app.jobs[0].result)
     assert shown() == listed | {"open_btn"}, shown()
@@ -540,13 +540,13 @@ def check_settings(m, tmp):
         assert label in box.cget("values"), (label, box.cget("values"))
         box.set(label)
         box.event_generate("<<ComboboxSelected>>")
-        root.update()
+        app.breathe()
         return box.get()
 
     assert [app.nb.tab(i, "text") for i in range(app.nb.index("end"))] == ["General", "CHD", "Consoles", "Updates and about"]
     for page in ("CHD", "Consoles", "Updates and about", "General"):
         app.open_settings(page)
-        root.update()
+        app.breathe()
         assert app.nb.tab("current", "text") == page
     for label, value in app.EXISTS:
         pick(app.exists_box, label)
@@ -602,7 +602,7 @@ def check_setup_window(m, tmp):
     assert not job.needs_setup() and "chdman" in job.status_cell(), job.status_cell()
     app.v["switch_keys"].set("")
     app.show_console_setup("switch")
-    root.update()
+    app.breathe()
     assert list(app.setup_btns) == [r["id"] for r in m.SETUP_ROWS]
     assert "Licence list…" in entries("vita") and "Open download page in your browser" in entries("wii")
     assert "Remove these keys" not in entries("switch") and any("prod.keys" in x for x in entries(""))
@@ -879,7 +879,7 @@ def main():
     sys.stdout.reconfigure(line_buffering=True)        # each result is in the log at once, so a run that hangs shows how far it got
     faulthandler.dump_traceback_later(HANG_AFTER, exit=True)       # and then every thread says where it is; a normal run takes about a minute
     if sys.platform == "darwin":            # temporary: see mac_probe.py
-        raise SystemExit(subprocess.run([sys.executable, str(ROOT / "tests" / "mac_probe.py")]).returncode)
+        subprocess.run([sys.executable, str(ROOT / "tests" / "mac_probe.py")])
     m = load_program()
     with tempfile.TemporaryDirectory(prefix="gfce-ci-") as t:
         tmp = Path(t)
