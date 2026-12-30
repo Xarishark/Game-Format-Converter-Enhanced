@@ -4849,6 +4849,7 @@ class Job:
         self.kind = "convert"          # convert | extract | verify | recompress
         self.home = self.path          # the file the user added; outputs are named after it even while a temp copy is worked on
         self.target = None             # what this row becomes: a key of TARGET_LABELS (chosen in the Action drop-down)
+        self.picked = False            # the target was chosen (in the window, a right-click menu or with --to), so it stays when the usual one changes
         self.types = []                # track types in CHD style: AUDIO, MODE1, MODE1_RAW, MODE2_RAW (empty = unknown)
         self.action_text = ""
         self.override = "Auto"         # Auto | CD | DVD
@@ -4946,8 +4947,13 @@ class Job:
             pass
         return self.size
 
+    def use_default(self):
+        """What this file becomes until something else is chosen for it."""
+        self.set_target(self.default_target())
+        self.picked = False
+
     def set_target(self, target):
-        self.target = target
+        self.target, self.picked = target, True
         base, _, d = target.partition("_d")
         self.disc_pick = int(d) if d else None          # 'chd_d2': only disc 2 of a multi-disc PBP
         self.kind = {"chd": "convert", "verify": "verify", "recompress": "recompress"}.get(base, "extract")
@@ -5158,7 +5164,7 @@ class Job:
     def analyze(self, _=None):
         self._analyze()
         if self.target not in [k for k, _ in self.available_targets()]:
-            self.set_target(self.default_target())
+            self.use_default()
         self.game_id = self.guess_game_id()
 
     def guess_game_id(self):
@@ -5670,7 +5676,6 @@ class Job:
 
     def add_nsp(self, other):
         """Another Switch file for the same game (an update, extra content, or the game itself) joins this item."""
-        usual = self.target == self.default_target()
         self.nsps += other.nsps
         self.nsps.sort(key=lambda i: (SW_KIND_RANK.get(i["kind"], 0), i["tid"], i["version"], i["path"].name))
         self.src_files = [i["path"] for i in self.nsps]
@@ -5680,8 +5685,8 @@ class Job:
         self.size = sum(i["size"] for i in self.nsps)
         self.reason = sw_reason(self.nsps)
         self._raw = None
-        if usual:                                   # an update added before its game couldn't be a NUP, now it can; a choice the person made stays
-            self.set_target(self.default_target())
+        if not self.picked:                         # an update added before its game couldn't be a NUP, now it can; a choice the person made stays
+            self.use_default()
 
     def sw_addon_base(self):
         """For a Switch package that holds only extra content, all for one game: that game's title id; else 0 (also when its titles can't be told
@@ -5701,7 +5706,7 @@ class Job:
         self.reason = f"{self.nup_reason} + {n} extra content to add"
         self._raw = None
         if self.target not in [k for k, _ in self.available_targets()]:
-            self.set_target(self.default_target())
+            self.use_default()
 
     def row(self):
         if self.container in ("swnsp", "swxci"):       # Switch: what joined the game, or a warning that nothing in it could be read
@@ -18889,14 +18894,20 @@ class App:
         jobs = [j for j in self.jobs if j.container in ("swnsp", "swxci") and sw_locked(j.nsps) and not j.status.startswith("Done")]
         if not jobs:
             return
-        paths = []
+        paths, picks = [], {}
         for j in jobs:
             src = [j.archive] if j.archive else [i["path"] for i in j.nsps]
+            if j.picked:
+                picks[j.home] = j.target
             paths += [p for p in src if p not in paths]
             self.drop_job(j)
             self.drop_arc(j)
         self.log(f"Switch keys are set up: reading {len(jobs)} encrypted Switch item{'s' if len(jobs) != 1 else ''} again.", "info")
         self.add_paths(paths)
+        for j in self.jobs:                                     # what was chosen for them before still holds
+            if picks.get(j.home) in [k for k, _ in j.available_targets()]:
+                j.set_target(picks[j.home])
+        self.update_action_labels()
 
     def add_paths(self, paths):
         """Read files, folders and archives into the list. While that works the window shows how far it is and Start waits;
@@ -22580,16 +22591,15 @@ class App:
     def refresh_keys(self):
         """Read the keys again (key store, keys folder, the Switch keys in the settings) and update what the list offers."""
         apply_stored_keys()
-        usual = [j for j in getattr(self, "jobs", []) if j.container in ("swnsp", "swxci") and not self.running and not j.status.startswith("Done")
-                 and j.target == j.default_target()]
         SWITCH_KEYS[0] = parse_switch_keys(self.v["switch_keys"].get())
-        for j in usual:                                        # the keys decide whether a Switch game can be a NUP, its usual target
-            j.set_target(j.default_target())
+        for j in getattr(self, "jobs", []):                    # the keys decide whether a Switch game can be a NUP, its usual target
+            if j.container in ("swnsp", "swxci") and not j.picked and not self.running and not j.status.startswith("Done"):
+                j.use_default()
         VITA_LICENCES[0] = self.v["vita_licences"].get().strip()
         WII_SCRUB[0] = bool(self.v["wbfs_scrub"].get())
         for j in getattr(self, "jobs", []):
             if j.container == "disc" and not j.status.startswith("Done") and j.target not in [k for k, _ in j.available_targets()]:
-                j.set_target(j.default_target())
+                j.use_default()
         if hasattr(self, "tree"):
             self.update_action_labels()
             self.root.after_idle(self.reread_locked_switch)    # encrypted Switch files in the list can be read now

@@ -528,7 +528,7 @@ def check_switch_nup_first(m):
         title = {"kind": kind, "tid": tid, "base": base, "version": 0, "nup_needs": needs}
         job.nsps = [{"path": Path(name), "size": 1, "nsz": name.endswith(".nsz"), "xci": name.endswith(".xci"), "kind": kind, "tid": tid, "base": base,
                      "version": 0, "gen_idx": 0, "key_idx": 0, "ncas": [], "titles": [title], **more}]
-        job.set_target(job.default_target())
+        job.use_default()
         return job
     first = {"header_key", "titlekek_source", "master_key_00"}
     old = m.SWITCH_KEYS[0]
@@ -548,6 +548,10 @@ def check_switch_nup_first(m):
         chosen.set_target("nsz")
         chosen.add_nsp(item("Update.nsp", "update", base | 0x800, first))
         assert chosen.target == "nsz", "a chosen target must stay when an update joins"
+        early = item("Update.nsp", "update", base | 0x800, first)
+        early.set_target("xci")                                     # chosen while it was also the usual one
+        early.add_nsp(item("Game.nsp", "base", base, first))
+        assert early.target == "xci", "a chosen target must stay when the game joins its update"
         m.SWITCH_KEYS[0] = None
         assert item("Game.nsp", "base", base, first).target == "xci", "no keys, so no NUP"
     finally:
