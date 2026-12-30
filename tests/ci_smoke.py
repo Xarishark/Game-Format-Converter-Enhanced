@@ -518,6 +518,43 @@ def check_god(m, tmp):
     print("ok  Xbox 360 folder, ISO and ZAR -> Games on Demand -> ISO, folder and ZAR" + (", and through a CHD" if chdman else ""))
 
 
+def check_switch_nup_first(m):
+    """A Switch game becomes a NUP unless something else is chosen, but only when that can work: the game is there and the keys open all of it."""
+    base, everything = 0x0100000000C1C000, {"header_key": b"", "titlekek_source": b"", "master_key_00": b"", "master_key_01": b""}
+
+    def item(name, kind, tid, needs, **more):
+        job = m.Job(Path(name))
+        job.container, job.platform = "swxci" if name.endswith(".xci") else "swnsp", "Switch"
+        title = {"kind": kind, "tid": tid, "base": base, "version": 0, "nup_needs": needs}
+        job.nsps = [{"path": Path(name), "size": 1, "nsz": name.endswith(".nsz"), "xci": name.endswith(".xci"), "kind": kind, "tid": tid, "base": base,
+                     "version": 0, "gen_idx": 0, "key_idx": 0, "ncas": [], "titles": [title], **more}]
+        job.set_target(job.default_target())
+        return job
+    first = {"header_key", "titlekek_source", "master_key_00"}
+    old = m.SWITCH_KEYS[0]
+    try:
+        m.SWITCH_KEYS[0] = everything
+        for name in ("Game.nsp", "Game.xci", "Game.nsz"):
+            job = item(name, "base", base, first)
+            assert [k for k, _ in job.available_targets()][:2] == ["nup", "nup_raw"] and job.target == "nup", (name, job.available_targets())
+        for needs in (first | {"master_key_02"}, None):             # a game newer than the keys, or without its ticket
+            job = item("Game.nsp", "base", base, needs)
+            assert job.target == "xci" and "nup" in [k for k, _ in job.available_targets()], job.available_targets()
+        update = item("Update.nsp", "update", base | 0x800, first)
+        assert update.target == "xci", "an update alone can't be a NUP"
+        update.add_nsp(item("Game.nsp", "base", base, first))
+        assert update.target == "nup", "the game joined its update, so the item can be a NUP"
+        chosen = item("Game.nsp", "base", base, first)
+        chosen.set_target("nsz")
+        chosen.add_nsp(item("Update.nsp", "update", base | 0x800, first))
+        assert chosen.target == "nsz", "a chosen target must stay when an update joins"
+        m.SWITCH_KEYS[0] = None
+        assert item("Game.nsp", "base", base, first).target == "xci", "no keys, so no NUP"
+    finally:
+        m.SWITCH_KEYS[0] = old
+    print("ok  Switch games become a NUP by default when they can")
+
+
 def check_bulk_targets(m):
     """Setting several files at once: what is offered, how many files each choice fits, and which target each file then gets."""
     class Row:
@@ -570,6 +607,7 @@ def main():
         check_version(m)
         check_updater(m)
         check_switch_labels(m)
+        check_switch_nup_first(m)
         check_bulk_targets(m)
         check_file_dialogs(m)
         check_accented_names(m, tmp)

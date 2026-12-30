@@ -5075,7 +5075,8 @@ class Job:
             keys = ["xci", "nsp", "nsz"] if len(self.nsps) > 1 else ["nsp", "xci"] if nsz else ["xci", "nsz"] if self.container == "swnsp" else ["nsp", "nsz"]
             if len(titles) > 1 and all(t["kind"] for t in titles):
                 keys.append("split")
-            keys += ["nup", "nup_raw", "folder"]
+            nup = ["nup", "nup_raw"]                # first, so what a new item becomes, unless it couldn't work (no game in it, or keys that don't open it)
+            keys = (nup + keys if sw_nup_ready(self.nsps, SWITCH_KEYS[0]) else keys + nup) + ["folder"]
             return [(k, target_label(k)) for k in keys]
         if self.container == "ps3parts":            # a PS3 disc image kept in pieces: joined into one ISO, a CHD of it, or its files
             return [(k, target_label(k)) for k in (("iso", "chd") if self.ps3_info.get("encrypted") else ("iso", "chd", "folder", "squashfs"))]
@@ -5669,6 +5670,7 @@ class Job:
 
     def add_nsp(self, other):
         """Another Switch file for the same game (an update, extra content, or the game itself) joins this item."""
+        usual = self.target == self.default_target()
         self.nsps += other.nsps
         self.nsps.sort(key=lambda i: (SW_KIND_RANK.get(i["kind"], 0), i["tid"], i["version"], i["path"].name))
         self.src_files = [i["path"] for i in self.nsps]
@@ -5678,6 +5680,8 @@ class Job:
         self.size = sum(i["size"] for i in self.nsps)
         self.reason = sw_reason(self.nsps)
         self._raw = None
+        if usual:                                   # an update added before its game couldn't be a NUP, now it can; a choice the person made stays
+            self.set_target(self.default_target())
 
     def sw_addon_base(self):
         """For a Switch package that holds only extra content, all for one game: that game's title id; else 0 (also when its titles can't be told
@@ -11948,6 +11952,7 @@ def nsp_info(path, keys=None):
                     t["gen_idx"] = max([x["gen"] - 1 for x in g], default=-1)
                     t["key_idx"] = max([x["gen"] - 1 for x in g if x["titlekey"]], default=-1)
                     t["rights"] = {x["rights"] for x in g if x["titlekey"]}
+                    t["nup_needs"] = sw_nup_needs([heads[n.lower()] for n, _o, _s in t["ncas"] if n.lower() in heads], t["kind"], tiks)
                     if len(titles) == 1 and not t["version"]:
                         t["version"] = fver
                 info["titles"] = titles
@@ -13577,6 +13582,36 @@ def sw_nup_titles(infos):
     """The titles that go into a NUP, and the older ones left out -> (chosen [(info, title)], left out [(info, title)]). Of several updates the newest is
     used: it is a patch against the game itself, not against the update before it."""
     return sw_select(infos)
+
+
+def sw_nup_needs(heads, kind, tiks):
+    """The names of the keys that open one title's data for a NUP (none for a decrypted one), or None when a ticket it needs isn't there.
+    heads: [(header dict, header bytes)] of its NCAs. The same keys sw_content_key asks for."""
+    need = {"header_key"}
+    for hd, h in heads:
+        if hd["ctype"] not in ((0,) if kind in ("base", "update") else (4, 5)) or hd["plain"] and sw_nca_unencrypted(h):
+            continue
+        gen = hd["gen"]
+        if hd["titlekey"]:
+            t = tiks.get(hd["rights"])
+            if t is None:
+                return None
+            gen = max(gen, t[2])
+            need.add("titlekek_source")
+        else:
+            need |= {"aes_kek_generation_source", "aes_key_generation_source",
+                     ("key_area_key_application_source", "key_area_key_ocean_source", "key_area_key_system_source")[hd["slot"] if hd["slot"] < 3 else 0]}
+        need.add(f"master_key_{max(gen - 1, 0):02x}")
+    return need
+
+
+def sw_nup_ready(infos, keys):
+    """True when these Switch files can become a NUP as they are: the game itself is among them, and these keys open everything that goes into it."""
+    chosen = [t for _i, t in sw_nup_titles(infos)[0]]
+    base = next((t["tid"] for t in chosen if t["kind"] == "base"), None)
+    if not keys or base is None or any(t["kind"] == "update" and t["base"] != base for t in chosen):
+        return False
+    return all(t.get("nup_needs") is not None and all(k in keys for k in t["nup_needs"]) for t in chosen)
 
 
 def sw_program_id(hd):
@@ -22545,7 +22580,11 @@ class App:
     def refresh_keys(self):
         """Read the keys again (key store, keys folder, the Switch keys in the settings) and update what the list offers."""
         apply_stored_keys()
+        usual = [j for j in getattr(self, "jobs", []) if j.container in ("swnsp", "swxci") and not self.running and not j.status.startswith("Done")
+                 and j.target == j.default_target()]
         SWITCH_KEYS[0] = parse_switch_keys(self.v["switch_keys"].get())
+        for j in usual:                                        # the keys decide whether a Switch game can be a NUP, its usual target
+            j.set_target(j.default_target())
         VITA_LICENCES[0] = self.v["vita_licences"].get().strip()
         WII_SCRUB[0] = bool(self.v["wbfs_scrub"].get())
         for j in getattr(self, "jobs", []):
