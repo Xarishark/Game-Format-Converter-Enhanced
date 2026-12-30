@@ -518,6 +518,77 @@ def check_god(m, tmp):
     print("ok  Xbox 360 folder, ISO and ZAR -> Games on Demand -> ISO, folder and ZAR" + (", and through a CHD" if chdman else ""))
 
 
+def check_switch_nup_first(m):
+    """A Switch game becomes a NUP unless something else is chosen, but only when that can work: the game is there and the keys open all of it."""
+    base, everything = 0x0100000000C1C000, {"header_key": b"", "titlekek_source": b"", "master_key_00": b"", "master_key_01": b""}
+
+    def item(name, kind, tid, needs, **more):
+        job = m.Job(Path(name))
+        job.container, job.platform = "swxci" if name.endswith(".xci") else "swnsp", "Switch"
+        title = {"kind": kind, "tid": tid, "base": base, "version": 0, "nup_needs": needs}
+        job.nsps = [{"path": Path(name), "size": 1, "nsz": name.endswith(".nsz"), "xci": name.endswith(".xci"), "kind": kind, "tid": tid, "base": base,
+                     "version": 0, "gen_idx": 0, "key_idx": 0, "ncas": [], "titles": [title], **more}]
+        job.use_default()
+        return job
+    first = {"header_key", "titlekek_source", "master_key_00"}
+    old = m.SWITCH_KEYS[0]
+    try:
+        m.SWITCH_KEYS[0] = everything
+        for name in ("Game.nsp", "Game.xci", "Game.nsz"):
+            job = item(name, "base", base, first)
+            assert [k for k, _ in job.available_targets()][:2] == ["nup", "nup_raw"] and job.target == "nup", (name, job.available_targets())
+        for needs in (first | {"master_key_02"}, None):             # a game newer than the keys, or without its ticket
+            job = item("Game.nsp", "base", base, needs)
+            assert job.target == "xci" and "nup" in [k for k, _ in job.available_targets()], job.available_targets()
+        update = item("Update.nsp", "update", base | 0x800, first)
+        assert update.target == "xci", "an update alone can't be a NUP"
+        update.add_nsp(item("Game.nsp", "base", base, first))
+        assert update.target == "nup", "the game joined its update, so the item can be a NUP"
+        chosen = item("Game.nsp", "base", base, first)
+        chosen.set_target("nsz")
+        chosen.add_nsp(item("Update.nsp", "update", base | 0x800, first))
+        assert chosen.target == "nsz", "a chosen target must stay when an update joins"
+        early = item("Update.nsp", "update", base | 0x800, first)
+        early.set_target("xci")                                     # chosen while it was also the usual one
+        early.add_nsp(item("Game.nsp", "base", base, first))
+        assert early.target == "xci", "a chosen target must stay when the game joins its update"
+        m.SWITCH_KEYS[0] = None
+        assert item("Game.nsp", "base", base, first).target == "xci", "no keys, so no NUP"
+    finally:
+        m.SWITCH_KEYS[0] = old
+    print("ok  Switch games become a NUP by default when they can")
+
+
+def check_menu_formats(m):
+    """The right-click menu offers NUP first for Switch games. On Windows (in a registry key of its own): a menu from before that is noticed and rewritten."""
+    for ext in (".nsp", ".xci", ".nsz"):
+        assert m.CTX_TARGETS[ext][0] == "nup", ext
+    assert any(k.endswith("to-nup") and "*.nsp" in pats for k, _n, _d, _c, pats, _f in m.thunar_entries(["gfce"])), "Thunar isn't offered NUP"
+    if os.name != "nt":
+        print("ok  right-click menu: NUP first for Switch games")
+        return
+    import winreg as reg
+    top = rf"Software\gfce-ci-{os.getpid()}"
+    where = {"base": top + r"\files", "dirbase": top + r"\folder"}
+    sub = where["base"] + r"\.nsp\shell\CHDManager.To\shell"
+    now = m.CTX_TARGETS[".nsp"]
+    try:
+        m.CTX_TARGETS[".nsp"] = ("xci", "nsz")
+        m.ctx_menu_install(**where)
+        assert not m.ctx_menu_outdated(**where), "a menu just added is called outdated"
+        m.CTX_TARGETS[".nsp"] = now
+        assert m.ctx_menu_outdated(**where), "a menu without NUP isn't noticed"
+        m.ctx_menu_install(**where)
+        assert m._ctx_subkeys(reg, sub) == ["01nup", "02xci", "03nsz"], m._ctx_subkeys(reg, sub)
+        assert not m.ctx_menu_outdated(**where)
+        m.ctx_menu_remove(**where)
+        assert not m._ctx_subkeys(reg, where["base"]), "the menu wasn't taken out completely"
+    finally:
+        m.CTX_TARGETS[".nsp"] = now
+        m._ctx_delete_tree(reg, top)
+    print("ok  right-click menu: NUP first for Switch games, an older menu is rewritten")
+
+
 def check_bulk_targets(m):
     """Setting several files at once: what is offered, how many files each choice fits, and which target each file then gets."""
     class Row:
@@ -570,6 +641,8 @@ def main():
         check_version(m)
         check_updater(m)
         check_switch_labels(m)
+        check_switch_nup_first(m)
+        check_menu_formats(m)
         check_bulk_targets(m)
         check_file_dialogs(m)
         check_accented_names(m, tmp)
