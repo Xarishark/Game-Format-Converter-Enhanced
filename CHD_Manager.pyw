@@ -4271,8 +4271,6 @@ def migrate_key_settings(settings):
                 folders.append(str(Path(v).parent))
         except OSError:
             pass
-    if settings.get("wii_warn_off"):
-        settings["setup_help_off"] = True                 # "don't show the Wii warning again" carries over to the Console setup window
     for k in OLD_KEY_SETTINGS:
         settings.pop(k, None)
     return folders, said
@@ -16907,7 +16905,7 @@ DEFAULTS = {
     "exists": "Skip", "verify_after": True, "delete_src": False, "delete_forever": False, "auto_cue": True, "make_m3u": True, "space_check": True, "ps3_split": False, "ps3_update": False, "psp_drop_update": False,
     "extract_subfolder": False,
     "out_mode": "same", "out_dir": "", "keep_structure": False, "last_dir": "", "geometry": "",
-    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "nsz_level": 18, "switch_keys": "", "setup_help_off": False, "switch_keys_from": "", "vita_licences": "", "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
+    "base_pbp": "", "base_pbp_ask": True, "pbp_level": 6, "rvz_method": "zstd", "rvz_level": 5, "rvz_chunk": 131072, "wbfs_scrub": True, "nsz_level": 18, "switch_keys": "", "switch_keys_from": "", "vita_licences": "", "linux_help_off": False, "art_dir": "", "title_cards": True, "name_format": "%FILENAME%", "auto_log": False, "auto_update_check": True, "theme": "dark", "auto_suggest": True, "low_priority": False, "skip_version": "", "auto_app_check": True,
 }
 
 
@@ -16988,7 +16986,6 @@ class App:
             self.root.after(2500, lambda: self.check_app_update_async(manual=False))
         if not silent:
             self.root.after(900, self.refresh_old_menu)
-            self.root.after(1200, self.setup_at_start)
             if os.name != "nt" and not CHDMAN and not self.v["linux_help_off"].get():
                 self.root.after(1800, lambda: self.show_linux_setup(auto=True))
 
@@ -17916,12 +17913,6 @@ class App:
         self.place_dialog(w)
 
     # ------------------------------------------------------------------ Console setup: the keys some conversions need, from the user's own emulator
-    def setup_at_start(self):
-        """At start, while no console is set up yet: the Console setup window, unless the user asked not to see it at start."""
-        if self.v["setup_help_off"].get() or any(console_ready(r["id"]) for r in SETUP_ROWS):
-            return
-        self.show_console_setup()
-
     def show_console_setup(self, wanted=""):
         """One place to drop an emulator or a prod.keys, and one short row per console that needs keys (SETUP_ROWS): where its keys come from,
         whether it is ready, and a menu with all that can be done. Setting up takes the keys out of an emulator the user already has, once; the
@@ -17970,14 +17961,9 @@ class App:
         _Tip(rest, lambda: SETUP_NONE)
         bot = ttk.Frame(fr)
         bot.grid(row=5, column=0, sticky="ew", pady=(px(12), 0))
-        dont = tk.BooleanVar(value=self.v["setup_help_off"].get())
-        ttk.Checkbutton(bot, text="Don't show at start", variable=dont).pack(side="left")
 
         def close():
             self.setup_cancel()
-            if dont.get() != self.v["setup_help_off"].get():
-                self.v["setup_help_off"].set(dont.get())
-                self.save_settings()
             w.destroy()
         ttk.Button(bot, text="Close", command=close).pack(side="right")
         w.protocol("WM_DELETE_WINDOW", close)
