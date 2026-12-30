@@ -51,6 +51,11 @@ Everything in this section is by Xarishark and is not in the original project. *
 - **A Linux AppImage:** one file with Python, Tk and chdman inside, so it runs on Bazzite, SteamOS and other systems where nothing can be installed. It keeps its settings next to itself and updates itself. See [Linux](#linux-experimental).
 - **Version numbers follow the original's:** the first three numbers are the original's version this fork is based on, and a fourth counts this fork's own releases on top of it: 2.1.1.1 is the original's 2.1.1 plus this fork's first release of its own, then 2.1.1.2 and so on. Once the original's next version is merged in, the count starts again on top of it: the first release with the original's 2.1.2 inside is 2.1.2.1. The updater reads this repository's releases and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2.1, so every one is offered. See [Versioning](#versioning).
 
+## Coming in the next release
+
+- **The Status column says what is happening from the start:** instead of *Working…* for a long time, it names the step (*Checking the game*, *Checking update v6*, *Unpacking the game*, *Building NUP*, *Verifying*), and each step counts from 0 to 100%. Checking a Switch game before it is unpacked reads all of it, and now shows how far it is.
+- **A list that fits its window:** four columns with two lines per row instead of seven that were cut off. *Platform* also holds the size (and CD or DVD, where a console has both), and *Status* also holds the result: the sizes and time, or why it failed. Point at a cell that is still too long to read all of it.
+
 ## What's new in 2.1.2.1
 
 This fork's first release on top of the original's 2.1.2. The original's new features (uncompressed NUP, every file type in *Add Files*, chdman only when it is needed, release notes in the update window) came from this fork, so they were already here. What is new is for Linux:
