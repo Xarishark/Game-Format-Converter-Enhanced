@@ -18502,16 +18502,16 @@ class App:
         step = f.measure("Rebuilding the disc image 100%") + pad      # the longest steps fit: the columns are not fitted again while a conversion runs
         caps = {"file": 600, "status": 460, "action": 330, "platform": 180}
         least = {"file": 0, "status": max(step, 320), "action": 0, "platform": 0}
-        floor = {"file": 200, "status": step}
         want = {}
         for c in cols:
             texts = [self.tree.heading(c, "text")] + [self.tree.set(i, c) for i in self.tree.get_children()]
             want[c] = min(caps[c], max(least[c], self.text_width("\n".join(texts)) + pad))
-        free = [c for c in ("file", "status") if c not in self.manual_cols]
         over = sum(want[c] if c not in self.manual_cols else self.tree.column(c, "width") for c in cols) - avail
-        for c in sorted(free, key=lambda c: -want[c]):        # too wide for the window: trim the two long columns
-            if over > 0:
-                cut = min(over, max(0, want[c] - floor[c]))
+        first = max(self.text_width(t.split("\n")[0]) for t in [self.tree.heading("action", "text")] + [self.tree.set(i, "action") for i in self.tree.get_children()]) + pad
+        # too wide for the window: what matters least goes first. Very long names, the end of a long reason, the Action's second line, then names again
+        for c, floor in (("file", f.measure("0" * 52)), ("status", step), ("action", first), ("file", f.measure("0" * 16))):
+            if over > 0 and c not in self.manual_cols:
+                cut = min(over, max(0, want[c] - floor))
                 want[c] -= cut
                 over -= cut
         for c in cols:
