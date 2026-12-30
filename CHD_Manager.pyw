@@ -19009,13 +19009,22 @@ class App:
         if self._close_when_done:
             self.on_close()
 
+    def breathe(self):
+        """Lets the window draw and answer while something else keeps the program busy."""
+        if sys.platform != "darwin":
+            self.root.update()
+            return
+        end = time.monotonic() + 0.1        # on a Mac, Tk can go on redrawing a hidden window for ever, and update() waits for it to finish
+        while time.monotonic() < end and self.root.tk.dooneevent(2):        # 2: TCL_DONT_WAIT, so it returns when there is nothing left to do
+            pass
+
     def add_progress(self, done, total, text):
         """The status line and the big bar while files are being read (the bars belong to the conversion once one runs)."""
         if self.running:
             return
         self.status.config(text=text)
         self.set_bar(100 * done / max(1, total))
-        self.root.update()
+        self.breathe()
 
     def _add_batch(self, paths):
         self._problems, self._locked = [], []
@@ -19530,7 +19539,7 @@ class App:
         t = threading.Thread(target=work, daemon=True)
         t.start()
         while t.is_alive():
-            self.root.update()
+            self.breathe()
             time.sleep(0.03)
         return box.get("err")
 
@@ -19815,9 +19824,9 @@ class App:
         self.start(jobs)
         end = time.time() + timeout
         while self.running and time.time() < end:
-            self.root.update()
+            self.breathe()
             time.sleep(0.02)
-        self.root.update()
+        self.breathe()
         return not self.running
 
     # ------------------------------------------------------------------ worker thread
@@ -24031,6 +24040,9 @@ class HeadlessApp(App):
         return ()
 
     def tell_suggestions(self):
+        pass
+
+    def breathe(self):
         pass
 
     def set_state(self, state):
