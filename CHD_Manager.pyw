@@ -18631,8 +18631,7 @@ class App:
         choices = self.action_choices(job)
         cb = ttk.Combobox(self.tree, state="readonly", values=[c[0] for c in choices])
         fit = max((self.tree_font().measure(c[0]) for c in choices), default=0) + 56          # wide enough for the longest choice, so no label is cut off
-        tall = min(box[3], 31)
-        cb.place(x=box[0], y=box[1] + (box[3] - tall) // 2, width=max(box[2], 290, fit), height=tall)
+        cb.place(x=box[0], y=box[1], width=max(box[2], 290, fit), height=box[3])
         cb.bind("<<ComboboxSelected>>", lambda ev: self.pick_action(job, choices[cb.current()]))
         cb.set(job.action_label().replace("  ▾", ""))
         cb.bind("<Escape>", lambda ev: self.close_picker())
