@@ -3,6 +3,7 @@
 They use no games, no keys and no network: every input is made here, in a temporary folder.
 Run:  python tests/ci_smoke.py   (from the repository's folder; exits non-zero on the first failure)
 """
+import faulthandler
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -22,6 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAM = ROOT / "CHD_Manager.pyw"
 NO_TK = []                              # a folder with a 'tkinter' that can't be imported; every command line run gets it, so none may need Tk
+HANG_AFTER = 300                        # seconds
 
 
 def load_program():
@@ -874,6 +876,8 @@ def check_file_dialogs(m):
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)        # each result is in the log at once, so a run that hangs shows how far it got
+    faulthandler.dump_traceback_later(HANG_AFTER, exit=True)       # and then every thread says where it is; a normal run takes about a minute
     m = load_program()
     with tempfile.TemporaryDirectory(prefix="gfce-ci-") as t:
         tmp = Path(t)
@@ -904,6 +908,7 @@ def main():
         check_window(m, tmp)
         check_settings(m, tmp)
         check_setup_window(m, tmp)
+    faulthandler.cancel_dump_traceback_later()
     print("all checks passed")
 
 
