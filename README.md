@@ -54,6 +54,7 @@ Everything in this section is by Xarishark and is not in the original project. *
 ## Coming in the next release
 
 - **The Status column says what is happening from the start:** instead of *Working…* for a long time, it names the step (*Checking the game*, *Checking update v6*, *Unpacking the game*, *Building NUP*, *Verifying*), and each step counts from 0 to 100%. Checking a Switch game before it is unpacked reads all of it, and now shows how far it is.
+- **A list that fits its window:** four columns with two lines per row instead of seven that were cut off. *Platform* also holds the size (and CD or DVD, where a console has both), and *Status* also holds the result: the sizes and time, or why it failed. Point at a cell that is still too long to read all of it.
 
 ## What's new in 2.1.2.1
 
