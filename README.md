@@ -55,6 +55,8 @@ Everything in this section is by Xarishark and is not in the original project. *
 
 - **The Status column says what is happening from the start:** instead of *Working…* for a long time, it names the step (*Checking the game*, *Checking update v6*, *Unpacking the game*, *Building NUP*, *Verifying*), and each step counts from 0 to 100%. Checking a Switch game before it is unpacked reads all of it, and now shows how far it is.
 - **A list that fits its window:** four columns with two lines per row instead of seven that were cut off. *Platform* also holds the size (and CD or DVD, where a console has both), and *Status* also holds the result: the sizes and time, or why it failed. Point at a cell that is still too long to read all of it.
+- **A simpler main window:** it shows only what fits the moment. With an empty list that is one large place to drop games; with games in it, where to save and *Start*; while it works, the progress and *Stop*; and afterwards how it went and *Open folder*. The banner, the *More* menu, the settings line under the list and the version buttons at the bottom are gone. What they held is in *Settings* (the theme and chdman's version on the Output page; the support report, the log file and the program's version on the About page), and *Verify CHD* is in the list's right-click menu. An update shows as a button at the top when there is one.
+- **Large text on a scaled desktop** no longer overlaps or gets cut off in the main window: its spacing and size grow with it.
 
 ## What's new in 2.1.2.1
 
@@ -200,7 +202,7 @@ How it was checked: CHD, CSO and ZSO were taken from ISO and back to ISO on made
 
 ## Features
 
-- **Drag and drop** files or folders onto the window or the exe, or use Add Files / Add Folder. Folders are searched recursively.
+- **Drag and drop** files or folders onto the window or the exe, or use *Add*. Folders are searched recursively.
 - **One Action choice per file, or one for all of them.** Click a file's Action cell to change it. *Set all to* (or the *Action* heading) sets every file in the list that can do it; to set only some, select them, right-click and use *Convert selected to*. Both menus offer what your files can become, and say how many of them can.
 - **Detected automatically:** CD or DVD for CHD, and the platform (PS1, PS2, PSP, Dreamcast, Saturn, Sega CD, GameCube, Wii, Wii U, Xbox, Xbox 360, PS3, PS4, PS5, PS Vita, Switch, 3DS). Right-click to force CD or DVD.
 - **Any format to any format it can produce.** Where there is no direct route the program goes through a temporary, uncompressed CHD.
@@ -213,8 +215,8 @@ How it was checked: CHD, CSO and ZSO were taken from ISO and back to ISO on made
 - **File names** from the game's title, ID or region, using PlayStation game data, PARAM.SFO, the name stored on a GameCube/Wii disc, or the title, game code and region in a Nintendo 64 ROM's header (the ROM's own title is at most 20 characters, so it is often shortened).
 - **Console setup** for the few conversions that need keys: one card per console, ready once you point it at an emulator you already have. See [Keys](#keys-and-what-the-program-does-not-contain).
 - **Command line** (`chdm`): the same conversions without a window. See [Command line](#command-line).
-- **Updates.** The two version buttons at the bottom of the window (chdman on the left, the program on the right) are also the update buttons. Updates are checksum-verified, test-run, and never installed without you confirming.
-- **Log file and support report.** The program writes `chd_manager.log` next to its settings file (it keeps about 1 MB and rolls over once). *More, Copy a report for support* copies the version, system details and the recent log with your user name hidden. **The log contains the names of the files you converted**, so look before you post it.
+- **Updates.** When a newer version of the program or of chdman is out, a button at the top of the window offers it. You can also check yourself: *Settings, About* for the program and *Settings, Output* for chdman (Windows). Updates are checksum-verified, test-run, and never installed without you confirming.
+- **Log file and support report.** The program writes `chd_manager.log` next to its settings file (it keeps about 1 MB and rolls over once). *Settings, About, Copy a report for support* copies the version, system details and the recent log with your user name hidden. **The log contains the names of the files you converted**, so look before you post it.
 
 ## Download and use
 
@@ -224,7 +226,7 @@ How it was checked: CHD, CSO and ZSO were taken from ISO and back to ISO on made
 
 1. Get `Game-Format-Converter-Enhanced-<version>-win64.zip` from the [Releases](../../releases) page and unzip it anywhere. On a Windows on ARM PC, get `...-win-arm64.zip` instead (**beta**: not yet tried on a real ARM PC; the x64 one also runs there, under Windows' emulation, but slower).
 2. Run **Game Format Converter Enhanced.exe**.
-3. Click **Add Files** or **Add Folder** (or drag them in), check the Action column, and press **Start**.
+3. Drag your games into the window (or click **Add files** or **Add folder**), check the Action column, and press **Start**.
 
 Windows 10/11, 64-bit (x64), or Windows 11 on ARM. Python is not needed. Settings are saved in `chd_manager_settings.json` next to the exe.
 

@@ -477,6 +477,50 @@ def check_rows(m, tmp):
     print("ok  the list's rows: name, action, platform and status, each with its second line")
 
 
+def check_window(m, tmp):
+    """The main window shows what fits the moment: only the place to drop files, then where to save and Start, then the progress and Stop, then
+    how it went. Skipped where no window can be opened."""
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+    except Exception as e:  # noqa: BLE001  (no tkinter, or no display)
+        print(f"--  the main window: not checked here ({e})")
+        return
+    root.withdraw()
+    app = m.App(root, silent=True)
+
+    def shown():
+        return {n for n in ("title_lab", "add_btn", "all_btn", "clear_btn", "save_btn", "start_btn", "stop_btn", "open_btn", "log_btn", "cur_bar")
+                if getattr(app, n).winfo_manager()}
+
+    listed = {"add_btn", "all_btn", "clear_btn", "log_btn"}
+    assert shown() == {"title_lab", "log_btn"}, shown()
+    assert app.empty.winfo_manager(), "an empty list has no place to drop files"
+    make_rom(tmp / "window" / "Game.z64")
+    app.v["out_dir"].set(str(tmp / "window" / "out"))
+    app.v["out_mode"].set("custom")
+    assert "out" in app.save_btn.cget("text"), app.save_btn.cget("text")
+    app.fill_save_menu()
+    assert [app.save_menu.type(i) for i in range(app.save_menu.index("end") + 1)] == ["radiobutton", "radiobutton", "command", "separator", "checkbutton"]
+    app.add_paths([str(tmp / "window" / "Game.z64")])
+    assert shown() == listed | {"save_btn", "start_btn"}, shown()
+    assert not app.empty.winfo_manager()
+    app.jobs[0].set_target("n64_v64")
+    app.start()
+    assert shown() == listed | {"stop_btn", "cur_bar"}, shown()
+    end = time.time() + 60
+    while app.running and time.time() < end:
+        root.update()
+        time.sleep(0.02)
+    assert app.jobs[0].status == "Done", (app.jobs[0].status, app.jobs[0].result)
+    assert shown() == listed | {"open_btn"}, shown()
+    assert app.status.cget("text").startswith("1 done in "), app.status.cget("text")
+    app.clear_all()
+    assert shown() == {"title_lab", "log_btn"}, shown()
+    root.destroy()
+    print("ok  the main window: empty, ready, working and finished each show their own controls")
+
+
 def check_steps(m, tmp):
     """While a game with an update becomes a NUP, every step says what it does and counts from 0 to 100 %: the checks before the unpacking too."""
     d = tmp / "steps"
@@ -758,6 +802,7 @@ def main():
         check_nsz(m, tmp)
         check_steps(m, tmp)
         check_rows(m, tmp)
+        check_window(m, tmp)
     print("all checks passed")
 
 
