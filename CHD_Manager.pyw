@@ -5678,8 +5678,22 @@ class Job:
         discs = (self.container or "") in ("", "pbp", "cdi", "image", "ecm", "cso") and self.platform not in ("PS3", "PSP", "Xbox", "Xbox 360", "GameCube", "Wii", "Wii U")
         return kind if discs and kind != "?" else ""
 
+    def needs_setup(self):
+        """The console whose keys have to be set up before this item can be converted (its id in SETUP_ROWS), or ''."""
+        if self.status == "Failed (setup needed)":
+            cid = setup_named(self.result)
+        elif self.status != "Queued":
+            return ""
+        elif self.container in ("swnsp", "swxci") and sw_locked(self.nsps):
+            return "switch"
+        else:                                                         # (for other items a key is only needed for some of their targets)
+            cid = setup_named(self.warn or "") if self.path.suffix.lower() == ".pkg" else ""
+        return cid if cid and not console_ready(cid) else ""
+
     def status_cell(self):
         """The Status cell: the step while it runs; afterwards how it ended, and below it the sizes, or the reason it failed."""
+        if self.needs_setup():
+            return "Needs keys\nClick to set up"
         st, why = self.status, " ".join(self.result.split())
         if st == "Done":
             what, _, took = why.rpartition(" · ")
@@ -11230,7 +11244,7 @@ def licence_index(path):
 
 
 def licence_list_line(path):
-    """One line for the PS Vita card of Console setup: the chosen licence list and how many licences it holds."""
+    """One line for the PS Vita row of Console setup: the chosen licence list and how many licences it holds."""
     if not path:
         return ("Licences are found by themselves beside each package (work.bin, <CONTENT_ID>.rif, or a zRIF in a text file). "
                 "A licence list (a NoPayStation .tsv, zRIF text files or a folder of work.bin/.rif files) can add more.")
@@ -16116,34 +16130,40 @@ def keys_missing(name):
 # ---- Console setup: one row per console that needs the user's own keys, where those keys come from, and the emulator's own download
 # page (only opened in the browser when the user clicks it: nothing is ever downloaded by this program).
 SETUP_ROWS = (                      # one entry per row of the Console setup window, in order; a new console that needs keys is one more entry
-    dict(id="wii", name="Wii", what="Wii discs to RVZ, WIA and WBFS", source="your Dolphin", pick="release",
+    dict(id="wii", name="Wii", what="Wii discs to RVZ, WIA and WBFS", source="your Dolphin", short="your Dolphin", pick="release",
          url="https://dolphin-emu.org/download/", keys=("wii_common", "wii_korean")),
-    dict(id="ps3", name="PS3 packages", what=".pkg packages to a game folder, and game folders to .pkg", source="your RPCS3", pick="release",
+    dict(id="ps3", name="PS3 packages", what=".pkg packages to a game folder, and game folders to .pkg", source="your RPCS3", short="your RPCS3", pick="release",
          url="https://rpcs3.net/download", keys=("ps3_pkg",)),
-    dict(id="psp", name="PSP packages", what="PSP .pkg packages", source="your RPCS3", pick="release", url="https://rpcs3.net/download",
+    dict(id="psp", name="PSP packages", what="PSP .pkg packages", source="your RPCS3", short="your RPCS3", pick="release", url="https://rpcs3.net/download",
          keys=("psp_pkg",) + PSP_ISO_KEYS,
          also=(PSP_ISO_KEYS, "To make ISOs of PSP games (as pkg2zip does), also choose your PPSSPP: it holds the PSP's own keys.",
-               "Set up to make ISOs of PSP games too.")),
-    dict(id="vita", name="PS Vita packages", what="PS Vita .pkg packages (games, patches, DLC)", source="your RPCS3 or Vita3K", pick="release",
+               "Set up to make ISOs of PSP games too."),
+         also_short="Add your PPSSPP to make ISOs too."),
+    dict(id="vita", name="PS Vita packages", what="PS Vita .pkg packages (games, patches, DLC)", source="your RPCS3 or Vita3K", short="your RPCS3 or Vita3K", pick="release",
          url="https://vita3k.org/", keys=("vita_pkg_1", "vita_pkg_2", "vita_pkg_3"),
          list=dict(setting="vita_licences", button="Licence list…", describe=licence_list_line, what="licence list",
                    kinds=("Licence lists", "*.tsv *.txt *.zrif *.csv *.rif *.bin"))),
     dict(id="ps4", name="PS4 fake packages", what="PS4 fake packages (fPKG) to a game folder or ZAR",
-         source="your shadPS4 0.7.0 or older, the ShadPs4Plus PkgExtractor, or SharpEmu", pick="release",
+         source="your shadPS4 0.7.0 or older, the ShadPs4Plus PkgExtractor, or SharpEmu", short="your shadPS4 (0.7.0 or older), PkgExtractor or SharpEmu", pick="release",
          url="https://github.com/shadps4-emu/shadPS4/releases/tag/v.0.7.0", keys=tuple(RSA_KEY_INFO),
          note="shadPS4 releases newer than 0.7.0 no longer contain these keys, and KytyPS5 has none."),
-    dict(id="switch", name="Switch", what="NSP and XCI with a ticket, NUP and game folders", source="your own prod.keys file (or the folder or .zip it is in; you can drop it here)", pick="keys_file",
+    dict(id="switch", name="Switch", what="NSP and XCI with a ticket, NUP and game folders", source="your own prod.keys file (or the folder or .zip it is in; you can drop it here)", short="your prod.keys", pick="keys_file",
          url="", keys=()),
 )
 # (keys: every key the row's Remove forgets, optional ones included; what the row needs before it is ready is CONSOLE_KEYS, or console_ready;
 # also: (keys, what to say while they are missing, what to say when they are there): keys for more of the console's conversions;
-# list: a file or folder the row also looks in (only its path is kept, in the setting named), with its own button and a line saying what it holds)
+# short: source in a few words, for the row itself; list: a file or folder the row also looks in (only its path is kept, in the setting named), with its own button and a line saying what it holds)
 SETUP_NONE = ("GameCube, Wii U, 3DS, Xbox, Xbox 360, PS1, PS2, PSP discs, PS3 discs and folders, PS4 and PS Vita folders, "
               "PS5 folders and fake packages, and every other format.")
 
 
 def setup_row(cid):
     return next((r for r in SETUP_ROWS if r["id"] == cid), None)
+
+
+def setup_named(text):
+    """The console whose row in Console setup a message points to ("... Console setup, Wii: choose ..."), or ''."""
+    return next((r["id"] for r in SETUP_ROWS if f"Console setup, {r['name']}" in text), "")
 
 
 def setup_name(cid):
@@ -17564,11 +17584,14 @@ class App:
         st.configure("Drop.TLabel", foreground=t["fg"], background=t["panel"], font=("Segoe UI", 15), anchor="center")
         st.configure("Card.TFrame", background=t["panel"], bordercolor=t["border"], lightcolor=t["border"], darkcolor=t["border"],
                      relief="solid", borderwidth=1)
-        st.configure("CardInner.TFrame", background=t["panel"], borderwidth=0, relief="flat")
         st.configure("CardTitle.TLabel", background=t["panel"], foreground=t["fg"], font=("Segoe UI Semibold", 11))
         st.configure("CardMuted.TLabel", background=t["panel"], foreground=t["muted"])
-        st.configure("CardLink.TLabel", background=t["panel"], foreground=t["g2"] if self.v["theme"].get() == "dark" else t["accent"],
-                     font=("Segoe UI", 9, "underline"))
+        st.configure("Line.TFrame", background=t["border"])
+        for kind, bg in (("CardInner", t["panel"]), ("Marked", t["sel"])):        # the rows of Console setup, and the one a game needs
+            st.configure(f"{kind}.TFrame", background=bg, borderwidth=0, relief="flat")
+            st.configure(f"{kind}Name.TLabel", background=bg, foreground=t["fg"], font=("Segoe UI Semibold", 10))
+            for part, col in (("Text", t["muted"] if kind == "CardInner" else t["fg"]), ("Ok", t["ok"]), ("Warn", t["warn"])):
+                st.configure(f"{kind}{part}.TLabel", background=bg, foreground=col)
         st.configure("TButton", background=t["btn"], foreground=t["fg"], borderwidth=0, padding=(px(10), px(5)), width=0,
                      focusthickness=0, relief="flat")
         st.map("TButton", background=[("disabled", t["bg"]), ("pressed", t["accent"]), ("active", t["btn_hover"])],
@@ -17641,8 +17664,11 @@ class App:
         for cv in getattr(self, "_scroll_canvases", []):
             cv.configure(bg=t["bg"])
         for menu in (self.menu, self.sel_menu, self.all_menu, self.add_menu, self.save_menu):
-            menu.configure(bg=t["panel"], fg=t["fg"], activebackground=t["accent"], activeforeground="#ffffff",
-                           bd=0, relief="flat", selectcolor=t["fg"])
+            self.paint_menu(menu)
+
+    def paint_menu(self, menu):
+        t = self.t
+        menu.configure(bg=t["panel"], fg=t["fg"], activebackground=t["accent"], activeforeground="#ffffff", bd=0, relief="flat", selectcolor=t["fg"])
 
     def make_icon(self):
         img = tk.PhotoImage(width=32, height=32)
@@ -17705,7 +17731,8 @@ class App:
         try:
             if getattr(self, "setup_win", None) is not None and self.setup_win.winfo_exists():
                 self.setup_win.configure(bg=self.t["bg"])
-                self.render_setup_rows()                     # its badges are drawn in the theme's colours
+                self._setup_status.config(foreground=self.t[getattr(self, "_setup_tone", "fg")])
+                self.render_setup_rows()                     # (its menus are made in the theme's colours)
         except tk.TclError:
             pass
 
@@ -17713,7 +17740,7 @@ class App:
         tag = ("done" if job.status.startswith("Done") else
                "fail" if job.status.startswith(("Failed", "Error", "Missing", "Verify failed", "No CUE")) else
                "skip" if job.status.startswith(("Skipped", "Stopped")) else
-               "work" if job.status not in ("Queued",) else "lock" if job.container in ("swnsp", "swxci") and sw_locked(job.nsps) else "")
+               "work" if job.status not in ("Queued",) else "lock" if job.needs_setup() else "")
         stripe = "odd" if self.tree.index(iid) % 2 else "even"
         return (tag, stripe) if tag else (stripe,)
 
@@ -17839,13 +17866,13 @@ class App:
         except ImportError:
             has_zstd = False
         have = {"chdman": bool(CHDMAN), "tkdnd": self.dnd_ok, "zstandard": has_zstd}
-        ttk.Label(fr, justify="left", wraplength=520, text=(
+        ttk.Label(fr, justify="left", wraplength=self.px(520), text=(
             "Game Format Converter Enhanced uses a few things from your system. Here is what each one is for, whether it was found, and the command "
             "that installs it. The program never installs anything by itself: you copy the command and run it in a terminal, and "
             "your system asks for your password.")).grid(row=0, column=0, columnspan=2, sticky="w")
         r = 1
         if linux_is_steamos():
-            ttk.Label(fr, justify="left", wraplength=520, style="Muted.TLabel", text=(
+            ttk.Label(fr, justify="left", wraplength=self.px(520), style="Muted.TLabel", text=(
                 "This looks like a Steam Deck (SteamOS). Its system files are read-only, and a system update removes anything "
                 "installed into them, so these commands may need repeating after an update. Treat this as experimental.")
                       ).grid(row=r, column=0, columnspan=2, sticky="w", pady=(10, 0))
@@ -17854,12 +17881,12 @@ class App:
             box = ttk.LabelFrame(fr, text=f" {LINUX_NAMES[piece]}: {'found' if have[piece] else 'not found'} ", padding=10)
             box.grid(row=r, column=0, columnspan=2, sticky="ew", pady=(12, 0))
             r += 1
-            ttk.Label(box, justify="left", wraplength=500, text=LINUX_WHY[piece]).grid(row=0, column=0, columnspan=2, sticky="w")
+            ttk.Label(box, justify="left", wraplength=self.px(500), text=LINUX_WHY[piece]).grid(row=0, column=0, columnspan=2, sticky="w")
             if have[piece]:
                 continue
             cmd = linux_install_command(piece)
             if cmd is None:
-                ttk.Label(box, justify="left", wraplength=500, style="Muted.TLabel", text=(
+                ttk.Label(box, justify="left", wraplength=self.px(500), style="Muted.TLabel", text=(
                     "I couldn't match your system's package manager to a package for this. Look for it in your distribution's software "
                     "list" + (" (on Arch it is only in the AUR)." if piece == "tkdnd" else ", under the name 'mame-tools' or 'chdman'.")
                 )).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
@@ -17895,48 +17922,54 @@ class App:
             return
         self.show_console_setup()
 
-    def show_console_setup(self):
-        """One window, one card per console that needs keys (SETUP_ROWS): a badge saying whether it is ready, where its keys came from, and its
-        own Set up… (or Change… and Remove) button. Setting up takes the keys out of an emulator release the user already has, once; the
-        emulator is never run and nothing is downloaded. One release can fill several rows (RPCS3: PS3, PSP and PS Vita)."""
+    def show_console_setup(self, wanted=""):
+        """One place to drop an emulator or a prod.keys, and one short row per console that needs keys (SETUP_ROWS): where its keys come from,
+        whether it is ready, and a menu with all that can be done. Setting up takes the keys out of an emulator the user already has, once; the
+        emulator is never run and nothing is downloaded. One release can fill several rows (RPCS3: PS3, PSP and PS Vita). wanted: the console
+        a game needs the keys of; its row is marked."""
+        self._setup_wanted = wanted
         old = getattr(self, "setup_win", None)
         try:
             if old is not None and old.winfo_exists():
+                self.render_setup_rows()
                 old.deiconify()
                 old.lift()
                 return old
         except tk.TclError:
             pass
         w, fr = self.themed_dialog("Console setup")
+        px = self.px
         try:
             w.attributes("-alpha", 0.0)         # built unseen, then shown once in place (otherwise it flashes empty at the corner first)
         except tk.TclError:
             pass
         self.setup_win = w
         fr.columnconfigure(0, weight=1)
-        ttk.Label(fr, text="Console setup", font=("Segoe UI Semibold", 13)).grid(row=0, column=0, sticky="w")
-        ttk.Label(fr, justify="left", wraplength=640, text=(
-            "A few conversions need keys that Game Format Converter Enhanced doesn't contain and never downloads. They are taken once from an "
-            "emulator you already have: press a console's Set up… and choose the emulator's folder, its program file, or the .zip, .7z, "
-            "AppImage or .dmg it came in" + (" (an emulator installed as a Flatpak is listed there too)" if flatpak_installations()
-                                              else " (an emulator in your Applications folder is listed there too)" if sys.platform == "darwin" else "")
-            + ". The emulator is never run, and one release can set up several consoles.")).grid(
-            row=1, column=0, sticky="w", pady=(4, 0))
-        drop_lab = ttk.Label(fr, style="Muted.TLabel", text="")
-        drop_lab.grid(row=2, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(fr, text="A few conversions need keys. They are taken once from an emulator you have, which is never run. Nothing is downloaded.",
+                  style="Muted.TLabel", justify="left", wraplength=px(660)).grid(row=0, column=0, sticky="w")
+        drop = ttk.Frame(fr, style="Card.TFrame", padding=(px(16), px(18)))
+        drop.grid(row=1, column=0, sticky="ew", pady=(px(12), 0))
+        drop.columnconfigure(0, weight=1)
+        drop_lab = ttk.Label(drop, text="Choose your emulator or prod.keys", style="CardTitle.TLabel")
+        drop_lab.grid(row=0, column=0, sticky="w")
+        self._setup_any = ttk.Button(drop, text="Choose  ▾", style="Card.TButton", command=lambda: self.setup_menu("", self._setup_any))
+        self._setup_any.grid(row=0, column=1, sticky="e")
         busy = ttk.Frame(fr)
-        busy.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        busy.grid(row=2, column=0, sticky="ew", pady=(px(10), 0))
         busy.columnconfigure(0, weight=1)
-        self._setup_status = ttk.Label(busy, text="", justify="left", wraplength=640)
+        self._setup_status = ttk.Label(busy, text="", justify="left", wraplength=px(660))
         self._setup_status.grid(row=0, column=0, columnspan=2, sticky="w")
         self._setup_status.grid_remove()
         self._setup_bar = ttk.Progressbar(busy, maximum=100, style="Accent.Horizontal.TProgressbar")
         self._setup_cancel = ttk.Button(busy, text="Cancel", command=self.setup_cancel)
-        self._setup_rows = ttk.Frame(fr)
-        self._setup_rows.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        self._setup_rows = ttk.Frame(fr, style="Card.TFrame", padding=1)
+        self._setup_rows.grid(row=3, column=0, sticky="ew", pady=(px(10), 0))
         self._setup_rows.columnconfigure(0, weight=1)
+        rest = ttk.Label(fr, text="Everything else needs no setup.", style="Hint.TLabel")
+        rest.grid(row=4, column=0, sticky="w", pady=(px(8), 0))
+        _Tip(rest, lambda: SETUP_NONE)
         bot = ttk.Frame(fr)
-        bot.grid(row=6, column=0, sticky="ew", pady=(14, 0))
+        bot.grid(row=5, column=0, sticky="ew", pady=(px(12), 0))
         dont = tk.BooleanVar(value=self.v["setup_help_off"].get())
         ttk.Checkbutton(bot, text="Don't show at start", variable=dont).pack(side="left")
 
@@ -17953,11 +17986,9 @@ class App:
         if not self.silent:
             try:
                 if self.add_drop_target(w, self.setup_dropped):
-                    drop_lab.config(text="You can also drop an emulator release, or your prod.keys, onto a console's card (or anywhere on this window).")
-            except Exception as e:  # noqa: BLE001  (without dropping, each row's own button still works)
+                    drop_lab.config(text="Drop your emulator or prod.keys here")
+            except Exception as e:  # noqa: BLE001  (without dropping, the buttons still work)
                 file_log(f"Console setup: drag and drop unavailable: {e}", "warn")
-        if not drop_lab.cget("text"):
-            drop_lab.grid_remove()
         self.place_dialog(w)
         w.update_idletasks()
         try:
@@ -17965,70 +17996,6 @@ class App:
         except tk.TclError:
             pass
         return w
-
-    @staticmethod
-    def _blend(fg, bg, a):
-        """The colour fg laid over bg at opacity a (both '#rrggbb')."""
-        f, b = [int(fg[i:i + 2], 16) for i in (1, 3, 5)], [int(bg[i:i + 2], 16) for i in (1, 3, 5)]
-        return "#" + "".join(f"{round(b[i] + (f[i] - b[i]) * a):02x}" for i in range(3))
-
-    def setup_badge(self, parent, state):
-        """A small rounded badge drawn on a Canvas: 'ready' (green, with a check mark), 'needs' (amber, a dot) or 'none' (muted, a dash)."""
-        t = self.t
-        col, text = {"ready": (t["ok"], "Ready"), "needs": (t["warn"], "Needs setup"), "partly": (t["warn"], "Partly set up"),
-                     "none": (t["muted"], "Not needed")}[state]
-        import tkinter.font as tkfont
-        fnt = tkfont.Font(root=self.root, family="Segoe UI Semibold", size=9)
-        h = fnt.metrics("linespace") + 8
-        tw = fnt.measure(text)
-        icon = h - 10
-        wd = 10 + icon + 6 + tw + 12
-        cv = tk.Canvas(parent, width=wd, height=h, bg=t["panel"], highlightthickness=0, bd=0)
-        fill, r = self._blend(col, t["panel"], 0.16), h / 2
-        cv.create_oval(0, 0, h, h, fill=fill, outline="")
-        cv.create_oval(wd - h, 0, wd, h, fill=fill, outline="")
-        cv.create_rectangle(r, 0, wd - r, h, fill=fill, outline="")
-        x0, y0 = 10, (h - icon) / 2
-        lw = max(2, round(icon / 6))
-        if state == "ready":
-            cv.create_line(x0, y0 + icon * 0.55, x0 + icon * 0.38, y0 + icon * 0.9, x0 + icon, y0 + icon * 0.15,
-                           fill=col, width=lw, capstyle="round", joinstyle="round")
-        elif state == "none":
-            cv.create_line(x0 + icon * 0.15, y0 + icon / 2, x0 + icon * 0.85, y0 + icon / 2, fill=col, width=lw, capstyle="round")
-        else:
-            d = icon * 0.55
-            cv.create_oval(x0 + (icon - d) / 2, y0 + (icon - d) / 2, x0 + (icon + d) / 2, y0 + (icon + d) / 2, fill=col, outline="")
-        cv.create_text(x0 + icon + 6, h / 2, text=text, anchor="w", fill=col, font=fnt)
-        return cv
-
-    def setup_card(self, row, title, state, lines, buttons=(), link=None, cid=None):
-        """One card of the Console setup window: name and badge on top, muted lines under them, the row's buttons on the right. cid: the
-        console the card is for, so a release dropped on it is taken as that card's Set up… (setup_drop_card)."""
-        card = ttk.Frame(self._setup_rows, style="Card.TFrame", padding=(14, 10))
-        card._setup_cid = cid
-        card.grid(row=row, column=0, sticky="ew", pady=(0, 8))
-        card.columnconfigure(0, weight=1)
-        top = ttk.Frame(card, style="CardInner.TFrame", padding=0)
-        top.grid(row=0, column=0, sticky="w")
-        ttk.Label(top, text=title, style="CardTitle.TLabel").pack(side="left")
-        self.setup_badge(top, state).pack(side="left", padx=(10, 0))
-        if lines:
-            ttk.Label(card, text="\n".join(lines), style="CardMuted.TLabel", justify="left", wraplength=440).grid(row=1, column=0, sticky="w",
-                                                                                                             pady=(4, 0))
-        af = ttk.Frame(card, style="CardInner.TFrame", padding=0)
-        af.grid(row=0, column=1, rowspan=2, sticky="e", padx=(16, 0))
-        made = []
-        for i, (text, cmd, primary) in enumerate(buttons):
-            b = ttk.Button(af, text=text, style="Card.TButton" if primary else "CardSubtle.TButton")
-            b.config(command=lambda c=cmd, bb=b: c(bb))
-            b.grid(row=0, column=i, padx=(6 if i else 0, 0))
-            made.append(b)
-        if link:
-            lab = ttk.Label(af, text="Open download page", style="CardLink.TLabel", cursor="hand2")
-            lab.grid(row=1, column=0, columnspan=max(1, len(buttons)), sticky="e", pady=(6, 0))
-            lab.bind("<Button-1>", lambda _e, u=link: webbrowser.open(u))
-            _Tip(lab, lambda u=link: f"Opens {u} in your browser. This program never downloads anything itself.")
-        return made
 
     def setup_state(self, row, src):
         """How far one console of Console setup is -> ('ready', 'partly' or 'needs', [what to say about it]). src: key_sources()."""
@@ -18062,9 +18029,25 @@ class App:
             lines.append(row["list"]["describe"](self.v[row["list"]["setting"]].get().strip()))
         return state, lines
 
+    def setup_line(self, row, src):
+        """What a console's row says in a few words -> (state, text). setup_state has the whole story, which the row shows when pointed at."""
+        cid = row["id"]
+        state, _ = self.setup_state(row, src)
+        if state == "needs":
+            return state, f"Needs {row['short']}"
+        if state == "partly":
+            return state, "Still missing: " + ", ".join(keys_missing(cid)) if row["pick"] != "keys_file" else "That prod.keys is not complete. Choose another one."
+        came = self.v["switch_keys_from"].get() if row["pick"] == "keys_file" else next((src[k][0] for k in CONSOLE_KEYS.get(cid, ()) if k in src), "")
+        text = f"From {came}" if came else "From your prod.keys" if row["pick"] == "keys_file" else "From the keys folder"
+        if row.get("also") and not all(stored_key(k) for k in row["also"][0]):
+            text += f"\n{row['also_short']}"
+        if row.get("list") and self.v[row["list"]["setting"]].get().strip():
+            text += "\n" + row["list"]["describe"](self.v[row["list"]["setting"]].get().strip())
+        return state, text
+
     def render_setup_rows(self):
-        """(Re)draw the cards of the Console setup window from what is set up now: one per entry of SETUP_ROWS, then the formats that need nothing."""
-        box = getattr(self, "_setup_rows", None)
+        """(Re)draw the rows of the Console setup window from what is set up now: one per entry of SETUP_ROWS."""
+        box, px = getattr(self, "_setup_rows", None), self.px
         try:
             if box is None or not box.winfo_exists():
                 return
@@ -18072,71 +18055,99 @@ class App:
             return
         for c in box.winfo_children():
             c.destroy()
-        src, busy, btns = key_sources(), bool(getattr(self, "_setup_job", None)), []
+        src, busy, self.setup_btns = key_sources(), bool(getattr(self, "_setup_job", None)), {}
         for i, row in enumerate(SETUP_ROWS):
             cid = row["id"]
-            state, lines = self.setup_state(row, src)
-            ready = state == "ready"
-            pick = (lambda b, c=cid: self.setup_switch_file()) if row["pick"] == "keys_file" else (lambda b, c=cid: self.setup_pick_menu(c, b))
-            if ready:
-                buttons = [("Change…", pick, False), ("Remove", lambda b, c=cid: self.setup_remove(c), False)]
-            else:
-                buttons = [("Set up…", pick, True)]
-            if row.get("list"):
-                buttons.append((row["list"]["button"], lambda b, c=cid: self.setup_list_menu(c, b), False))
-            btns += self.setup_card(i, row["name"], state, lines, buttons, None if ready else row["url"] or None, cid)
-        self.setup_card(len(SETUP_ROWS), "Everything else", "none", ["No setup is needed for " + SETUP_NONE])
-        for b in btns:
+            state, text = self.setup_line(row, src)
+            kind = "Marked" if cid == getattr(self, "_setup_wanted", "") and state != "ready" else "CardInner"
+            line = ttk.Frame(box, style=f"{kind}.TFrame", padding=(px(14), px(7)))
+            line._setup_cid = cid                                     # a release dropped on it is taken as chosen from this row (setup_drop_card)
+            line.grid(row=2 * i, column=0, sticky="ew")
+            if i:
+                ttk.Frame(box, style="Line.TFrame", height=1).grid(row=2 * i - 1, column=0, sticky="ew")
+            line.columnconfigure(0, minsize=px(155))
+            line.columnconfigure(1, weight=1, minsize=px(300))
+            line.columnconfigure(2, minsize=px(105))
+            line.columnconfigure(3, minsize=px(95))
+            ttk.Label(line, text=row["name"], style=f"{kind}Name.TLabel").grid(row=0, column=0, sticky="w")
+            about = ttk.Label(line, text=text, style=f"{kind}Text.TLabel", justify="left", wraplength=px(290))
+            about.grid(row=0, column=1, sticky="w")
+            _Tip(about, lambda r=row: "\n".join(self.setup_state(r, key_sources())[1]))
+            ttk.Label(line, text={"ready": "✓  Ready", "partly": "Not complete", "needs": "Not set up"}[state],
+                      style=kind + {"ready": "Ok", "partly": "Warn", "needs": "Text"}[state] + ".TLabel").grid(row=0, column=2, sticky="w")
+            b = ttk.Button(line, text="Change  ▾" if state == "ready" else "Set up  ▾", style="CardSubtle.TButton")
+            b.config(command=lambda c=cid, bb=b: self.setup_menu(c, bb))
+            b.grid(row=0, column=3, sticky="e")
+            self.setup_btns[cid] = b
+        for b in (*self.setup_btns.values(), self._setup_any):
             b.state(["disabled"] if busy else ["!disabled"])
         if os.name != "nt" and self.dnd_ok and not self.silent:
             try:
-                self.tkdnd_target(box, self.setup_dropped)          # the cards were made anew: they take drops too
+                self.tkdnd_target(box, self.setup_dropped)          # the rows were made anew: they take drops too
             except tk.TclError:
                 pass
 
     def setup_say(self, text, tone="info"):
-        """A line above the cards of the Console setup window (and in the log)."""
+        """A line above the rows of the Console setup window (and in the log)."""
         self.log(text, tone)
+        self._setup_tone = tone if tone in ("ok", "warn", "err") else "fg"
         try:
-            self._setup_status.config(text=text, foreground=self.t.get(tone if tone in ("ok", "warn", "err") else "fg"))
+            self._setup_status.config(text=text, foreground=self.t[self._setup_tone])
             self._setup_status.grid() if text else self._setup_status.grid_remove()
         except (tk.TclError, AttributeError):
             pass
 
-    def setup_pick_menu(self, cid, btn):
-        """A row's Set up… or Change…: its emulator release, as a file (program, archive, AppImage, .dmg) or a folder, or one of the emulators
-        installed on this system (Flatpaks on Linux, apps on macOS)."""
-        m = tk.Menu(self.setup_win, tearoff=0)
-        try:
-            found = installed_emulators()
-        except OSError:
-            found = []
-        for label, d in found:
-            m.add_command(label=label, command=lambda d=d: self.setup_dropped([str(d)], cid))
-        if found:
-            m.add_separator()
-        m.add_command(label="Choose file…  (program, .zip, .7z, AppImage, .dmg)", command=lambda: self.setup_choose("file", cid))
+    def setup_menu(self, cid, btn):
+        self.menu_below(self.fill_setup_menu(cid), btn)
+
+    def fill_setup_menu(self, cid):
+        """All that can be done for one console (cid ''; for whichever the chosen emulator has keys): choose the emulator as a file (program,
+        archive, AppImage, .dmg) or a folder, or one installed on this system (Flatpaks on Linux, apps on macOS); then what else its row has."""
+        old, row = getattr(self, "_setup_menu", None), setup_row(cid)
+        if old is not None:
+            old.destroy()
+        m = self._setup_menu = tk.Menu(self.setup_win, tearoff=0)
+        if cid == "switch":
+            m.add_command(label="Choose file…  (prod.keys or .zip)", command=self.setup_switch_file)
+        else:
+            try:
+                found = installed_emulators()
+            except OSError:
+                found = []
+            for label, d in found:
+                m.add_command(label=label, command=lambda d=d: self.setup_dropped([str(d)], cid))
+            if found:
+                m.add_separator()
+            m.add_command(label="Choose file…  (program, .zip, .7z, AppImage, .dmg" + ("" if cid else ", prod.keys") + ")", command=lambda: self.setup_choose("file", cid))
         m.add_command(label="Choose folder…", command=lambda: self.setup_choose("folder", cid))
-        m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+        if row and (row.get("list") or row["url"]):
+            m.add_separator()
+        if row and row.get("list"):
+            lst = row["list"]
+            sub = tk.Menu(m, tearoff=0)
+            sub.add_command(label="Choose file…", command=lambda: self.setup_choose_list(cid, "file"))
+            sub.add_command(label="Choose folder…", command=lambda: self.setup_choose_list(cid, "folder"))
+            if self.v[lst["setting"]].get().strip():
+                sub.add_command(label=f"Stop using this {lst['what']}", command=lambda: self.setup_set_list(cid, ""))
+            self.paint_menu(sub)
+            m.add_cascade(label=lst["button"], menu=sub)
+        if row and row["url"]:
+            m.add_command(label="Open download page in your browser", command=lambda: webbrowser.open(row["url"]))
+        if row and self.setup_state(row, key_sources())[0] != "needs":
+            m.add_separator()
+            m.add_command(label="Remove these keys", command=lambda: self.setup_remove(cid))
+        self.paint_menu(m)
+        return m
 
-    def setup_list_menu(self, cid, btn):
-        """A row's list button (PS Vita: Licence list…): choose a file or a folder, or stop using the one chosen."""
-        lst = setup_row(cid)["list"]
-        w = getattr(self, "setup_win", None)
-
-        def choose(kind):
-            if kind == "folder":
-                p = filedialog.askdirectory(parent=w, title=f"Choose the folder of your {lst['what']}")
-            else:
-                p = filedialog.askopenfilename(parent=w, title=f"Choose your {lst['what']}", filetypes=[lst["kinds"], ("All files", "*")])
-            if p:
-                self.setup_set_list(cid, p)
-        m = tk.Menu(w, tearoff=0)
-        m.add_command(label="Choose file…", command=lambda: choose("file"))
-        m.add_command(label="Choose folder…", command=lambda: choose("folder"))
-        if self.v[lst["setting"]].get().strip():
-            m.add_command(label=f"Stop using this {lst['what']}", command=lambda: self.setup_set_list(cid, ""))
-        m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+    def setup_choose_list(self, cid, kind):
+        """A row's own list (PS Vita: its licence list), as a file or a folder."""
+        lst, w = setup_row(cid)["list"], getattr(self, "setup_win", None)
+        if kind == "folder":
+            p = filedialog.askdirectory(parent=w, title=f"Choose the folder of your {lst['what']}")
+        else:
+            p = filedialog.askopenfilename(parent=w, title=f"Choose your {lst['what']}", filetypes=[lst["kinds"], ("All files", "*")])
+        if p:
+            self.setup_set_list(cid, p)
 
     def setup_set_list(self, cid, path):
         """Keep the path of a row's list (only the path is saved), say what it holds, and look again at the items it may help."""
@@ -18156,13 +18167,13 @@ class App:
                 self.refresh_job(j)
         self.render_setup_rows()
 
-    def setup_choose(self, kind, cid=None):
+    def setup_choose(self, kind, cid=""):
         w, row = getattr(self, "setup_win", None), setup_row(cid)
         who = row["source"].replace("your ", "", 1) if row else "your emulator"
         if kind == "folder":
             p = filedialog.askdirectory(parent=w, title=f"Choose the folder of {who}")
         else:
-            types = [("Emulator programs and downloads", "*.exe *.zip *.7z *.AppImage *.dmg *.tar.gz *.tar.xz"), ("All files", "*")]
+            types = [("Emulator programs and downloads", "*.exe *.zip *.7z *.AppImage *.dmg *.tar.gz *.tar.xz" + ("" if cid else " *.keys")), ("All files", "*")]
             p = filedialog.askopenfilename(parent=w, title=f"Choose {who}: its program, or the .zip, .7z, AppImage or .dmg it came in",
                                            filetypes=types if os.name == "nt" else types[::-1])
         if p:
@@ -18172,14 +18183,14 @@ class App:
         """Files or folders dropped onto the Console setup window, or chosen from a row: a prod.keys sets up the Switch, anything else is
         searched for keys (wanted: the row it was chosen from, so the report can say whether that row got its keys)."""
         paths = [str(p) for p in paths if str(p).strip()]
-        if wanted is None:                  # dropped: on a console's card it counts as that card's Set up…, elsewhere on the window as for any card
+        if wanted is None:                  # dropped: on a console's row it counts as chosen from that row, elsewhere on the window as for any of them
             wanted = self.setup_drop_card()
             row = setup_row(wanted) if wanted else None
             if row and row.get("list") and len(paths) == 1 and (Path(paths[0]).suffix.lower() in LICENCE_TEXT + (".rif",)
                                                                or (Path(paths[0]).is_dir() and licence_index(paths[0]))):
-                return self.setup_set_list(wanted, paths[0])     # a licence list dropped on its card
+                return self.setup_set_list(wanted, paths[0])     # a licence list dropped on its row
         # Switch keys: a prod.keys itself, or a folder or .zip that holds one (as keys packs and Ryujinx's portable folder do). On the
-        # Switch card anything dropped is looked through for one; elsewhere only what holds a prod.keys goes this way.
+        # Switch row anything dropped is looked through for one; elsewhere only what holds a prod.keys goes this way.
         keys = [p for p in paths if (wanted == "switch" or find_prod_keys(p, quick=True)) and find_prod_keys(p)]
         if keys:
             self.setup_switch_file(keys[0])
@@ -18191,7 +18202,7 @@ class App:
             self.setup_harvest(rest, self._setup_status.cget("text") if keys else "", wanted)
 
     def setup_drop_card(self):
-        """The console of the card under the mouse pointer (where a drop just landed) -> its id, or None off the cards. Read when the drop
+        """The console of the row under the mouse pointer (where a drop just landed) -> its id, or None off the rows. Read when the drop
         arrives, while the pointer is still where the files were let go."""
         try:
             w = self.root.winfo_containing(*self.root.winfo_pointerxy())
@@ -18601,6 +18612,7 @@ class App:
             return
         self.hide_tip()
         self.tip_cell = cell
+        self.tree.configure(cursor="hand2" if self.setup_cell(e) else "")
         if cell and cell[0]:
             self.tip_after = self.root.after(500, lambda: self.show_tip(cell, e.x_root, e.y_root))
 
@@ -18620,7 +18632,7 @@ class App:
         self.tip.wm_overrideredirect(True)
         self.tip.wm_geometry(f"+{x + 14}+{y + 18}")
         tk.Label(self.tip, text=text, bg=self.t["field"], fg=self.t["fg"], relief="solid", borderwidth=1, padx=6, pady=3,
-                 wraplength=700, justify="left", font=("Segoe UI", 9)).pack()
+                 wraplength=self.px(700), justify="left", font=("Segoe UI", 9)).pack()
 
     SW_LOCKED_TIP = ("Without your keys this program can't read what is inside, so it can't tell whether this is the game, an update or extra "
                      "content, and can't join updates and extra content to their game. Most conversions need the keys too.\n"
@@ -18637,7 +18649,7 @@ class App:
         font, bold = ("Segoe UI", 9), ("Segoe UI", 9, "bold")
         if sw_locked(job.nsps):
             tk.Label(box, text="Encrypted Switch package: not identified", bg=t["field"], fg=t["warn"], font=bold, anchor="w").grid(row=0, column=0, sticky="w")
-            tk.Label(box, text=self.SW_LOCKED_TIP, bg=t["field"], fg=t["fg"], font=font, justify="left", wraplength=520, anchor="w").grid(row=1, column=0, sticky="w", pady=(2, 0))
+            tk.Label(box, text=self.SW_LOCKED_TIP, bg=t["field"], fg=t["fg"], font=font, justify="left", wraplength=self.px(520), anchor="w").grid(row=1, column=0, sticky="w", pady=(2, 0))
             if len(job.nsps) > 1:
                 tk.Label(box, text="\n".join(i["path"].name for i in job.nsps), bg=t["field"], fg=t["muted"], font=font, justify="left",
                          anchor="w").grid(row=2, column=0, sticky="w", pady=(4, 0))
@@ -18649,12 +18661,24 @@ class App:
             if note:
                 tk.Label(box, text=f"({note})", bg=t["field"], fg=t["muted"], font=font, anchor="w").grid(row=r, column=2, sticky="w", padx=(10, 0))
 
+    def setup_cell(self, e):
+        """The console to set up when the pointer is on a Status cell that asks for its keys, else ''."""
+        if self.tree.identify_region(e.x, e.y) != "cell" or self.tree.identify_column(e.x) != f"#{len(self.tree['displaycolumns'])}":
+            return ""
+        job = self.tree_ids.get(self.tree.identify_row(e.y))
+        return job.needs_setup() if job else ""
+
     def on_tree_release(self, e):
         if getattr(self, "sep_drag", False):
             self.sep_drag = False
             self.note_manual_resize()
             return
-        """A click on a row's Action cell opens a drop-down with every choice that fits that item."""
+        """A click on a row's Action cell opens a drop-down with every choice that fits that item; on a Status cell that says keys are needed,
+        the place to set them up."""
+        need = self.setup_cell(e)
+        if need and not e.state & 0x5:
+            self.show_console_setup(need)
+            return
         if self.tree.identify_region(e.x, e.y) != "cell" or self.tree.identify_column(e.x) != "#2" or e.state & 0x5:
             return
         if self.running or self.adding:
@@ -18862,7 +18886,7 @@ class App:
             w.resizable(True, True)
             fr.columnconfigure(0, weight=1)
             fr.rowconfigure(1, weight=1)
-            ttk.Label(fr, text=headline, justify="left", wraplength=560, font=("Segoe UI", 11, "bold")).grid(row=0, column=0, columnspan=2, sticky="w")
+            ttk.Label(fr, text=headline, justify="left", wraplength=self.px(560), font=("Segoe UI", 11, "bold")).grid(row=0, column=0, columnspan=2, sticky="w")
             lines = sum(2 + len(r) // 70 for _n, r in shown) + len(shown)
             box = tk.Text(fr, width=72, height=max(4, min(16, lines)), wrap="word", relief="flat", padx=8, pady=6,
                           bg=self.t["field"], fg=self.t["fg"], font=("Segoe UI", 10))
@@ -18878,7 +18902,7 @@ class App:
             box.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
             sb.grid(row=1, column=1, sticky="ns", pady=(10, 0))
             if outro:
-                ttk.Label(fr, text=outro, justify="left", wraplength=560, style="Muted.TLabel").grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+                ttk.Label(fr, text=outro, justify="left", wraplength=self.px(560), style="Muted.TLabel").grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
             bt = ttk.Frame(fr)
             bt.grid(row=3, column=0, columnspan=2, sticky="e", pady=(14, 0))
 
@@ -18892,7 +18916,7 @@ class App:
 
                 def setup():
                     w.destroy()
-                    self.show_console_setup()
+                    self.show_console_setup(next(filter(None, (setup_named(r) for _n, r in rows)), ""))
                 ttk.Button(bt, text="Console setup…", command=setup).pack(side="left", padx=(0, 8))
             ok = ttk.Button(bt, text="OK", style="Accent.TButton", command=w.destroy)
             ok.pack(side="left")
@@ -18924,8 +18948,8 @@ class App:
             w.resizable(True, True)
             fr.columnconfigure(0, weight=1)
             fr.rowconfigure(2, weight=1)
-            ttk.Label(fr, text=headline, justify="left", wraplength=560, font=("Segoe UI", 11, "bold")).grid(row=0, column=0, columnspan=2, sticky="w")
-            ttk.Label(fr, text=text, justify="left", wraplength=560).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+            ttk.Label(fr, text=headline, justify="left", wraplength=self.px(560), font=("Segoe UI", 11, "bold")).grid(row=0, column=0, columnspan=2, sticky="w")
+            ttk.Label(fr, text=text, justify="left", wraplength=self.px(560)).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
             box = tk.Text(fr, width=72, height=max(3, min(12, len(shown) + (n > 200))), wrap="none", relief="flat", padx=8, pady=6,
                           bg=self.t["field"], fg=self.t["fg"], font=("Segoe UI", 10))
             sb = ttk.Scrollbar(fr, command=box.yview)
@@ -18934,13 +18958,13 @@ class App:
             box.config(state="disabled")
             box.grid(row=2, column=0, sticky="nsew", pady=(10, 0))
             sb.grid(row=2, column=1, sticky="ns", pady=(10, 0))
-            ttk.Label(fr, text=outro, justify="left", wraplength=560, style="Muted.TLabel").grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            ttk.Label(fr, text=outro, justify="left", wraplength=self.px(560), style="Muted.TLabel").grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
             bt = ttk.Frame(fr)
             bt.grid(row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
 
             def setup():
                 w.destroy()
-                self.show_console_setup()
+                self.show_console_setup("switch")
             ttk.Button(bt, text="Later", command=w.destroy).pack(side="left", padx=(0, 8))
             go = ttk.Button(bt, text="Set up keys…", style="Accent.TButton", command=setup)
             go.pack(side="left")
@@ -22647,6 +22671,9 @@ class App:
         for j in getattr(self, "jobs", []):
             if j.container == "disc" and not j.status.startswith("Done") and j.target not in [k for k, _ in j.available_targets()]:
                 j.use_default()
+        for j in getattr(self, "jobs", []):                    # what failed for want of keys that are here now waits for Start again
+            if j.status == "Failed (setup needed)" and not self.running and setup_named(j.result) and console_ready(setup_named(j.result)):
+                j.status, j.result = "Queued", ""
         if hasattr(self, "tree"):
             self.update_action_labels()
             self.root.after_idle(self.reread_locked_switch)    # encrypted Switch files in the list can be read now
@@ -22675,7 +22702,7 @@ class App:
         w.configure(bg=self.t["bg"])
         w.transient(self.root)
         w.resizable(False, False)
-        fr = ttk.Frame(w, padding=18)
+        fr = ttk.Frame(w, padding=self.px(18))
         fr.pack(fill="both", expand=True)
         return w, fr
 

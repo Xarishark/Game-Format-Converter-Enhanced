@@ -573,6 +573,53 @@ def check_settings(m, tmp):
     print("ok  the settings window: four pages, and every drop-down stores what it says")
 
 
+def check_setup_window(m, tmp):
+    """Console setup's window: a row per console, its menu, keys taken and removed; and a game that needs keys says so in the list and leads there.
+    The keys are made up and nothing is saved. Skipped where no window can be opened."""
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+    except Exception as e:  # noqa: BLE001  (no tkinter, or no display)
+        print(f"--  the Console setup window: not checked here ({e})")
+        return
+    root.withdraw()
+    app = m.App(root, silent=True)
+    app.save_settings = lambda: None
+
+    def entries(cid):
+        menu = app.fill_setup_menu(cid)
+        return [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) != "separator"]
+
+    make_rom(tmp / "keys" / "Game.z64")
+    app.add_paths([str(tmp / "keys" / "Game.z64")])
+    job = app.jobs[0]
+    job.status, job.result = "Failed (setup needed)", "this needs the PS3 package key: Console setup, PS3 packages, and choose your RPCS3"
+    if not m.console_ready("ps3"):
+        assert job.needs_setup() == "ps3" and job.status_cell() == "Needs keys\nClick to set up", job.status_cell()
+    job.status, job.result = "Failed (setup needed)", "this needs chdman, which wasn't found"
+    assert not job.needs_setup() and "chdman" in job.status_cell(), job.status_cell()
+    app.v["switch_keys"].set("")
+    app.show_console_setup("switch")
+    root.update()
+    assert list(app.setup_btns) == [r["id"] for r in m.SETUP_ROWS]
+    assert "Licence list…" in entries("vita") and "Open download page in your browser" in entries("wii")
+    assert "Remove these keys" not in entries("switch") and any("prod.keys" in x for x in entries(""))
+    dump = tmp / "keys" / "dump"
+    dump.mkdir()
+    (dump / "prod.keys").write_text(f"header_key = {os.urandom(32).hex()}\nmaster_key_00 = {os.urandom(16).hex()}\n", "utf-8")
+    job.status, job.result = "Failed (setup needed)", "this needs your own keys: Console setup, Switch, and choose your prod.keys"
+    assert job.needs_setup() == "switch"
+    app.setup_dropped([str(dump)], "")
+    switch = m.setup_row("switch")
+    assert app.setup_line(switch, {}) == ("ready", "From prod.keys in dump"), app.setup_line(switch, {})
+    assert "Remove these keys" in entries("switch")
+    assert (job.status, job.result) == ("Queued", ""), "a game that failed for want of keys doesn't wait for Start once they are there"
+    app.setup_remove("switch")
+    assert app.setup_line(switch, {})[0] == "needs"
+    root.destroy()
+    print("ok  the Console setup window: its rows and menus, keys taken and removed, and the list leads to it")
+
+
 def check_steps(m, tmp):
     """While a game with an update becomes a NUP, every step says what it does and counts from 0 to 100 %: the checks before the unpacking too."""
     d = tmp / "steps"
@@ -856,6 +903,7 @@ def main():
         check_rows(m, tmp)
         check_window(m, tmp)
         check_settings(m, tmp)
+        check_setup_window(m, tmp)
     print("all checks passed")
 
 
