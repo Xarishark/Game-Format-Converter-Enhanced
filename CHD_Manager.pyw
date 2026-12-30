@@ -1,7 +1,7 @@
 """
 Game Format Converter Enhanced (formerly CHD Manager) - convert game images and files between formats (CHD, PBP, CSO/ZSO, ECM, RVZ, WBFS, Xbox, PS3, Switch, 3DS and more)
 
-Put this file next to chdman.exe (or point it at chdman.exe in Settings, Output page).
+Put this file next to chdman.exe (or point it at chdman.exe in Settings, CHD).
 Needs only Python 3 (tkinter is included with it). Double-click to run. The command line (cli) needs no tkinter and no display.
 
 What it does
@@ -123,6 +123,17 @@ THEMES = {
 }
 
 
+def when_needed(sb, **where):
+    """What a scrolled widget calls to move the scrollbar sb: one with nothing to scroll is only clutter, so then it is taken off its grid cell."""
+    def moved(first, last):
+        sb.set(first, last)
+        if float(first) <= 0 and float(last) >= 1:
+            sb.grid_remove()
+        else:
+            sb.grid(**where)
+    return moved
+
+
 class _Tip:
     """A small hover hint for a widget; text_fn() is called each time so it can reflect the current state."""
 
@@ -150,8 +161,9 @@ class _Tip:
             return
         tw = tk.Toplevel(self.w)
         tw.wm_overrideredirect(True)
-        tw.geometry(f"+{self.w.winfo_rootx()}+{self.w.winfo_rooty() - 32}")
-        tk.Label(tw, text=txt, bg="#2a3042", fg="#ffffff", padx=9, pady=4, font=("Segoe UI", 9)).pack()
+        tk.Label(tw, text=txt, bg="#2a3042", fg="#ffffff", padx=9, pady=4, font=("Segoe UI", 9), justify="left", wraplength=tw.winfo_fpixels("5i")).pack()
+        tw.update_idletasks()
+        tw.geometry(f"+{self.w.winfo_rootx()}+{max(0, self.w.winfo_rooty() - tw.winfo_reqheight() - 4)}")
         self.tw = tw
 
 
@@ -403,7 +415,7 @@ def fetch_latest():
     if not exe or not sums:
         raise RuntimeError("Could not find the Windows download or checksum file in the latest release "
                            "(MAME may have renamed it). Get it by hand from https://github.com/mamedev/mame/releases/latest "
-                           "and use the Browse button in Settings, Output page.")
+                           "and use the Browse button in Settings, CHD.")
     for url in (exe[1], sums):
         if not url.startswith("https://github.com/mamedev/mame/"):
             raise RuntimeError("Unexpected download address: " + url)
@@ -1164,7 +1176,7 @@ def total_ram_gb():
 
 # chdman's own defaults (measured with chdman 0.289): CD hunk 19,584 bytes, DVD hunk 4,096 bytes
 def build_suggestions(jobs, out_hint=None):
-    """Settings that suit this PC and this queue. -> dict(values, rows, warnings, notes, summary)"""
+    """Settings that suit this PC and this queue. -> dict(values, rows, warnings, notes)"""
     cores = os.cpu_count() or 4
     ram = total_ram_gb()
     conv = [j for j in jobs if j.kind == "convert" and not j.missing]
@@ -1202,9 +1214,7 @@ def build_suggestions(jobs, out_hint=None):
           "below your other programs and the PC stays usable. It still uses all free CPU time when you're idle.")
          if potato else
          f"Not needed: {cores} threads" + (f" and {ram:.0f} GB RAM" if ram else "") +
-         f" is plenty, and the spare threads already keep {OS_NAME} responsive. You can still tick it in Settings, Convert page."),
-        ("If output exists", "Skip", "Never overwrites a CHD you already made; re-run safely after an interruption."),
-        ("Verify after create", "On", "Checks each CHD's SHA-1 before you trust it (and before any source is recycled)."),
+         f" is plenty, and the spare threads already keep {OS_NAME} responsive. You can still turn it on."),
     ]
     warnings, notes = [], []
 
@@ -1214,7 +1224,7 @@ def build_suggestions(jobs, out_hint=None):
             free = shutil.disk_usage(out_hint or conv[0].path.parent).free
             if free < est * 1.1:
                 warnings.append(f"Low disk space: about {fmt_size(est)} may be needed but only {fmt_size(free)} is free "
-                                "where the CHDs will be written. Pick another Output folder.")
+                                "where the CHDs will be written. Pick another folder under “Save to”.")
         except OSError:
             pass
         if total > 20 * 1024 ** 3:
@@ -1238,10 +1248,7 @@ def build_suggestions(jobs, out_hint=None):
 
     values = {"compression": "Default", "custom_comp": "", "hunk": "", "threads": threads, "exists": "Skip",
               "verify_after": True, "low_priority": potato}
-    summary = (f"This PC: {cores} threads" + (f", {ram:.0f} GB RAM" if ram else "") + "\n"
-               + (f"Queue: {len(conv)} to convert, {fmt_size(total)} ({n_cd} CD, {n_dvd} DVD)" if conv
-                  else "Queue: nothing to convert yet - add files and this updates."))
-    return {"values": values, "rows": rows, "warnings": warnings, "notes": notes, "summary": summary}
+    return {"values": values, "rows": rows, "warnings": warnings, "notes": notes}
 
 
 # ------------------------------------------- PBP and CDI images: unpacked to CUE/BIN, then handed to chdman
@@ -6757,7 +6764,7 @@ def _zs():
     try:
         import zstandard
     except ImportError:
-        raise UnpackError("compressed 3DS files use zstd, which needs the 'zstandard' package (see Settings, About page)") from None
+        raise UnpackError("compressed 3DS files use zstd, which needs the 'zstandard' package (see Settings, Updates and about)") from None
     return zstandard
 
 
@@ -12347,7 +12354,7 @@ def _nsz_zstd():
     try:
         import zstandard
     except ImportError:
-        raise UnpackError("NSZ files are compressed with zstd, which needs the 'zstandard' package (see Settings, About page)") from None
+        raise UnpackError("NSZ files are compressed with zstd, which needs the 'zstandard' package (see Settings, Updates and about)") from None
     return zstandard
 
 
@@ -16867,7 +16874,7 @@ def write_m3u_playlists(outputs, exists="Skip"):
         if old == text:
             continue
         if old is not None and exists == "Skip":
-            said.append(f"A playlist named {pl.name} already exists, so it was left as it is (Settings, If output exists).")
+            said.append(f"A playlist named {pl.name} already exists, so it was left as it is (Settings, If the file already exists).")
             continue
         pl.write_text(text, "utf-8")
         said.append(f"OK  {pl.name}  (playlist of {len(discs)} discs)")
@@ -16914,13 +16921,13 @@ def plain_reason(job):
     st, r = job.status or "", (job.result or "").strip()
     if st.startswith("Skipped (exists)"):
         return sentence("a file or folder with that name is already in the output folder, so nothing was written. "
-                        "Settings, 'If output exists' lets you replace it or keep both")
+                        "Settings, 'If the file already exists' lets you replace it or keep both")
     if st.startswith("Failed (missing files)"):
         return sentence("the files it points to weren't found next to it" + (": " + ", ".join(job.missing) if job.missing else "")
                         + ". Put them in the same folder, or add the .cue/.gdi that belongs to them")
     if st == "No CUE":
         return sentence("this .bin has no .cue sheet describing it. Add the .cue, or turn on creating one automatically "
-                        "(Settings, Convert page)")
+                        "(Settings, CHD)")
     if st == "Verify failed":
         if r.upper().startswith("CORRUPT"):
             return sentence("this CHD is damaged: it failed chdman's checksum test")
@@ -17028,9 +17035,9 @@ class App:
                     "'createcd'. Get a newer chdman (MAME 0.255 or later).", "warn")
         else:
             if os.name == "nt":
-                say("chdman.exe not found. Put it next to this script or set it in Settings, Output page.", "err")
+                say("chdman.exe not found. Put it next to this script or set it in Settings, CHD.", "err")
             else:
-                say("chdman wasn't found, so CHD files can't be made or read yet. Settings, About page, 'What to install' says what to do and why.", "err")
+                say("chdman wasn't found, so CHD files can't be made or read yet. Settings, Updates and about, 'What to install' says what to do and why.", "err")
         for line in old_said:
             say(line, "info")
         return old_folders
@@ -17099,7 +17106,7 @@ class App:
         self.all_menu = tk.Menu(root, tearoff=0)
         self.clear_btn = ttk.Button(bar, text="Clear", command=self.clear_all)
         _Tip(self.clear_btn, lambda: "Empties the list (no file is deleted). To take out only some, select them and press Delete.")
-        ttk.Button(bar, text="Settings", command=lambda: self.open_settings("Convert")).pack(side="right")
+        ttk.Button(bar, text="Settings", command=lambda: self.open_settings()).pack(side="right")
         self.setup_btn = ttk.Button(bar, text="Console setup", command=self.show_console_setup)
         self.setup_btn.pack(side="right", padx=(0, px(8)))
         _Tip(self.setup_btn, lambda: "The keys a few conversions need (Wii, PS3, PSP, PS Vita and PS4 packages, Switch), from your own emulator")
@@ -17109,7 +17116,7 @@ class App:
         self.upd_btn = self.chdman_btn                      # (state changes during a chdman update use this name)
         self._footer_note = {"chdman": "", "app": ""}
         _Tip(self.chdman_btn, lambda: "Click to install the chdman update" if self.update_available()
-             else "Making and reading CHD files needs chdman. Click to look for it on GitHub; Settings, Output page can point to your own.")
+             else "Making and reading CHD files needs chdman. Click to look for it on GitHub; Settings, CHD can point to your own.")
         _Tip(self.app_btn, lambda: "Click to install the update")
 
         # ---- bottom: one row that shows what fits the moment (packed first, so it always keeps its space)
@@ -17147,14 +17154,6 @@ class App:
         ys = ttk.Scrollbar(top, orient="vertical", command=self.tree.yview)
         xs = ttk.Scrollbar(top, orient="horizontal", command=self.tree.xview)
 
-        def when_needed(sb, **where):                                 # a scrollbar with nothing to scroll is only clutter
-            def moved(first, last):
-                sb.set(first, last)
-                if float(first) <= 0 and float(last) >= 1:
-                    sb.grid_remove()
-                else:
-                    sb.grid(**where)
-            return moved
         self.tree.configure(yscrollcommand=when_needed(ys, row=0, column=1, sticky="ns"), xscrollcommand=when_needed(xs, row=1, column=0, sticky="ew"))
         self.tree.grid(row=0, column=0, sticky="nsew")
         top.rowconfigure(0, weight=1)
@@ -17218,15 +17217,21 @@ class App:
         sw.withdraw()
         sw.title(f"{APP_NAME} settings")
         sw.transient(root)
-        sw.minsize(700, 520)
+        sw.minsize(min(px(700), room[0]), min(px(440), room[1]))
+        for cls in ("TCombobox", "TSpinbox"):                         # scrolling a page must not change the setting under the pointer
+            for seq in ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>", "<TouchpadScroll>"):
+                try:
+                    root.unbind_class(cls, seq)
+                except tk.TclError:
+                    pass                                              # (an event this Tk does not have)
         sw.protocol("WM_DELETE_WINDOW", sw.withdraw)
         self.settings_win = sw
-        nb = ttk.Notebook(sw)
-        nb.pack(fill="both", expand=True, padx=16, pady=(16, 8))
-        self.nb = nb
-        self.build_options(nb)
         bf = ttk.Frame(sw)
-        bf.pack(fill="x", padx=16, pady=(0, 14))
+        bf.pack(side="bottom", fill="x", padx=px(16), pady=px(12))
+        body = ttk.Frame(sw)
+        body.pack(fill="both", expand=True)
+        self.sugg = None
+        self.build_options(body)
         ttk.Button(bf, text="Done", style="Accent.TButton", command=sw.withdraw).pack(side="right")
 
         self.watch_vars()
@@ -17237,24 +17242,31 @@ class App:
         self.root.after(120, self.fit_toolbar)
         self.enable_file_drop()
 
-    def build_options(self, nb):
-        v = self.v
+    # the pages of the settings window, plain choices first
+    EXISTS = (("Skip it", "Skip"), ("Replace it", "Overwrite"), ("Keep both", "Rename"))
+    ORIGINALS = (("Keep them", "keep"), ("Move them to the Recycle Bin", "bin"), ("Delete them for good", "gone"))
+    NAMES = (("Same as the original", "%FILENAME%"), ("The game's title", "%TITLE%"), ("My own pattern", "own"))
+    COMPRESSION = (("Normal (recommended)", "Default"), ("Fast", "Fast"), ("Smallest", "Smallest"), ("None (full size)", "None"), ("My own codecs", "Custom"))
 
-        self._scroll_canvases = []
+    def build_options(self, body):
+        """The four pages, and the list of them on the left."""
+        v, px = self.v, self.px
+        self._scroll_canvases, self.nav, after = [], [], []         # after: what is hidden or shown once every row has its place
+        side = ttk.Frame(body, style="Nav.TFrame", padding=(0, px(10)))
+        side.pack(side="left", fill="y")
+        nb = self.nb = ttk.Notebook(body, style="Pages.TNotebook")
+        nb.pack(side="left", fill="both", expand=True)
 
-        def tab(title, scroll=False):
-            if not scroll:
-                f = ttk.Frame(nb, padding=10)
-                nb.add(f, text=title)
-                return f
-            # a page taller than the window (the Formats page has a group for every console) scrolls instead of being cut off
+        def page(title):
+            """A page that scrolls when it is taller than the window."""
             outer = ttk.Frame(nb)
-            cv = tk.Canvas(outer, highlightthickness=0, bd=0, bg=self.t["bg"], height=300)
+            outer.rowconfigure(0, weight=1)
+            outer.columnconfigure(0, weight=1)
+            cv = tk.Canvas(outer, highlightthickness=0, bd=0, bg=self.t["bg"], height=px(300))
             sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
-            cv.configure(yscrollcommand=sb.set)
-            sb.pack(side="right", fill="y")
-            cv.pack(side="left", fill="both", expand=True)
-            f = ttk.Frame(cv, padding=10)
+            cv.configure(yscrollcommand=when_needed(sb, row=0, column=1, sticky="ns"))
+            cv.grid(row=0, column=0, sticky="nsew")
+            f = ttk.Frame(cv, padding=(px(22), px(14)))
             inner = cv.create_window((0, 0), window=f, anchor="nw")
             f.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all"), width=f.winfo_reqwidth()))   # the page asks for the width its contents need
             cv.bind("<Configure>", lambda e: cv.itemconfigure(inner, width=e.width))
@@ -17277,199 +17289,258 @@ class App:
             outer.bind("<Leave>", leave)
             self._scroll_canvases.append(cv)
             nb.add(outer, text=title)
+            b = ttk.Button(side, text=title, style="Nav.TButton", command=lambda: nb.select(outer))
+            b.pack(fill="x")
+            self.nav.append(b)
             return f
 
-        def row(f, r, label, widget):
-            ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=3, padx=(0, 8))
-            widget.grid(row=r, column=1, sticky="w", pady=3)
+        def hint(f, r, text, column=1, span=1):
+            lab = ttk.Label(f, text=text, style="Hint.TLabel", wraplength=px(480), justify="left")
+            lab.grid(row=r, column=column, columnspan=span, sticky="w", padx=(px(22) if span > 1 else 0, 0), pady=(0, px(4)))
+            return lab
 
-        # --- Suggested
-        f = tab("Suggested")
-        sf = ttk.Frame(f)
-        sf.pack(fill="both", expand=True)
-        self.sugg_text = tk.Text(sf, width=58, height=14, wrap="word", state="disabled", cursor="arrow")
-        sg = ttk.Scrollbar(sf, command=self.sugg_text.yview)
-        self.sugg_text.configure(yscrollcommand=sg.set)
-        sg.pack(side="right", fill="y")
-        self.sugg_text.pack(side="left", fill="both", expand=True)
-        sb = ttk.Frame(f)
-        sb.pack(fill="x", pady=(8, 0))
-        ttk.Button(sb, text="Apply suggestions", command=lambda: self.apply_suggestions(False)).pack(side="left")
-        ttk.Checkbutton(sb, text="Apply automatically when files are added", variable=v["auto_suggest"]).pack(
-            side="left", padx=12)
-        self.sugg = None
+        def row(f, label, widget, why=""):
+            r = f.grid_size()[1]
+            ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=px(5), padx=(0, px(18)))
+            widget.grid(row=r, column=1, sticky="w", pady=px(5))
+            return hint(f, r + 1, why) if why else None
 
-        # --- Convert
-        f = tab("Convert")
-        cf = ttk.Frame(f)
-        cb = ttk.Combobox(cf, textvariable=v["compression"], width=11, state="readonly",
-                          values=["Default", "None", "Fast", "Smallest", "Custom"])
-        cb.pack(side="left")
-        ttk.Entry(cf, textvariable=v["custom_comp"], width=18).pack(side="left", padx=6)
-        ttk.Label(cf, text="(custom: e.g. cdlz,cdzl,cdfl)", style="Muted.TLabel").pack(side="left")
-        row(f, 0, "Compression", cf)
-        hf = ttk.Frame(f)
-        ttk.Entry(hf, textvariable=v["hunk"], width=10).pack(side="left")
-        ttk.Label(hf, text="bytes (blank = default)", style="Muted.TLabel").pack(side="left", padx=6)
-        row(f, 1, "Hunk size", hf)
-        tf = ttk.Frame(f)
-        ttk.Spinbox(tf, from_=0, to=64, textvariable=v["threads"], width=5).pack(side="left")
-        ttk.Label(tf, text=f"0 = use all ({os.cpu_count()} available)", style="Muted.TLabel").pack(side="left", padx=6)
-        row(f, 2, "Threads", tf)
-        row(f, 3, "If output exists", ttk.Combobox(f, textvariable=v["exists"], width=11, state="readonly",
-                                                    values=["Skip", "Overwrite", "Rename"]))
-        ttk.Checkbutton(f, text=f"Run chdman at low priority (keeps {OS_NAME} responsive)", variable=v["low_priority"]).grid(
-            row=8, column=0, columnspan=2, sticky="w")
-        ttk.Label(f, style="Muted.TLabel", wraplength=560, justify="left",
-                  text="Tip: 'Fast' uses zlib only, the safest pick if an emulator rejects a CHD "
-                       "(NetherSX2/AetherSX2 are reported to need zlib). 'None' makes full-size files, and chdman can't verify an uncompressed CHD.").grid(
-            row=9, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        ttk.Checkbutton(f, text="Verify each CHD after creating it", variable=v["verify_after"]).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        ttk.Checkbutton(f, text="Send source files to the Recycle Bin after a VERIFIED CHD",
-                        variable=v["delete_src"], command=self.on_delete_toggle).grid(
-            row=5, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(f, text="Delete them permanently instead (frees the space at once; cannot be undone)",
-                        variable=v["delete_forever"], command=self.on_forever_toggle).grid(
-            row=6, column=0, columnspan=2, sticky="w", padx=(22, 0))
-        ttk.Checkbutton(f, text="Auto-create a CUE for a lone .bin (assumes MODE2/2352, typical PS1)",
-                        variable=v["auto_cue"]).grid(row=7, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(f, text="Make an .m3u playlist for multi-disc games (files named like 'Game (Disc 1)', 'Game (Disc 2)')",
-                        variable=v["make_m3u"]).grid(row=10, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        ttk.Checkbutton(f, text="Check that there is enough free disk space before each conversion (turn off only if you know better)",
-                        variable=v["space_check"]).grid(row=11, column=0, columnspan=2, sticky="w")
+        def tick(f, text, key, why=""):
+            r = f.grid_size()[1]
+            w = ttk.Checkbutton(f, text=text, variable=v[key])
+            w.grid(row=r, column=0, columnspan=2, sticky="w", pady=(px(5), px(1)))
+            if why:
+                hint(f, r + 1, why, 0, 2)
+            return w
+
+        def head(f, text):
+            r = f.grid_size()[1]
+            ttk.Label(f, text=text, style="Head.TLabel").grid(row=r, column=0, columnspan=2, sticky="w", pady=(px(18) if r else 0, px(4)))
+
+        def side_by_side(f, *makers):
+            box = ttk.Frame(f)
+            for make in makers:
+                make(box).pack(side="left", padx=(0, px(6)))
+            return box
+
+        def choice(f, options, get, put, *keys):
+            """A drop-down in plain words. get() says which option holds now, put(value) stores a new one; keys: the settings it shows."""
+            shown = tk.StringVar()
+            cb = ttk.Combobox(f, textvariable=shown, state="readonly", values=[label for label, _ in options],
+                              width=max(len(label) for label, _ in options) + 2)
+
+            def show(*_a):
+                shown.set(next((label for label, value in options if value == get()), str(get())))
+
+            def picked(_e):
+                put(dict(options)[shown.get()])
+                show()
+                cb.selection_clear()
+            cb.bind("<<ComboboxSelected>>", picked)
+            for key in keys:
+                v[key].trace_add("write", show)
+            show()
+            return cb
+
+        # ---- General
+        f = page("General")
+        self.exists_box = choice(f, self.EXISTS, v["exists"].get, v["exists"].set, "exists")
+        row(f, "If the file already exists", self.exists_box)
+        self.verify_box = choice(f, (("Yes (recommended)", True), ("No", False)), lambda: v["verify_after"].get() or v["delete_src"].get(),
+                                 v["verify_after"].set, "verify_after", "delete_src")
+        row(f, "Check every result", self.verify_box, "Reads each new file back and compares it with the original. Takes longer.")
+        self.originals_box = choice(f, self.ORIGINALS, self.originals, self.set_originals, "delete_src", "delete_forever")
+        row(f, "Originals, once converted", self.originals_box, "An original only goes once its new file was checked. If that can't be done, it stays.")
+
+        def originals_changed(*_a):                                  # an original only goes after a check, so then there is no choice about checking
+            self.verify_box.configure(state="disabled" if v["delete_src"].get() else "readonly")
+        v["delete_src"].trace_add("write", originals_changed)
+        originals_changed()
+
+        own = [v["name_format"].get().strip() not in ("", "%FILENAME%", "%TITLE%")]
+        pattern = ttk.Frame(f)
+
+        def name_kind():
+            return "own" if own[0] else v["name_format"].get().strip() or "%FILENAME%"
+
+        def set_name_kind(kind):
+            own[0] = kind == "own"
+            if kind != "own":
+                v["name_format"].set(kind)
+            show_pattern()
+
+        def show_pattern(*_a):
+            kind = name_kind()
+            for w in (pattern, entry, codes, titles):
+                (w.grid_remove if kind == "%FILENAME%" or (w in (entry, codes) and kind != "own") else w.grid)()
+        self.names_box = choice(f, self.NAMES, name_kind, set_name_kind, "name_format")
+        row(f, "Name the new files", self.names_box)
+        r = f.grid_size()[1]
+        pattern.grid(row=r, column=1, sticky="w")
+        entry = ttk.Entry(pattern, textvariable=v["name_format"], width=36)
+        entry.grid(row=0, column=0, sticky="w", pady=(0, px(4)))
+        codes = hint(pattern, 1, "%FILENAME%  %TITLE%  %GAMEID%  %REGION%", 0)
+        titles = side_by_side(pattern, lambda p: ttk.Button(p, text="Get game titles…", command=self.download_gamedb_ui),
+                              lambda p: ttk.Label(p, text="PlayStation games need this list once.", style="Hint.TLabel"))
+        titles.grid(row=2, column=0, sticky="w", pady=(0, px(4)))
+        after.append(show_pattern)
+
+        self.theme_box = choice(f, (("Dark", "dark"), ("Light", "light")), v["theme"].get,
+                                lambda name: name != v["theme"].get() and self.toggle_theme(), "theme")
+        row(f, "Theme", self.theme_box)
         if os.name == "nt" or sys.platform.startswith("linux"):
-            cf = ttk.LabelFrame(f, text=" Right-click menu in Windows Explorer " if os.name == "nt" else " Right-click menu in your file manager ", padding=10)
-            cf.grid(row=12, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-            self.ctx_label = ttk.Label(cf, style="Muted.TLabel", wraplength=560, justify="left")
-            self.ctx_label.grid(row=0, column=0, columnspan=2, sticky="w")
-            self.ctx_btn = ttk.Button(cf, command=self.on_ctx_toggle)
-            self.ctx_btn.grid(row=1, column=0, sticky="w", pady=(8, 0))
+            self.ctx_btn = ttk.Button(f, command=self.on_ctx_toggle)
+            self.ctx_label = row(f, "Right-click menu in Explorer" if os.name == "nt" else "Right-click menu in file manager", self.ctx_btn, " ")
             self.refresh_ctx()
 
-        # --- Formats (what each file becomes is chosen in its Action column; this tab only holds the extras)
-        f = tab("Formats", scroll=True)
-        ttk.Label(f, style="Muted.TLabel", wraplength=600, justify="left",
-                  text="What each file becomes is chosen in the Action column of the list; only choices that can work for that file are "
-                       "offered. The options below are the extras for those formats.").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        self.adv_btn = ttk.Button(f, style="Subtle.TButton", command=lambda: self.show_advanced(not self.adv.winfo_manager()))
+        self.adv_btn.grid(row=f.grid_size()[1], column=0, columnspan=2, sticky="w", pady=(px(12), px(2)))
+        self.adv = adv = ttk.Frame(f)
+        adv.grid(row=f.grid_size()[1], column=0, columnspan=2, sticky="w")
+        tick(adv, "Always put a converted disc in its own folder", "extract_subfolder", "Discs of several files get one anyway.")
+        tick(adv, "Make a playlist (.m3u) for games on several discs", "make_m3u", "For files named like “Game (Disc 1)” and “Game (Disc 2)”.")
+        tick(adv, "Check for enough free disk space before each conversion", "space_check")
+        tick(adv, "Choose the two settings below to suit this PC", "auto_suggest", "What you set yourself is kept.")
+        threads = side_by_side(adv, lambda p: ttk.Spinbox(p, from_=0, to=64, textvariable=v["threads"], width=5),
+                               lambda p: ttk.Label(p, text=f"0 = all {os.cpu_count()}", style="Hint.TLabel"))
+        row(adv, "Processor threads for CHD", threads)
+        _Tip(threads.winfo_children()[0], lambda: self.why("Threads"))
+        low = tick(adv, f"Make CHDs at low priority, so {OS_NAME} stays responsive", "low_priority")
+        _Tip(low, lambda: self.why("Low priority"))
+        ttk.Button(adv, text="Back to the recommended settings", command=lambda: self.apply_suggestions(False)).grid(
+            row=adv.grid_size()[1], column=0, columnspan=2, sticky="w", pady=(px(10), 0))
+        after.append(lambda: self.show_advanced(False))
 
-        g1 = ttk.LabelFrame(f, text=" Output file names ", padding=10)
-        g1.grid(row=1, column=0, sticky="ew", pady=(0, 8))
-        ttk.Checkbutton(g1, text="Always put converted discs in a subfolder (discs with several files get one automatically)",
-                        variable=v["extract_subfolder"]).grid(row=0, column=0, columnspan=3, sticky="w")
-        ttk.Label(g1, text="Name pattern (%FILENAME% %GAMEID% %TITLE% %REGION%):").grid(row=1, column=0, sticky="w", pady=(8, 0))
-        ttk.Entry(g1, textvariable=v["name_format"], width=30).grid(row=1, column=1, padx=6, pady=(8, 0))
-        ttk.Button(g1, text="Get game titles…", command=self.download_gamedb_ui).grid(row=1, column=2, pady=(8, 0))
+        # ---- CHD
+        f = page("CHD")
+        pack = side_by_side(f, lambda p: choice(p, self.COMPRESSION, v["compression"].get, v["compression"].set, "compression"),
+                            lambda p: ttk.Entry(p, textvariable=v["custom_comp"], width=20))
+        self.compression_box, codecs = pack.winfo_children()
+        row(f, "Compression", pack, "Fast makes files about 8% larger, and is the safest pick if an emulator refuses a CHD. A CHD without compression can't be checked.")
+        _Tip(self.compression_box, lambda: self.why("Compression"))
+        _Tip(codecs, lambda: "chdman's codec names, for example cdlz,cdzl,cdfl")
 
-        g2 = ttk.LabelFrame(f, text=" PlayStation 1 (PBP) ", padding=10)
-        g2.grid(row=2, column=0, sticky="ew", pady=(0, 8))
-        ttk.Label(g2, text="Base PBP for a real PSP/Vita (optional):").grid(row=0, column=0, columnspan=3, sticky="w")
-        ttk.Entry(g2, textvariable=v["base_pbp"], width=44).grid(row=1, column=0)
-        ttk.Button(g2, text="Browse…", command=self.pick_base_pbp).grid(row=1, column=1, padx=4)
-        ttk.Button(g2, text="Download…", command=self.download_base_pbp_ui).grid(row=1, column=2)
-        ttk.Label(g2, text="Artwork folder (optional; one subfolder per game):").grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        ttk.Entry(g2, textvariable=v["art_dir"], width=44).grid(row=3, column=0)
-        ttk.Button(g2, text="Browse…", command=self.pick_art_dir).grid(row=3, column=1, padx=4)
-        ttk.Checkbutton(g2, text="Draw a title card (game name and code) for PBPs that have no artwork of your own",
-                        variable=v["title_cards"]).grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        pf = ttk.Frame(g2)
-        pf.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        ttk.Label(pf, text="Compression (0 = none, 9 = smallest):").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(pf, textvariable=v["pbp_level"], width=4, state="readonly", values=list(range(10))).grid(row=0, column=1, padx=6)
-
-        g3 = ttk.LabelFrame(f, text=" Wii and GameCube (RVZ, WIA, WBFS) ", padding=10)
-        g3.grid(row=3, column=0, sticky="ew")
-        ttk.Label(g3, text="RVZ / WIA compression:").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(g3, textvariable=v["rvz_method"], width=7, state="readonly",
-                     values=["zstd", "lzma", "lzma2", "bzip2", "none"]).grid(row=0, column=1, padx=(8, 4))
-        ttk.Label(g3, text="level").grid(row=0, column=2)
-        ttk.Combobox(g3, textvariable=v["rvz_level"], width=4, state="readonly", values=list(range(1, 10))).grid(row=0, column=3, padx=4)
-        ttk.Label(g3, text="block").grid(row=0, column=4)
-        ttk.Combobox(g3, textvariable=v["rvz_chunk"], width=8, state="readonly",
-                     values=[32768, 65536, 131072, 262144, 524288, 1048576, 2097152]).grid(row=0, column=5, padx=4)
-        ttk.Checkbutton(g3, text="WBFS: leave out data nothing uses (scrub)", variable=v["wbfs_scrub"]).grid(
-            row=1, column=0, columnspan=6, sticky="w", pady=(6, 0))
-
-        g5 = ttk.LabelFrame(f, text=" PSP (CSO, ZSO and CHD) ", padding=10)
-        g5.grid(row=20, column=0, sticky="ew", pady=(8, 0))
-        ttk.Checkbutton(g5, text="Leave out the firmware update that PSP discs carry (the UPDATE folder)",
-                        variable=v["psp_drop_update"]).grid(row=0, column=0, sticky="w")
-        ttk.Label(g5, style="Muted.TLabel", wraplength=560, justify="left",
-                  text="Many PSP discs hold an old Sony system update that no emulator and no custom-firmware PSP uses. This empties it in the copy "
-                       "that gets compressed, which saves its size (usually tens of MB). Your original ISO is not changed. A few games are reported to "
-                       "want that folder: if one misbehaves, convert it again with this off.").grid(row=1, column=0, sticky="w", pady=(4, 0))
-
-        g6 = ttk.LabelFrame(f, text=" Switch (NSZ) ", padding=10)
-        g6.grid(row=21, column=0, sticky="ew", pady=(8, 0))
-        ttk.Label(g6, text="NSZ compression level (1 = fastest, 22 = smallest):").grid(row=0, column=0, sticky="w")
-        ttk.Combobox(g6, textvariable=v["nsz_level"], width=4, state="readonly", values=list(range(1, 23))).grid(row=0, column=1, padx=6)
-        ttk.Label(g6, style="Muted.TLabel", wraplength=560, justify="left",
-                  text="18 is the nsz tool's own default. Higher levels take much longer for a few percent less; the result unpacks to the same files at any level.").grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
-
-        g4 = ttk.LabelFrame(f, text=" PlayStation 3 (game folder ↔ ISO) ", padding=10)
-        g4.grid(row=4, column=0, sticky="ew", pady=(8, 0))
-        ttk.Checkbutton(g4, text="Split ISOs of more than 4 GB into .iso.0, .iso.1 … parts (only for FAT32 drives on a real PS3; leave off for RPCS3)",
-                        variable=v["ps3_split"]).grid(row=0, column=0, sticky="w")
-        ttk.Checkbutton(g4, text="Keep the PS3_UPDATE folder when making an ISO (a system update on real discs; no emulator uses it)",
-                        variable=v["ps3_update"]).grid(row=1, column=0, sticky="w", pady=(6, 0))
-
-        # --- Output
-        f = tab("Output")
-        ttk.Label(f, text="Where the finished files go is chosen at the bottom of the main window (“Save to”).", style="Muted.TLabel").grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
-        ttk.Label(f, text="chdman.exe:").grid(row=3, column=0, sticky="w")
+        def show_codecs(*_a):
+            codecs.pack(side="left") if v["compression"].get() == "Custom" else codecs.pack_forget()
+        v["compression"].trace_add("write", show_codecs)
+        after.append(show_codecs)
+        hunk = side_by_side(f, lambda p: ttk.Entry(p, textvariable=v["hunk"], width=10),
+                            lambda p: ttk.Label(p, text="bytes; empty = chdman's own choice", style="Hint.TLabel"))
+        row(f, "Block size", hunk)
+        _Tip(hunk.winfo_children()[0], lambda: self.why("Hunk size"))
+        tick(f, "Accept a .bin without its .cue", "auto_cue", "It is then read as MODE2/2352, which is right for most PS1 games.")
         self.chd_path_var = tk.StringVar(value=CHDMAN or "")
-        ttk.Entry(f, textvariable=self.chd_path_var, width=34).grid(row=3, column=1, padx=6)
-        ttk.Button(f, text="Browse…", command=self.pick_chdman).grid(row=3, column=2)
-        ttk.Checkbutton(f, text="Check for a newer chdman at startup (only asks GitHub; never downloads by itself)",
-                        variable=v["auto_update_check"]).grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
-        ttk.Checkbutton(f, text="Also write every run's log to chd_manager_log.txt next to the program",
-                        variable=v["auto_log"]).grid(row=5, column=0, columnspan=3, sticky="w")
-        cl = ttk.Frame(f)
-        cl.grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        where = side_by_side(f, lambda p: ttk.Entry(p, textvariable=self.chd_path_var, width=36),
+                             lambda p: ttk.Button(p, text="Browse…", command=self.pick_chdman))
+        row(f, "chdman", where, "The program from MAME that makes and reads CHD files.")
+
+        # ---- Consoles (what each file becomes is chosen in its Action column; these are the extras)
+        f = page("Consoles")
+        head(f, "PlayStation 1 (PBP)")
+        row(f, "Compression", side_by_side(f, lambda p: ttk.Combobox(p, textvariable=v["pbp_level"], width=4, state="readonly", values=list(range(10))),
+                                           lambda p: ttk.Label(p, text="0 = none, 9 = smallest", style="Hint.TLabel")))
+        row(f, "Base PBP", side_by_side(f, lambda p: ttk.Entry(p, textvariable=v["base_pbp"], width=30),
+                                        lambda p: ttk.Button(p, text="Browse…", command=self.pick_base_pbp),
+                                        lambda p: ttk.Button(p, text="Download…", command=self.download_base_pbp_ui)),
+            "Only needed to play on a real PSP or PS Vita.")
+        row(f, "Artwork folder", side_by_side(f, lambda p: ttk.Entry(p, textvariable=v["art_dir"], width=30),
+                                              lambda p: ttk.Button(p, text="Browse…", command=self.pick_art_dir)),
+            "Optional. One subfolder for each game.")
+        tick(f, "Draw a title card for games without artwork", "title_cards")
+
+        head(f, "PSP")
+        tick(f, "Leave out the system update on PSP discs", "psp_drop_update",
+             "Saves tens of MB, and your ISO isn't changed. A few games are reported to want it: if one misbehaves, convert it again with this off.")
+
+        head(f, "PlayStation 3")
+        tick(f, "Keep the system update (PS3_UPDATE)", "ps3_update", "No emulator uses it.")
+        tick(f, "Split ISOs of more than 4 GB", "ps3_split", "Only for FAT32 drives on a real PS3. Leave this off for RPCS3.")
+
+        head(f, "Wii and GameCube")
+        row(f, "RVZ and WIA compression", side_by_side(
+            f, lambda p: ttk.Combobox(p, textvariable=v["rvz_method"], width=7, state="readonly", values=["zstd", "lzma", "lzma2", "bzip2", "none"]),
+            lambda p: ttk.Label(p, text="level"),
+            lambda p: ttk.Combobox(p, textvariable=v["rvz_level"], width=4, state="readonly", values=list(range(1, 10))),
+            lambda p: ttk.Label(p, text="block"),
+            lambda p: ttk.Combobox(p, textvariable=v["rvz_chunk"], width=9, state="readonly", values=[32768, 65536, 131072, 262144, 524288, 1048576, 2097152])))
+        tick(f, "Leave unused data out of WBFS files", "wbfs_scrub")
+
+        head(f, "Switch")
+        row(f, "NSZ compression", side_by_side(f, lambda p: ttk.Combobox(p, textvariable=v["nsz_level"], width=4, state="readonly", values=list(range(1, 23))),
+                                               lambda p: ttk.Label(p, text="1 = fastest, 22 = smallest", style="Hint.TLabel")),
+            "Above 18 takes much longer for a few percent less.")
+
+        # ---- Updates and about
+        f = page("Updates and about")
+        head(f, f"{APP_NAME} {APP_VER}")
+        updates = ttk.Frame(f)
+        updates.grid(row=1, column=0, columnspan=2, sticky="w")
+        self.app_upd_btn = ttk.Button(updates, text="Check for updates", command=lambda: self.check_app_update_async(True))
+        self.app_upd_btn.grid(row=0, column=0, sticky="w", pady=px(4))
+        self.app_upd_label = ttk.Label(updates, text=f"You have {APP_VER}.", style="Muted.TLabel")
+        self.app_upd_label.grid(row=0, column=1, sticky="w", padx=(px(12), 0))
         if os.name == "nt":                                 # (elsewhere chdman comes from the package manager, or with the AppImage)
-            ttk.Button(cl, text="Check for a newer chdman", command=self.update_clicked).pack(side="left", padx=(0, 10))
-        self.chdman_label = ttk.Label(cl, style="Muted.TLabel")
-        self.chdman_label.pack(side="left")
-        self.theme_btn = ttk.Button(f, text=self.theme_menu_label(), command=self.toggle_theme)
-        self.theme_btn.grid(row=7, column=0, columnspan=3, sticky="w", pady=(14, 0))
+            ttk.Button(updates, text="Check for a newer chdman", command=self.update_clicked).grid(row=1, column=0, sticky="w", pady=px(4))
+        self.chdman_label = ttk.Label(updates, style="Muted.TLabel")
+        self.chdman_label.grid(row=1, column=1 if os.name == "nt" else 0, columnspan=2, sticky="w", padx=(px(12) if os.name == "nt" else 0, 0))
+        tick(f, "Look for a new version at startup", "auto_app_check")
+        tick(f, "Look for a newer chdman at startup", "auto_update_check", "Both only ask GitHub. Nothing is installed without you.")
+
+        head(f, "If something goes wrong")
+        buttons = [("Copy a report for support", self.copy_report), ("Show the log file", self.open_log_folder), ("Open program folder", lambda: open_folder(HERE))]
+        if os.name != "nt":
+            buttons.append(("What to install…", self.show_linux_setup))
+        side_by_side(f, *(lambda p, text=text, do=do: ttk.Button(p, text=text, command=do) for text, do in buttons)).grid(
+            row=f.grid_size()[1], column=0, columnspan=2, sticky="w", pady=px(4))
+        tick(f, "Also keep the log of every run", "auto_log", "In chd_manager_log.txt, next to the program.")
+
+        head(f, "About")
+        ttk.Label(f, style="Muted.TLabel", wraplength=px(560), justify="left",
+                  text="Free and open source (GNU GPL v3 or later). chdman and the other bundled parts keep their own licenses, listed in "
+                       "THIRD_PARTY_NOTICES.txt. Not affiliated with MAME. No games, keys or BIOS files are included; use it only with discs you own.").grid(
+            row=f.grid_size()[1], column=0, columnspan=2, sticky="w")
+        links = ttk.Frame(f)
+        links.grid(row=f.grid_size()[1], column=0, columnspan=2, sticky="w", pady=(px(8), 0))
+        for text, url in (("GitHub page and downloads", f"https://github.com/{APP_REPO}"), ("Report a problem", f"https://github.com/{APP_REPO}/issues"),
+                          ("chdman (MAME project)", "https://github.com/mamedev/mame")):
+            lab = ttk.Label(links, text=text, style="Link.TLabel", cursor="hand2")
+            lab.pack(side="left", padx=(0, px(18)))
+            lab.bind("<Button-1>", lambda e, u=url: webbrowser.open(u))
+
+        for do in after:
+            do()
         self.set_footer("chdman")
         self.set_footer("app")
+        nb.bind("<<NotebookTabChanged>>", lambda e: self.mark_page())
+        self.mark_page()
 
-        # --- About
-        f = tab("About")
-        ttk.Label(f, text=f"{APP_NAME} {APP_VER}", font=("Segoe UI Semibold", 14)).grid(row=0, column=0, columnspan=4, sticky="w")
-        lf = ttk.Frame(f)
-        lf.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
-        for i, (text, url) in enumerate((("GitHub page and downloads", f"https://github.com/{APP_REPO}"),
-                                         ("Report a problem", f"https://github.com/{APP_REPO}/issues"),
-                                         ("chdman (MAME project)", "https://github.com/mamedev/mame"))):
-            lab = ttk.Label(lf, text=text, style="Link.TLabel", cursor="hand2")
-            lab.grid(row=0, column=i, padx=(0, 18))
-            lab.bind("<Button-1>", lambda e, u=url: webbrowser.open(u))
-        ttk.Label(f, style="Muted.TLabel", wraplength=600, justify="left",
-                  text="Free and open source (GNU GPL v3 or later). chdman and the other bundled parts keep their own licenses, "
-                       "listed in THIRD_PARTY_NOTICES.txt. Not affiliated with MAME. No games or BIOS files are included; "
-                       "use it only with discs you own.").grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 6))
-        ttk.Separator(f).grid(row=3, column=0, columnspan=4, sticky="ew", pady=4)
-        self.app_upd_btn = ttk.Button(f, text="Check for Game Format Converter Enhanced update", command=lambda: self.check_app_update_async(True))
-        self.app_upd_btn.grid(row=4, column=0, sticky="w", pady=(6, 0))
-        self.app_upd_label = ttk.Label(f, text=f"You have {APP_VER}.", style="Muted.TLabel")
-        self.app_upd_label.grid(row=4, column=1, columnspan=3, sticky="w", padx=(10, 0), pady=(6, 0))
-        ttk.Checkbutton(f, text="Check for Game Format Converter Enhanced updates at startup (never installs by itself)",
-                        variable=v["auto_app_check"]).grid(row=5, column=0, columnspan=4, sticky="w", pady=(6, 0))
-        bf = ttk.Frame(f)
-        bf.grid(row=6, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        ttk.Button(bf, text="Copy a report for support", command=self.copy_report).pack(side="left")
-        ttk.Button(bf, text="Show the log file", command=self.open_log_folder).pack(side="left", padx=8)
-        ttk.Button(bf, text="Open program folder", command=lambda: open_folder(HERE)).pack(side="left")
-        bf = ttk.Frame(f)
-        bf.grid(row=7, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        ttk.Button(bf, text="Copy diagnostics", command=self.copy_diagnostics).pack(side="left")
-        if os.name != "nt":
-            ttk.Button(bf, text="What to install (and why)…", command=self.show_linux_setup).pack(side="left", padx=8)
+    def mark_page(self):
+        now = self.nb.index("current")
+        for i, b in enumerate(self.nav):
+            b.configure(style="NavOn.TButton" if i == now else "Nav.TButton")
 
+    def show_advanced(self, show):
+        (self.adv.grid if show else self.adv.grid_remove)()
+        self.adv_btn.configure(text=("▾" if show else "▸") + "  Advanced")
+
+    def why(self, name):
+        """The reason behind a recommended setting, for the hint on it."""
+        return next((why for key, _val, why in (self.sugg or {}).get("rows", ()) if key == name), "")
+
+    def originals(self):
+        """What happens to a source file once its conversion was checked: 'keep', 'bin' or 'gone'."""
+        return "keep" if not self.v["delete_src"].get() else "gone" if self.v["delete_forever"].get() else "bin"
+
+    def set_originals(self, what):
+        if what == "gone" and not self.silent and not messagebox.askyesno(
+                APP_NAME, "Permanently delete the source files after each conversion?\n\nThey will NOT go to the Recycle Bin and cannot be restored. "
+                          "A source is only deleted once the new file has been checked; one that can't be checked never causes a delete.",
+                icon="warning", default="no", parent=self.settings_win):
+            return
+        self.v["delete_forever"].set(what == "gone")
+        self.v["delete_src"].set(what != "keep")
+        if what != "keep":
+            self.v["verify_after"].set(True)
 
     # ------------------------------------------------------------------ look & feel
     def apply_ttk_theme(self):
@@ -17525,20 +17596,25 @@ class App:
                      bordercolor=t["border"], lightcolor=t["border"], darkcolor=t["border"],
                      font=("Segoe UI Semibold", 9), padding=(px(10), px(6)))
         st.map("Treeview.Heading", background=[("active", t["btn_hover"])])
-        st.configure("TNotebook", background=t["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0))
-        st.configure("TNotebook.Tab", background=t["btn"], foreground=t["muted"], padding=(16, 7), borderwidth=0,
-                     font=("Segoe UI Semibold", 9))
-        st.map("TNotebook.Tab", background=[("selected", t["panel2"])], foreground=[("selected", t["fg"])])
+        st.layout("Pages.TNotebook.Tab", [])                          # its pages are chosen from the list beside it
+        st.configure("Pages.TNotebook", background=t["bg"], borderwidth=0, bordercolor=t["bg"], lightcolor=t["bg"], darkcolor=t["bg"], padding=0)
+        st.configure("Nav.TFrame", background=t["panel"])
+        st.configure("Nav.TButton", background=t["panel"], foreground=t["fg"], anchor="w", padding=(px(18), px(8)))
+        st.map("Nav.TButton", background=[("active", t["btn"])])
+        st.configure("NavOn.TButton", background=t["sel"], foreground=t["fg"], anchor="w", padding=(px(18), px(8)))
+        st.map("NavOn.TButton", background=[("active", t["sel"])])
+        st.configure("Head.TLabel", font=("Segoe UI Semibold", 11))
+        st.configure("Hint.TLabel", foreground=t["muted"], font=("Segoe UI", 9))
         for w in ("TCheckbutton", "TRadiobutton"):
             st.configure(w, background=t["bg"], foreground=t["fg"], indicatorbackground=t["field"],
-                         indicatorforeground="#ffffff")
+                         indicatorforeground="#ffffff", indicatorsize=px(11), indicatormargin=(0, 0, px(7), 0))
             st.map(w, background=[("active", t["bg"])], indicatorbackground=[("selected", t["accent"]), ("active", t["btn_hover"])])
-        st.configure("TCombobox", fieldbackground=t["field"], background=t["btn"], foreground=t["fg"], arrowcolor=t["fg"],
+        st.configure("TCombobox", arrowsize=px(12), padding=(px(5), px(2)), fieldbackground=t["field"], background=t["btn"], foreground=t["fg"], arrowcolor=t["fg"],
                      bordercolor=t["border"], selectbackground=t["field"], selectforeground=t["fg"])
         st.map("TCombobox", fieldbackground=[("readonly", t["field"])], foreground=[("readonly", t["fg"])],
                background=[("active", t["btn_hover"])])
-        st.configure("TEntry", fieldbackground=t["field"], foreground=t["fg"], insertcolor=t["fg"], bordercolor=t["border"])
-        st.configure("TSpinbox", fieldbackground=t["field"], foreground=t["fg"], arrowcolor=t["fg"], background=t["btn"],
+        st.configure("TEntry", padding=(px(4), px(2)), fieldbackground=t["field"], foreground=t["fg"], insertcolor=t["fg"], bordercolor=t["border"])
+        st.configure("TSpinbox", arrowsize=px(9), padding=(px(4), px(2)), fieldbackground=t["field"], foreground=t["fg"], arrowcolor=t["fg"], background=t["btn"],
                      insertcolor=t["fg"])
         st.configure("TScrollbar", background=t["btn"], troughcolor=t["panel"], arrowcolor=t["muted"], bordercolor=t["panel"],
                      relief="flat")
@@ -17561,15 +17637,6 @@ class App:
             self.tree.tag_configure(tag, foreground=t[key])
         self.tree.tag_configure("even", background=t["panel"])
         self.tree.tag_configure("odd", background=t["panel2"])
-        self.sugg_text.configure(bg=t["panel2"], fg=t["fg"], relief="flat", bd=0, padx=12, pady=10, highlightthickness=0,
-                                 selectbackground=t["sel"], font=("Segoe UI", 9))
-        for tag, col, font in (("muted", t["muted"], None), ("key", t["fg"], ("Segoe UI Semibold", 10)),
-                               ("val", t["g2"] if self.v["theme"].get() == "dark" else t["accent"], ("Segoe UI Semibold", 10)),
-                               ("warn", t["warn"], ("Segoe UI Semibold", 9)), ("note", t["fg"], None),
-                               ("ok", t["ok"], ("Segoe UI Semibold", 9))):
-            self.sugg_text.tag_configure(tag, foreground=col)
-            if font:
-                self.sugg_text.tag_configure(tag, font=font)
         self.settings_win.configure(bg=t["bg"])
         for cv in getattr(self, "_scroll_canvases", []):
             cv.configure(bg=t["bg"])
@@ -17632,7 +17699,6 @@ class App:
         new = "light" if self.v["theme"].get() == "dark" else "dark"
         self.v["theme"].set(new)
         self.t = THEMES[new]
-        self.theme_btn.config(text=self.theme_menu_label())
         self.apply_ttk_theme()
         self.style_widgets()
         self.restripe()
@@ -17664,28 +17730,20 @@ class App:
             while not hint.exists() and hint != hint.parent:
                 hint = hint.parent
         self.sugg = build_suggestions(self.jobs, hint)
-        self.render_suggestions()
+        self.tell_suggestions()
         if self.v["auto_suggest"].get():
             has_convert = any(j.kind == "convert" for j in self.jobs)
             self.apply_suggestions(quiet=True, hardware_only=not has_convert)   # PC-specific settings apply at startup
 
-    def render_suggestions(self):
-        s, tx = self.sugg, self.sugg_text
-        tx.configure(state="normal")
-        tx.delete("1.0", "end")
-        tx.insert("end", s["summary"] + "\n\n", "muted")
-        for key, val, why in s["rows"]:
-            tx.insert("end", f"{key}:  ", "key")
-            tx.insert("end", val + "\n", "val")
-            tx.insert("end", why + "\n\n", "muted")
-        for w in s["warnings"]:
-            tx.insert("end", "⚠  " + w + "\n\n", "warn")
-        for n in s["notes"]:
-            tx.insert("end", "•  " + n + "\n", "note")
-        auto = self.v["auto_suggest"].get() and any(j.kind == "convert" for j in self.jobs)
-        if auto:
-            tx.insert("end", "\n✔ These settings were applied.", "ok")
-        tx.configure(state="disabled")
+    def tell_suggestions(self):
+        """What is worth knowing about the files in the list goes to the log, each thing once."""
+        told = self.__dict__.setdefault("told", set())
+        for tag, lines in (("warn", self.sugg["warnings"]), ("info", self.sugg["notes"])):
+            for text in lines:
+                key = re.sub(r"\d[\d.]*", "", text)                   # the same remark with another size or count is the same remark
+                if key not in told:
+                    told.add(key)
+                    self.log(text, tag)
 
     def apply_suggestions(self, quiet=False, hardware_only=False):
         if not self.sugg:
@@ -17701,10 +17759,9 @@ class App:
             self.v[k].set(val)
             mine[k] = val
         if not quiet:
-            self.status.config(text="Suggested settings applied.")
-            self.log("Suggested settings applied: compression Default, hunk default, "
+            self.log("Recommended settings applied: compression Default, hunk default, "
                      f"threads {self.sugg['values']['threads'] or 'all'}, low priority {'on' if self.sugg['values']['low_priority'] else 'off'}, skip existing, verify on.", "info")
-        self.render_suggestions()
+        self.tell_suggestions()
 
     # ------------------------------------------------------------------ drag and drop (native Windows)
     def enable_file_drop(self):
@@ -18304,7 +18361,7 @@ class App:
         try:
             tcl.eval("package require tkdnd")
         except tk.TclError:
-            self.log("Drag and drop is off because the optional 'tkdnd' package isn't installed (Settings, About page, 'What to install' explains). "
+            self.log("Drag and drop is off because the optional 'tkdnd' package isn't installed (Settings, Updates and about, 'What to install' explains). "
                      "Add files and Add folder work as usual.", "info")
             self.drop_lab.config(text="Add games or folders")
             return
@@ -18644,9 +18701,6 @@ class App:
         self.refresh_chd_controls()
         self.root.after_idle(self.autofit_columns)
 
-    def theme_menu_label(self):
-        return "Switch to the light theme" if self.v["theme"].get() == "dark" else "Switch to the dark theme"
-
     def menu_below(self, menu, btn):
         menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
 
@@ -18674,12 +18728,12 @@ class App:
         m.add_checkbutton(label="Keep sub-folders (when a whole folder was added)", variable=v["keep_structure"],
                           state="normal" if self.out_custom() else "disabled")
 
-    def open_settings(self, tab="Convert"):
+    def open_settings(self, tab="General"):
         w = self.settings_win
         if not getattr(self, "_settings_placed", False):
             w.update_idletasks()        # on a scaled display the pages are bigger than 780x700: fit the tallest one
-            ww = min(max(780, w.winfo_reqwidth() + 8), w.winfo_screenwidth() - 60)
-            hh = min(max(700, w.winfo_reqheight() + 8), w.winfo_screenheight() - 90)
+            ww = min(max(self.px(820), w.winfo_reqwidth() + 8), w.winfo_screenwidth() - 60)
+            hh = min(self.px(620), w.winfo_screenheight() - 90)
             w.geometry(f"{ww}x{hh}+{max(self.root.winfo_rootx() + 80, 0)}+{max(self.root.winfo_rooty() + 40, 0)}")
             self._settings_placed = True
         w.deiconify()
@@ -18740,27 +18794,6 @@ class App:
 
     def ask(self, msg):
         return getattr(self, "silent_answer", True) if self.silent else messagebox.askyesno(APP_NAME, msg)
-
-    def on_delete_toggle(self):
-        if self.v["delete_src"].get() and not self.silent:
-            messagebox.showinfo(APP_NAME, "Source files will go to the Recycle Bin (so you can restore them), "
-                                          "and only after the new CHD has been created AND verified. "
-                                          "Verification is turned on automatically.")
-            self.v["verify_after"].set(True)
-
-    def on_forever_toggle(self):
-        """Ticking 'delete permanently' asks once; it also switches on the verified-delete option it belongs to."""
-        if not self.v["delete_forever"].get():
-            return
-        if not self.silent and not messagebox.askyesno(
-                APP_NAME, "Permanently delete the source files after each CHD is created and verified?\n\n"
-                          "They will NOT go to the Recycle Bin and cannot be restored. A source is only deleted once its "
-                          "new CHD has passed verification; a CHD that can't be verified never causes a delete.",
-                icon="warning", default="no"):
-            self.v["delete_forever"].set(False)
-            return
-        self.v["delete_src"].set(True)
-        self.v["verify_after"].set(True)
 
     def pick_out_dir(self):
         d = filedialog.askdirectory(title="Output folder")
@@ -19310,7 +19343,7 @@ class App:
 
     def copy_report(self):
         self.root.clipboard_clear()
-        self.root.clipboard_append(self.support_report())
+        self.root.clipboard_append(self.diagnostics_text() + "\n\n" + self.support_report())
         self.notify("A report has been copied. Paste it into your message when you ask for help. It holds the program version, "
                     f"your {OS_NAME} version, and the latest log lines (file names are in there, your user name is hidden).")
 
@@ -19359,7 +19392,7 @@ class App:
                      "but can download a generic PBP that has one from the public GitHub repository julianxhokaxhiu/iPoPS "
                      "(two files, about 1.4 MB, each checked against a fixed checksum) and keep it next to Game Format Converter Enhanced.exe as BASE.PBP and DATA.PSP. "
                      "It is only used to copy the loader, icon and boot logo into the PBPs you make. "
-                     "You can also choose any working PlayStation 1 .pbp of your own in Settings, Formats.")
+                     "You can also choose any working PlayStation 1 .pbp of your own in Settings, Consoles.")
 
     def pbp_jobs(self, todo):
         return any(j.target == "pbp" for j in todo)
@@ -19527,7 +19560,7 @@ class App:
             else:
                 z = find_7z()
                 if not z:
-                    raise RuntimeError("7-Zip is needed for this kind of archive (Settings, Output page, or install it from 7-zip.org)")
+                    raise RuntimeError("7-Zip is needed for this kind of archive (install it from 7-zip.org)")
                 r = subprocess.run([z, "x", "-y", f"-o{tmp}", str(arc), "-bso0", "-bsp0"], capture_output=True, stdin=subprocess.DEVNULL,
                                    creationflags=CREATE_NO_WINDOW, timeout=6 * 3600)
                 if r.returncode:
@@ -19609,15 +19642,13 @@ class App:
                 "(Thunar reads it when it starts: close it with 'thunar -q' once). In Linux Mint's Nemo the entries are 'Convert with...' and 'Add to...'; in GNOME Files "
                 "(Nautilus) and MATE's Caja look under Scripts. Most file managers also list Game Format Converter Enhanced under 'Open With'. "
                 "Select several files and they all go into one window." if on else
-                "Off. Turn it on to convert disc images from your file manager's right-click menu (Dolphin, Thunar, Nemo, GNOME Files, Caja). It only "
-                "adds files inside your own ~/.local/share and ~/.config folders (and, if you use Thunar, a section in its own actions file), and this button takes them out again."))
+                "Converts disc images straight from Dolphin, Thunar, Nemo, GNOME Files or Caja. Only for your own account."))
             return
         self.ctx_label.config(text=(
             "On. Right-click a disc image or a folder and choose 'Convert with Game Format Converter Enhanced' to convert it at once, 'Convert with "
             "Game Format Converter Enhanced to' to pick the format, or 'Add to Game Format Converter Enhanced' to put it in the list. Select several files and they all go "
             "into one window." if on else
-            "Off. Turn it on to right-click a disc image or a folder and convert it from the menu. It only changes your own "
-            + ("Windows account" if os.name == "nt" else "user account") + " (no administrator needed), and this button takes it out again."))
+            "Converts a disc image or a folder straight from Explorer. Only for your own Windows account."))
 
     def on_ctx_toggle(self):
         try:
@@ -19727,13 +19758,13 @@ class App:
         if not CHDMAN and todo:                              # only the items that use chdman wait for it; the others go ahead
             need = [j for j in todo if self.needs_chdman(j)]
             for j in need:
-                j.status, j.result = "Failed (setup needed)", "this needs chdman, which wasn't found (Settings, Output page; cli: --chdman)"
+                j.status, j.result = "Failed (setup needed)", "this needs chdman, which wasn't found (Settings, CHD; cli: --chdman)"
                 self.refresh_job(j)
                 if len(need) < len(todo):
                     self.log(f"{j.path.name}: {j.result}", "err")
             if len(need) == len(todo):
                 self.notify("chdman was not found, so these can't be converted (they make, read or pass through a CHD). "
-                            "Set it in Settings, Output page.", error=True)
+                            "Set it in Settings, CHD.", error=True)
                 return
             todo = [j for j in todo if j not in need]
         if not todo:
@@ -19850,7 +19881,7 @@ class App:
         self.post("finish", msg, stats["fail"] == 0, short)
 
     def out_stem(self, job, o):
-        """The output file's name: the source's, or built from the game ID and title when Settings, Formats says so."""
+        """The output file's name: the source's, or built from the game ID and title when Settings, General says so."""
         stem = self._out_stem(job, o)
         t = (job.target or "").partition("_d")[0]
         if job.container == "ps3folder" and t == "squashfs" and stem.lower().endswith(".ps3"):
@@ -19900,7 +19931,7 @@ class App:
             if not job.name_warned:
                 job.name_warned = True
                 why = ("no game ID could be read from it" if not gid else ("this ROM's header has no " + ("title" if not (job.n64_head or job.nds).get("title") else "region")) if job.container in ("n64", "nds")
-                       else "gameInfo.db has no entry for it (Settings, Formats, Get game titles)")
+                       else "gameInfo.db has no entry for it (Settings, General, 'Get game titles')")
                 self.post("log", f"{job.path.name}: kept the original file name, since {why}.", "warn")
             return stem
         for k, v in vals.items():
@@ -19993,12 +20024,12 @@ class App:
             if n > 0 and free < n * 1.03 + SPACE_MARGIN:
                 bin_note = " Files in the Recycle Bin still use space until it is emptied." if o["delete_src"] and not o["delete_forever"] else ""
                 return (f"Not enough free space on {near.anchor or near}: about {fmt_size(n)} is needed there, "
-                        f"but only {fmt_size(free)} is free. Free up some room or choose another Output folder." + bin_note)
+                        f"but only {fmt_size(free)} is free. Free up some room or choose another folder under “Save to”." + bin_note)
         return None
 
     def claim_output(self, out):
         """Remembers an output made in this run. A second item that would get the same name is a different game, so it is numbered instead of
-        replacing (or being skipped for) the first one, whatever 'If output exists' says."""
+        replacing (or being skipped for) the first one, whatever 'If the file already exists' says."""
         claimed = self.__dict__.setdefault("run_claimed", set())
         out = Path(out)
         if str(out).lower() in claimed:
@@ -20013,7 +20044,7 @@ class App:
         return out
 
     def clear_of_inputs(self, job, want, tag):
-        """`want`, unless it is one of the files being converted in this run (this item's own source, or another item's, whatever 'If output exists' says):
+        """`want`, unless it is one of the files being converted in this run (this item's own source, or another item's, whatever 'If the file already exists' says):
         then the same name with ' (tag)' added, so a conversion never replaces a game that is still waiting for its turn."""
         def key(p):
             try:
@@ -20032,7 +20063,7 @@ class App:
         mode = o["exists"]
         if mode == "Skip":
             job.status = "Skipped (exists)"
-            job.result = f"{out.name} already exists (see 'If output exists' in Settings)"
+            job.result = f"{out.name} already exists (see 'If the file already exists' in Settings)"
             self.post("log", f"Skipped {job.path.name}: {out.name} already exists.", "warn")
             return out, False, True
         if mode == "Rename":
@@ -20114,7 +20145,7 @@ class App:
         out = self.output_path(job, o, ".cue").parent / stem
         if out.exists() and any(out.iterdir()):
             if o["exists"] == "Skip":
-                job.status, job.result = "Skipped (exists)", f"{out.name} already exists (see 'If output exists' in Settings)"
+                job.status, job.result = "Skipped (exists)", f"{out.name} already exists (see 'If the file already exists' in Settings)"
                 self.post("log", f"Skipped {job.path.name}: folder {out.name} already exists.", "warn")
                 return
             if o["exists"] == "Rename":
@@ -20239,7 +20270,7 @@ class App:
         if job.lone_bin or job.wrap_cue:
             if not job.wrap_cue and not o["auto_cue"]:
                 job.status = "No CUE"
-                self.post("log", f"{job.path.name}: .bin without a CUE (enable auto-create in Settings, Convert page).", "err")
+                self.post("log", f"{job.path.name}: .bin without a CUE (enable auto-create in Settings, CHD).", "err")
                 return
             mode = job.wrap_cue or "MODE2/2352"
             temp_cue = job.path.with_name(job.path.stem + ".__chdm_auto__.cue")
@@ -21406,7 +21437,7 @@ class App:
                              "released RPCS3 doesn't.", "warn")
             if not o.get("ps3_update") and _child(job.path, "PS3_UPDATE") is not None:
                 self.post("log", f"{job.path.name}: the files in PS3_UPDATE (a system update that no emulator uses) are left out; the folder is kept, empty. "
-                                 "Settings, Formats can keep them.", "info")
+                                 "Settings, Consoles can keep them.", "info")
         if job.container in VITA_TARGETS or job.container == "vitapkg":
             self.post("log", f"{job.path.name}: no PS Vita emulator or decompilation tool reads a ZAR yet. It keeps the dump's files as they are, "
                              "and Game Format Converter Enhanced turns it back into the folder.", "info")
@@ -21511,7 +21542,7 @@ class App:
             ents = [e for e, i in zip(ents, inside) if not (dropped and i)]
         if dropped:
             self.post("log", f"{job.path.name}: the files in PS3_UPDATE (a system update that no emulator uses) are left out; the folder is kept, empty. "
-                             "Settings, Formats can keep them.", "info")
+                             "Settings, Consoles can keep them.", "info")
         return ents, read, close
 
     def ps3_to_iso(self, job, dest, prog, split=False):
@@ -21547,7 +21578,7 @@ class App:
         split = bool(o.get("ps3_split"))
         out0 = self.output_path(job, o, ".iso")
         if o["exists"] == "Skip" and out0.with_name(out0.name + ".0").exists():
-            job.status, job.result = "Skipped (exists)", f"{out0.name}.0 already exists (see 'If output exists' in Settings)"
+            job.status, job.result = "Skipped (exists)", f"{out0.name}.0 already exists (see 'If the file already exists' in Settings)"
             self.post("log", f"Skipped {job.path.name}: {out0.name}.0 already exists.", "warn")
             return
         out, _, skip = self.handle_exists(job, out0, o)
@@ -22393,7 +22424,7 @@ class App:
 
     def folder_target(self, job, o):
         """Where an unpacked game goes: a folder named like the source, next to it (or in the chosen output folder).
-        Returns (folder, skip); an existing one is skipped, replaced or numbered as 'If output exists' says."""
+        Returns (folder, skip); an existing one is skipped, replaced or numbered as 'If the file already exists' says."""
         stem = self.output_path(job, o, ".x").stem
         out = self.output_path(job, o, ".x").parent / stem
         claimed = self.__dict__.setdefault("run_claimed", set())
@@ -22410,7 +22441,7 @@ class App:
                 pass
         if out.exists():
             if o["exists"] == "Skip":
-                job.status, job.result = "Skipped (exists)", f"{out.name} already exists (see 'If output exists' in Settings)"
+                job.status, job.result = "Skipped (exists)", f"{out.name} already exists (see 'If the file already exists' in Settings)"
                 self.post("log", f"Skipped {job.path.name}: folder {out.name} already exists.", "warn")
                 return out, True
             if o["exists"] == "Rename":
@@ -22768,7 +22799,7 @@ class App:
 
     # ---- artwork for PBPs
     def find_art(self, o, stem, game_id, title):
-        """Your artwork for this game, if the artwork folder (Settings, Formats) has a subfolder named after the output file,
+        """Your artwork for this game, if the artwork folder (Settings, Consoles) has a subfolder named after the output file,
         the game ID or the title. Returns a dict for write_pbp, or None."""
         root = o.get("art_dir")
         if not root or not Path(root).is_dir():
@@ -22933,7 +22964,7 @@ class App:
                 except (UnpackError, OSError) as e:
                     self.post("log", f"The base PBP wasn't used: {e}", "warn")
             self.post("log", f"Using base PBP {Path(o['base_pbp_file']).name} (loader, icon and boot logo for a PSP/Vita)." if donor else
-                      "No base PBP: this PBP works in emulators and frontends, but a PSP/Vita needs one (Settings, Formats).",
+                      "No base PBP: this PBP works in emulators and frontends, but a PSP/Vita needs one (Settings, Consoles).",
                       "info" if donor else "warn")
             title = re.sub(r"\s*\((?:disc|cd)\s*\d+\)", "", out.stem, flags=re.I)
             title = re.sub(r"\s*\[[^\]]*\]", "", title).strip() or out.stem
@@ -23332,11 +23363,6 @@ class App:
             f"low priority {self.v['low_priority'].get()}, theme {self.v['theme'].get()}",
         ])
 
-    def copy_diagnostics(self):
-        self.root.clipboard_clear()
-        self.root.clipboard_append(self.diagnostics_text())
-        self.status.config(text="Diagnostics copied to the clipboard.")
-
     def ask_update_choice(self, version="", notes="", page="", now_text="Update now"):
         """Three-way prompt -> 'now' | 'later' | 'skip'. version is the new one; notes the release notes (markdown), shown in a
         scrollable card; page the release page, linked at the top; now_text the main button's text."""
@@ -23452,7 +23478,7 @@ class App:
         self.app_upd_label.config(text=f"{new_v} available (you have {APP_VER}).", style="Warn.TLabel")
         self.set_footer("app", f"{new_v} available", "warn")
         self.log(f"A newer Game Format Converter Enhanced is available: {new_v} (you have {APP_VER}). Click “Update available” at the top right, "
-                 "or use Settings, About page.", "warn")
+                 "or use Settings, Updates and about.", "warn")
         # startup: ask unless this exact version was skipped; the button and the badge always ask
         if manual or self.v["skip_version"].get() != info["tag"]:
             self.confirm_app_update()
@@ -23468,7 +23494,7 @@ class App:
                                         "Update now" if mode != "page" else "Open download page")
         if choice == "skip":
             self.v["skip_version"].set(info["tag"])
-            self.log(f"Skipping {new_v} at startup. The update badge and Settings, About page still offer it.", "info")
+            self.log(f"Skipping {new_v} at startup. The update button at the top and Settings, Updates and about still offer it.", "info")
         elif choice == "now":
             if mode == "page":
                 if not self.silent:
@@ -23667,7 +23693,7 @@ class App:
             self.notify("No problem. Without 7-Zip, Game Format Converter Enhanced can't update chdman automatically, so the update "
                         "button won't work. Everything else in the program works normally.\n\n"
                         "To update by hand, download chdman from github.com/mamedev/mame/releases and pick it with "
-                        "Browse in Settings, Output page. You can also install 7-Zip later from 7-zip.org.")
+                        "Browse in Settings, CHD. You can also install 7-Zip later from 7-zip.org.")
             return False
         self.status.config(text="Installing 7-Zip… (approve the Windows prompt if it appears)")
         self.root.update_idletasks()
@@ -23991,7 +24017,7 @@ class HeadlessApp(App):
     def tags_for(self, iid, job):
         return ()
 
-    def render_suggestions(self):
+    def tell_suggestions(self):
         pass
 
     def set_state(self, state):
