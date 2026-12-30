@@ -5655,6 +5655,33 @@ class Job:
         text = self.action_text or job_target_label(self, self.target or "")
         return text + "  ▾" if self.can_pick and not self.status.startswith("Done") else text
 
+    def action_cell(self):
+        """The Action cell: what the item becomes, and below it what the choice says about itself in brackets ('repacked', 'exact copy')."""
+        text = self.action_text or job_target_label(self, self.target or "")
+        mark = "  ▾" if self.can_pick and not self.status.startswith("Done") else ""
+        m = re.fullmatch(r"(.+?)\s+\((.+)\)", text)
+        return f"{m.group(1)}{mark}\n" + re.sub(r"\)([^()]*?)\s*\(", r"\1, ", m.group(2)) if m else text + mark
+
+    def disc_note(self):
+        """CD, DVD or GD-ROM, for a disc of a console that has more than one kind ('' where it says nothing: a package, a folder, a ROM, a console with
+        one kind of disc). A type the user forced always shows, with its '*'."""
+        kind = self.type_label()
+        if kind.endswith("*"):
+            return kind
+        discs = (self.container or "") in ("", "pbp", "cdi", "image", "ecm", "cso") and self.platform not in ("PS3", "PSP", "Xbox", "Xbox 360", "GameCube", "Wii", "Wii U")
+        return kind if discs and kind != "?" else ""
+
+    def status_cell(self):
+        """The Status cell: the step while it runs; afterwards how it ended, and below it the sizes, or the reason it failed."""
+        st, why = self.status, " ".join(self.result.split())
+        if st == "Done":
+            what, _, took = why.rpartition(" · ")
+            if re.fullmatch(r"\d+(s|m \d\ds|h \d\dm)", took):
+                return f"Done in {took}" + (f"\n{what}" if what else "")
+        if st.startswith("Missing: "):
+            return "Missing files\n" + st[9:]
+        return st + (f"\n{why}" if why else "")
+
     def type_label(self):
         if self.container in ("n64", "snes", "nds", "pce", "md"):          # a cartridge ROM is neither a CD nor a DVD (the guess below is only for discs)
             return "ROM"
@@ -5709,14 +5736,18 @@ class Job:
             self.use_default()
 
     def row(self):
+        """The item's cells in the list. Each can have a second line."""
+        name, more = self.path.name, ""
         if self.container in ("swnsp", "swxci"):       # Switch: what joined the game, or a warning that nothing in it could be read
-            joined = sw_joined_label(self.nsps)
-            name = ("⚠ " + self.path.name + "  (encrypted, not identified)" if sw_locked(self.nsps)
-                    else self.path.name + (f"  ({joined})" if joined else ""))
-        else:
-            name = self.path.name + (f"  (+{len(self.src_files) - 1} more)" if self.container in ("ps3parts", "ps3pkg", "nup") and len(self.src_files) > 1 else "")
-        return (name, self.action_label(), self.platform, self.type_label(),
-                fmt_size(self.size), self.status, self.result, str(self.path.parent))
+            if sw_locked(self.nsps):
+                name, more = "⚠ " + name, "encrypted, not identified"
+            else:
+                more = sw_joined_label(self.nsps)
+        elif self.container in ("ps3parts", "ps3pkg", "nup") and len(self.src_files) > 1:
+            n = len(self.src_files) - 1
+            more = f"+{n} more file{'s' if n > 1 else ''}"
+        about = " · ".join(x for x in (self.platform, self.disc_note()) if x)
+        return (name + (f"\n{more}" if more else ""), self.action_cell(), "\n".join(x for x in (about, fmt_size(self.size)) if x), self.status_cell())
 
 
 # --------------------------------------------------------------------------- Xbox 360: ZArchive (.zar) and the XISO disc image built from it
@@ -17140,14 +17171,11 @@ class App:
 
         top = ttk.Frame(pw)
         pw.add(top, weight=1)
-        cols = ("file", "action", "platform", "type", "size", "status", "result", "folder")
-        self.tree = ttk.Treeview(top, columns=cols, displaycolumns=("file", "action", "platform", "type", "size", "status", "result"),
-                                 show="headings", selectmode="extended")
-        for c, t, w, a in (("file", "File", 240, "w"), ("action", "Action  ▾", 150, "w"), ("platform", "Platform", 100, "center"),
-                           ("type", "Disc type", 90, "center"), ("size", "Size", 90, "center"), ("status", "Status", 150, "center"),
-                           ("result", "Result", 230, "w"), ("folder", "Folder", 300, "w")):
-            self.tree.heading(c, text=t, anchor=a)                  # a heading sits the same way its column's text does
-            self.tree.column(c, width=w, anchor=a, stretch=(c in ("file", "status", "result", "folder")))
+        cols = ("file", "action", "platform", "status")               # every row has two lines: see Job.row
+        self.tree = ttk.Treeview(top, columns=cols, displaycolumns=cols, show="headings", selectmode="extended")
+        for c, t, w in (("file", "File", 375), ("action", "Action  ▾", 240), ("platform", "Platform", 110), ("status", "Status", 324)):
+            self.tree.heading(c, text=t, anchor="w")
+            self.tree.column(c, width=w, anchor="w", stretch=(c in ("file", "status")))
         ys = ttk.Scrollbar(top, orient="vertical", command=self.tree.yview)
         xs = ttk.Scrollbar(top, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
@@ -17490,7 +17518,8 @@ class App:
                foreground=[("disabled", t["muted"])])
         st.configure("SubtleWarn.TButton", background=t["bg"], foreground=t["warn"], padding=(8, 3), font=("Segoe UI Semibold", 9))
         st.map("SubtleWarn.TButton", background=[("active", t["btn"])], foreground=[("disabled", t["muted"])])
-        st.configure("Treeview", background=t["panel"], fieldbackground=t["panel"], foreground=t["fg"], rowheight=31,
+        st.configure("Treeview", background=t["panel"], fieldbackground=t["panel"], foreground=t["fg"],
+                     rowheight=2 * self.tree_font().metrics("linespace") + 12,           # two lines of text
                      borderwidth=0, relief="flat")
         st.map("Treeview", background=[("selected", t["sel"])], foreground=[("selected", t["fg"])])
         st.configure("Treeview.Heading", background=t["head"], foreground=t["muted"], relief="groove", borderwidth=1,
@@ -18460,25 +18489,29 @@ class App:
             self._tf = tkfont.Font(font=ttk.Style().lookup("Treeview", "font") or "TkDefaultFont")
         return self._tf
 
+    def text_width(self, text):
+        """How wide a cell's text is: its longest line."""
+        return max(map(self.tree_font().measure, text.split("\n")))
+
     def autofit_columns(self, only=None):
         cols = self.tree["displaycolumns"]
         avail = self.tree.winfo_width()
         if avail < 200 or self.running and only is None:
             return
         f, pad = self.tree_font(), 26
-        caps = {"file": 520, "result": 520, "status": 260, "action": 330, "platform": 140, "type": 150, "size": 110}
-        floor = {"file": 150, "result": 120, "status": 110, "action": 110, "platform": 80, "type": 70, "size": 70}
+        step = f.measure("Rebuilding the disc image 100%") + pad      # the longest steps fit: the columns are not fitted again while a conversion runs
+        caps = {"file": 600, "status": 460, "action": 330, "platform": 180}
+        least = {"file": 0, "status": max(step, 320), "action": 0, "platform": 0}
+        floor = {"file": 200, "status": step}
         want = {}
         for c in cols:
             texts = [self.tree.heading(c, "text")] + [self.tree.set(i, c) for i in self.tree.get_children()]
-            if c == "status":                                 # room for the longest steps: the columns are not fitted again while a conversion runs
-                texts.append("Rebuilding the disc image 100%")
-            want[c] = min(caps[c], max(f.measure(t) for t in texts) + pad)
-        free = [c for c in ("file", "result") if c not in self.manual_cols]
+            want[c] = min(caps[c], max(least[c], self.text_width("\n".join(texts)) + pad))
+        free = [c for c in ("file", "status") if c not in self.manual_cols]
         over = sum(want[c] if c not in self.manual_cols else self.tree.column(c, "width") for c in cols) - avail
-        for c in sorted(free, key=lambda c: -want[c]):        # too wide for the window: trim the two long columns first
+        for c in sorted(free, key=lambda c: -want[c]):        # too wide for the window: trim the two long columns
             if over > 0:
-                cut = min(over, want[c] - floor[c])
+                cut = min(over, max(0, want[c] - floor[c]))
                 want[c] -= cut
                 over -= cut
         for c in cols:
@@ -18537,7 +18570,7 @@ class App:
         if job is not None and job.container in ("swnsp", "swxci") and (len(job.nsps) > 1 or sw_locked(job.nsps)):
             self.show_switch_tip(job, x, y)                 # always: what is in the item (or why it can't be told)
             return
-        if not text or self.tree_font().measure(text) + 14 <= self.tree.column(name, "width"):
+        if not text or self.text_width(text) + 14 <= self.tree.column(name, "width"):
             return
         if job is not None:
             text = str(job.path)
@@ -18598,7 +18631,8 @@ class App:
         choices = self.action_choices(job)
         cb = ttk.Combobox(self.tree, state="readonly", values=[c[0] for c in choices])
         fit = max((self.tree_font().measure(c[0]) for c in choices), default=0) + 56          # wide enough for the longest choice, so no label is cut off
-        cb.place(x=box[0], y=box[1], width=max(box[2], 290, fit), height=box[3])
+        tall = min(box[3], 31)
+        cb.place(x=box[0], y=box[1] + (box[3] - tall) // 2, width=max(box[2], 290, fit), height=tall)
         cb.bind("<<ComboboxSelected>>", lambda ev: self.pick_action(job, choices[cb.current()]))
         cb.set(job.action_label().replace("  ▾", ""))
         cb.bind("<Escape>", lambda ev: self.close_picker())

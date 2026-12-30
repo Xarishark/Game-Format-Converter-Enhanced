@@ -452,6 +452,31 @@ def make_switch_nca(m, tid, ctype, text):
     return bytes(h) + body
 
 
+def check_rows(m, tmp):
+    """The list's cells: two lines each where there is more to say, and a disc type only where it means something."""
+    d = tmp / "rows"
+    make_rom(d / "Game.z64")
+    (d / "Disc.bin").write_bytes(bytes(2352 * 400))
+    (d / "Disc.cue").write_text('FILE "Disc.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n')
+    app = m.HeadlessApp(m.CliOutput(as_json=True))
+    app.out.tell = lambda *a, **k: None
+    app.add_paths([str(d / "Game.z64"), str(d / "Disc.cue")])
+    rom, disc = sorted(app.jobs, key=lambda j: j.path.suffix, reverse=True)
+    rom.target, rom.action_text = "n64_v64", ""
+    assert rom.row() == ("Game.z64", "→ .v64  ▾\nbyte-swapped", "N64\n1.0 MB", "Queued"), rom.row()
+    rom.action_text = "→ ZAR (PS4 game folder)  (files only)"
+    assert rom.row()[1] == "→ ZAR  ▾\nPS4 game folder, files only", rom.row()
+    disc.platform = "PS1"
+    assert disc.row()[2].startswith("PS1 · CD\n"), disc.row()
+    disc.platform = "PS3"
+    assert disc.row()[2].startswith("PS3\n"), disc.row()
+    for status, result, cell in (("Building NUP 34%", "", "Building NUP 34%"), ("Done", "5.6 GB → 5.5 GB (98%) · 4m 05s", "Done in 4m 05s\n5.6 GB → 5.5 GB (98%)"),
+                                 ("Done", "3s", "Done in 3s"), ("Failed (disk)", "no\nroom", "Failed (disk)\nno room"), ("Missing: a.bin, b.bin", "", "Missing files\na.bin, b.bin")):
+        rom.status, rom.result = status, result
+        assert rom.status_cell() == cell, rom.status_cell()
+    print("ok  the list's rows: name, action, platform and status, each with its second line")
+
+
 def check_steps(m, tmp):
     """While a game with an update becomes a NUP, every step says what it does and counts from 0 to 100 %: the checks before the unpacking too."""
     d = tmp / "steps"
@@ -732,6 +757,7 @@ def main():
         check_ncz_module(m, tmp)
         check_nsz(m, tmp)
         check_steps(m, tmp)
+        check_rows(m, tmp)
     print("all checks passed")
 
 
