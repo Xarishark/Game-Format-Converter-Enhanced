@@ -16593,7 +16593,7 @@ CTX_CD = (".cue", ".gdi", ".toc", ".bin", ".mds", ".mdf", ".nrg", ".ccd", ".img"
 CTX_TARGETS = {**{e: ("chd", "cue", "iso", "pbp", "cdi", "vcd", "cso", "cso2", "zso", "ecm", "verify", "recompress") for e in CTX_CD},
                **{e: ("chd", "iso", "cso", "cso2", "zso") for e in (".cso", ".zso")},
                **{e: ("iso", "rvz", "gcz", "wia", "wbfs", "ciso", "wux", "wud") for e in (".gcm", ".gcz", ".rvz", ".wia", ".wbfs", ".ciso", ".wux", ".wud")},
-               ".iso": ("chd", "cso", "cso2", "zso", "rvz", "gcz", "wia", "wbfs", "ciso", "zar", "folder", "god"), ".zar": ("chd", "iso", "folder", "god"), ".pkg": ("folder",), ".nsp": ("xci", "nsz"), ".xci": ("nsp", "nsz"), ".nsz": ("nsp", "xci"), ".nup": ("folder",), ".3ds": ("z3ds", "cia"), ".cci": ("z3ds", "cia"), ".cxi": ("z3ds",), ".3dsx": ("z3ds",),
+               ".iso": ("chd", "cso", "cso2", "zso", "rvz", "gcz", "wia", "wbfs", "ciso", "zar", "folder", "god"), ".zar": ("chd", "iso", "folder", "god"), ".pkg": ("folder",), ".nsp": ("nup", "xci", "nsz"), ".xci": ("nup", "nsp", "nsz"), ".nsz": ("nup", "nsp", "xci"), ".nup": ("folder",), ".3ds": ("z3ds", "cia"), ".cci": ("z3ds", "cia"), ".cxi": ("z3ds",), ".3dsx": ("z3ds",),
                ".zcci": ("unz3ds",), ".zcxi": ("unz3ds",), ".z3dsx": ("unz3ds",), ".cia": ("cci",),
                **{e: ("n64_z64", "n64_v64", "n64_n64") for e in (".z64", ".v64", ".n64")},
                **{e: ("snes_strip", "snes_add") for e in (".smc", ".sfc")},
@@ -16620,6 +16620,22 @@ def ctx_program():
 def ctx_roots(base=CTX_BASE, dirbase=CTX_DIR):
     """[(registry path, formats offered, is a folder)] for every place the menu goes."""
     return [(rf"{base}\{e}", t, False) for e, t in CTX_TARGETS.items()] + [(dirbase, CTX_FOLDER, True)]
+
+
+def ctx_format_key(i, key):
+    """The registry name of the i-th format in the 'to' submenu (Windows lists them by name, so the number keeps them in order)."""
+    return f"{i:02d}{key}"
+
+
+def _ctx_subkeys(reg, path):
+    """The names of the keys in a registry key of this user (none if it isn't there)."""
+    names = []
+    try:
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, path) as k:
+            while True:
+                names.append(reg.EnumKey(k, len(names)))
+    except OSError:
+        return names
 
 
 def ctx_menu_installed(reg=None, base=CTX_BASE, dirbase=CTX_DIR):
@@ -16657,11 +16673,13 @@ def ctx_menu_outdated(reg=None, base=CTX_BASE, dirbase=CTX_DIR, data=None, prog=
         with reg.OpenKey(reg.HKEY_CURRENT_USER, rf"{ctx_roots(base, dirbase)[0][0]}\shell\CHDManager.Convert") as k:
             if reg.QueryValueEx(k, "")[0] != CTX_TEXT[False][0]:
                 return True
-        for path, _targets, _folder in ctx_roots(base, dirbase):          # an installed menu that misses a file type added in a later version
+        for path, targets, _folder in ctx_roots(base, dirbase):          # an installed menu that misses a file type or a format added in a later version
             try:
                 with reg.OpenKey(reg.HKEY_CURRENT_USER, rf"{path}\shell\CHDManager.Convert"):
                     pass
             except OSError:
+                return True
+            if sorted(_ctx_subkeys(reg, rf"{path}\shell\CHDManager.To\shell")) != [ctx_format_key(i, key) for i, key in enumerate(targets, 1)]:
                 return True
         return False
     except (OSError, ValueError):
@@ -16695,25 +16713,15 @@ def ctx_menu_install(reg=None, base=CTX_BASE, dirbase=CTX_DIR):
         conv, add, to = CTX_TEXT[folder]
         put(rf"{root}\shell\CHDManager.Convert", conv, f'{prog} --start "%1"')
         put(rf"{root}\shell\CHDManager.Open", add, f'{prog} "%1"')
+        _ctx_delete_tree(reg, rf"{root}\shell\CHDManager.To")       # an earlier version's formats can have other numbers
         put(rf"{root}\shell\CHDManager.To", to, cascade=True)
         for i, key in enumerate(targets, 1):
-            put(rf"{root}\shell\CHDManager.To\shell\{i:02d}{key}", TARGET_LABELS[key].replace("→ ", "").strip(),
+            put(rf"{root}\shell\CHDManager.To\shell\{ctx_format_key(i, key)}", TARGET_LABELS[key].replace("→ ", "").strip(),
                 f'{prog} --start --to {key} "%1"')
 
 
 def _ctx_delete_tree(reg, path):
-    try:
-        with reg.OpenKey(reg.HKEY_CURRENT_USER, path) as k:
-            names, i = [], 0
-            while True:
-                try:
-                    names.append(reg.EnumKey(k, i))
-                    i += 1
-                except OSError:
-                    break
-    except OSError:
-        return
-    for n in names:
+    for n in _ctx_subkeys(reg, path):
         _ctx_delete_tree(reg, rf"{path}\{n}")
     try:
         reg.DeleteKey(reg.HKEY_CURRENT_USER, path)
@@ -19631,7 +19639,7 @@ class App:
         try:
             if ctx_menu_outdated():
                 ctx_menu_install()
-                self.log("The right-click menu was refreshed (new name or newly supported file types).", "info")
+                self.log("The right-click menu was refreshed (new name, or newly supported file types or formats).", "info")
         except Exception:  # noqa: BLE001 - never let a menu problem get in the way of starting
             pass
 

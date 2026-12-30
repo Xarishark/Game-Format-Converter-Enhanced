@@ -559,6 +559,36 @@ def check_switch_nup_first(m):
     print("ok  Switch games become a NUP by default when they can")
 
 
+def check_menu_formats(m):
+    """The right-click menu offers NUP first for Switch games. On Windows (in a registry key of its own): a menu from before that is noticed and rewritten."""
+    for ext in (".nsp", ".xci", ".nsz"):
+        assert m.CTX_TARGETS[ext][0] == "nup", ext
+    assert any(k.endswith("to-nup") and "*.nsp" in pats for k, _n, _d, _c, pats, _f in m.thunar_entries(["gfce"])), "Thunar isn't offered NUP"
+    if os.name != "nt":
+        print("ok  right-click menu: NUP first for Switch games")
+        return
+    import winreg as reg
+    top = rf"Software\gfce-ci-{os.getpid()}"
+    where = {"base": top + r"\files", "dirbase": top + r"\folder"}
+    sub = where["base"] + r"\.nsp\shell\CHDManager.To\shell"
+    now = m.CTX_TARGETS[".nsp"]
+    try:
+        m.CTX_TARGETS[".nsp"] = ("xci", "nsz")
+        m.ctx_menu_install(**where)
+        assert not m.ctx_menu_outdated(**where), "a menu just added is called outdated"
+        m.CTX_TARGETS[".nsp"] = now
+        assert m.ctx_menu_outdated(**where), "a menu without NUP isn't noticed"
+        m.ctx_menu_install(**where)
+        assert m._ctx_subkeys(reg, sub) == ["01nup", "02xci", "03nsz"], m._ctx_subkeys(reg, sub)
+        assert not m.ctx_menu_outdated(**where)
+        m.ctx_menu_remove(**where)
+        assert not m._ctx_subkeys(reg, where["base"]), "the menu wasn't taken out completely"
+    finally:
+        m.CTX_TARGETS[".nsp"] = now
+        m._ctx_delete_tree(reg, top)
+    print("ok  right-click menu: NUP first for Switch games, an older menu is rewritten")
+
+
 def check_bulk_targets(m):
     """Setting several files at once: what is offered, how many files each choice fits, and which target each file then gets."""
     class Row:
@@ -612,6 +642,7 @@ def main():
         check_updater(m)
         check_switch_labels(m)
         check_switch_nup_first(m)
+        check_menu_formats(m)
         check_bulk_targets(m)
         check_file_dialogs(m)
         check_accented_names(m, tmp)
