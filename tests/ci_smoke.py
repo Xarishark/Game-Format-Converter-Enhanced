@@ -421,6 +421,78 @@ def check_updater(m):
     print("ok  updater picks", ", ".join(kinds), "| this machine:", m.app_asset_kind())
 
 
+def make_switch_nca(m, tid, ctype, text):
+    """A made-up decrypted NCA (no keys needed). A program (ctype 0) has an exefs with a main.npdm, and a romfs with one file and its real hashes."""
+    h, body = bytearray(m.NCA_HEAD), b""
+    h[0x200:0x204], h[0x205] = b"NCA3", ctype
+    h[0x210:0x218] = tid.to_bytes(8, "little")
+    if ctype == 0:
+        npdm = b"META" + bytes(0x6C) + (0x80).to_bytes(4, "little") + bytes(12) + b"ACI0" + bytes(12) + (tid & ~0x800).to_bytes(8, "little") + bytes(0x68)
+        exefs = b"PFS0" + struct.pack("<III", 1, 16, 0) + struct.pack("<QQII", 0, len(npdm), 0, 0) + b"main.npdm".ljust(16, b"\0") + npdm
+        data = text * (300000 // len(text))
+        root = struct.pack("<6I", 0, 0, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0)
+        file = struct.pack("<IIQQII", 0, 0xFFFFFFFF, 0, len(data), 0xFFFFFFFF, 8) + b"data.bin"
+        romfs = struct.pack("<10Q", 0x50, 0x50, 0, 0x50, len(root), 0x50 + len(root), 0, 0x50 + len(root), len(file), 0x100).ljust(0x50, b"\0")
+        romfs = (romfs + root + file).ljust(0x100, b"\0") + data
+        block = 0x4000
+        hashes = b"".join(hashlib.sha256(romfs[i:i + block].ljust(block, b"\0")).digest() for i in range(0, len(romfs), block))
+        ivfc = b"IVFC" + bytes(8) + struct.pack("<I", 3) + struct.pack("<QQII", 0, len(hashes), 14, 0) + struct.pack("<QQII", 0x4000, len(romfs), 14, 0)
+        for idx, (sec, kind) in enumerate(((exefs, 1), (hashes.ljust(0x4000, b"\0") + romfs, 0))):
+            sec = sec.ljust(-(-len(sec) // 0x200) * 0x200, b"\0")
+            start = (m.NCA_HEAD + len(body)) // 0x200
+            h[0x240 + 0x10 * idx:0x248 + 0x10 * idx] = struct.pack("<II", start, start + len(sec) // 0x200)
+            fs = 0x400 + 0x200 * idx
+            h[fs + 2], h[fs + 3], h[fs + 4] = kind, 2 if kind else 3, 1      # stored as it is, not encrypted
+            if kind:
+                h[fs + 0x2C:fs + 0x30] = (2).to_bytes(4, "little")           # its file list starts at the section's first byte
+            else:
+                h[fs + 8:fs + 8 + len(ivfc)] = ivfc
+            body += sec
+    h[0x208:0x210] = (len(h) + len(body)).to_bytes(8, "little")
+    return bytes(h) + body
+
+
+def check_steps(m, tmp):
+    """While a game with an update becomes a NUP, every step says what it does and counts from 0 to 100 %: the checks before the unpacking too."""
+    d = tmp / "steps"
+    d.mkdir()
+    base = 0x0100000000C1C000
+    for n, (name, tid) in enumerate((("CI Game.nsp", base), ("CI Game [v393216].nsp", base | 0x800))):
+        parts = []
+        for ctype in (0, 1):
+            p = d / f"{n}{ctype}.bin"
+            p.write_bytes(make_switch_nca(m, tid, ctype, b"made-up game data %d " % n))
+            parts.append((f"{n}{ctype}".rjust(32, "0") + ".nca", p.stat().st_size, p, 0))
+        m.build_nsp(parts, d / name)
+    app = m.HeadlessApp(m.CliOutput(as_json=True))
+    app.v["switch_keys"].set("header_key = " + "11" * 32 + "\n")              # invented; nothing here is encrypted
+    app.v["verify_after"].set(True)
+    app.v["out_mode"].set("custom")
+    app.v["out_dir"].set(str(d / "out"))
+    app.add_paths([str(d / "CI Game.nsp"), str(d / "CI Game [v393216].nsp")])
+    assert len(app.jobs) == 1, [j.path.name for j in app.jobs]
+    app.jobs[0].target = "nup_raw"
+    app.out.tell = lambda *a, **k: None               # its own lines would only clutter this output
+    said, post = [], app.post
+
+    def heard(kind, *what):                          # the status as it is when it is posted; the window reads it a moment later
+        if kind == "job":
+            said.append(what[0].status)
+        post(kind, *what)
+    app.post = heard
+    assert app.run_blocking(timeout=120) and app.jobs[0].status == "Done", (app.jobs[0].status, app.jobs[0].result)
+    steps = {}
+    for status in said:
+        if status == "Done":
+            continue
+        name, _, pct = status.rpartition(" ") if status.endswith("%") else (status.rstrip("…"), "", "")
+        steps.setdefault(name, []).append(int(pct[:-1]) if pct else -1)       # -1: the step's name alone, before its first percentage
+    assert list(steps) == ["Starting", "Unpacking the game", "Checking the game", "Checking update v6", "Building NUP", "Verifying"], steps
+    for name in ("Unpacking the game", "Checking the game", "Checking update v6", "Building NUP", "Verifying"):
+        assert steps[name][0] == -1 and steps[name] == sorted(steps[name]) and steps[name][-1] == 100, (name, steps[name])
+    print("ok  steps shown while a Switch game with an update becomes a NUP: " + ", ".join(steps))
+
+
 def check_switch_labels(m):
     """What a Switch item's row says: what joined the game (newest update only), or that the files can't be read without keys."""
     def info(name, *titles, key_idx=-1):
@@ -659,6 +731,7 @@ def main():
         check_aes(m)
         check_ncz_module(m, tmp)
         check_nsz(m, tmp)
+        check_steps(m, tmp)
     print("all checks passed")
 
 

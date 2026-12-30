@@ -13389,7 +13389,7 @@ def sw_bktr_reader(f, off, h, idx, key, base_rd):
     return read
 
 
-def sw_ivfc_check(rd, fs, stopped=lambda: False):
+def sw_ivfc_check(rd, fs, stopped=lambda: False, prog=None):
     """True when every block of a romfs section's data matches the hashes stored for it (the section's own integrity check). `rd` reads inside the section."""
     ivfc = fs[8:0x100]
     levels = struct.unpack("<I", ivfc[0xC:0x10])[0]
@@ -13408,6 +13408,8 @@ def sw_ivfc_check(rd, fs, stopped=lambda: False):
             if hashlib.sha256(b + bytes(block - len(b))).digest() != want[32 * (k // block):32 * (k // block) + 32]:
                 return False
         done += n
+        if prog:
+            prog(done / dsize)
     return True
 
 
@@ -13547,10 +13549,11 @@ def sw_romfs_tree(rd, base):
     return out
 
 
-def sw_nca_files(f, off, hd, h, key, base_rd=None, check=False, stopped=lambda: False):
+def sw_nca_files(f, off, hd, h, key, base_rd=None, check=False, stopped=lambda: False, prog=None):
     """What one NCA holds that goes into a NUP -> ([(folder name, path parts, read, offset inside the section, size)], its romfs section as stored or None):
     a program NCA's exefs and romfs, a data NCA's romfs. Anything else (control, legal, offline html, meta) has no place in a NUP. For an update, `base_rd`
-    reads the game's own romfs section as stored, and `check` also tests each romfs (for an update, the merged one) against the hashes the NCA stores for it."""
+    reads the game's own romfs section as stored, and `check` also tests each romfs (for an update, the merged one) against the hashes the NCA stores for it
+    (that reads all of it, so `prog` hears how far the test is)."""
     out, stored = [], None
     if hd["ctype"] not in (0, 4, 5):                                       # program, data, public data (extra content is public data)
         return out, stored
@@ -13574,7 +13577,7 @@ def sw_nca_files(f, off, hd, h, key, base_rd=None, check=False, stopped=lambda: 
                 raise UnpackError("the game's romfs has a damaged header")
             base = struct.unpack("<Q", ivfc[0x10 + 0x18 * (levels - 2):0x18 + 0x18 * (levels - 2)])[0]
             stored = sw_sec_reader(f, off, h, idx, key, base_rd)
-            if check and not sw_ivfc_check(stored, fs, stopped):
+            if check and not sw_ivfc_check(stored, fs, stopped, prog):
                 raise UnpackError("the update and the game's files didn't fit together: the result doesn't match the checksums stored in the update. "
                                   "Is this update for this game (and this version of it)?" if fs[4] == 4 else
                                   "the unpacked files don't match the checksums stored in the game, so the keys or the file may be wrong")
@@ -13634,9 +13637,19 @@ def sw_program_ids(f, t, keys):
     return ids
 
 
-def sw_to_nup_folder(infos, keys, dest, prog=None, stopped=lambda: False, check=False, game_folder=False):
+def sw_check_share(chosen, t, k, n, checking):
+    """The progress function for testing NCA k of n of title t: tells `checking` (the title, how far all titles of its kind are). None without one."""
+    if not checking:
+        return None
+    same = [x for _i, x in chosen if x["kind"] == t["kind"]]
+    at = next(j for j, x in enumerate(same) if x is t)
+    return lambda x: checking(t, (at + (k + x) / n) / len(same))
+
+
+def sw_to_nup_folder(infos, keys, dest, prog=None, stopped=lambda: False, check=False, game_folder=False, checking=None):
     """Switch packages (NSP / XCI) -> a folder in the layout nup_bundle reads: base/ and updates/<version>/ (exefs, romfs; the update's romfs is the game's
-    with the patch merged in), and dlc/<id>/<n>/ (romfs). Uses the user's keys. `check` tests every romfs against the checksums its NCA stores (for an update, the merged result).
+    with the patch merged in), and dlc/<id>/<n>/ (romfs). Uses the user's keys. `check` tests every romfs against the checksums its NCA stores (for an update, the merged result);
+    that comes before anything is unpacked and reads the whole game, so `checking(title, x)` hears how far it is.
     With `game_folder`, the game goes straight into dest (or dest/base/ beside dlc/), with its update merged in, the layout emulators and recomps read.
     A collection (several programs in one game, like Super Mario 3D All-Stars) keeps its first program there and each other one in programs/<id>/.
     -> (total bytes written, [titles left out]). Raises SwitchKeyError or UnpackError."""
@@ -13668,10 +13681,11 @@ def sw_to_nup_folder(infos, keys, dest, prog=None, stopped=lambda: False, check=
                     if ut["kind"] == "update":
                         updated |= sw_program_ids(handle(ui), ut, keys)
             nth = got = 0
-            for o, hd, h in ncas:
+            for k, (o, hd, h) in enumerate(ncas):
                 pid = sw_program_id(hd)
                 key = sw_content_key(f, o, hd, h, keys, i["tiks"])
-                files, stored = sw_nca_files(f, o, hd, h, key, base_rds.get(pid) if t["kind"] == "update" else None, check, stopped)
+                files, stored = sw_nca_files(f, o, hd, h, key, base_rds.get(pid) if t["kind"] == "update" else None, check, stopped,
+                                             sw_check_share(chosen, t, k, len(ncas), checking))
                 if t["kind"] == "base":
                     base_rds[pid] = stored                   # each program's update is made from that program's romfs, as stored (before unpacking compressed blocks)
                 if not files:
@@ -13718,10 +13732,10 @@ def sw_to_nup_folder(infos, keys, dest, prog=None, stopped=lambda: False, check=
             f.close()
 
 
-def sw_addon_packages(infos, keys, check=False, stopped=lambda: False):
+def sw_addon_packages(infos, keys, check=False, stopped=lambda: False, checking=None):
     """The extra content in Switch packages (NSP / XCI) -> (NUP packages for nup_write, the open files they read from, titles left out). Each data NCA
     becomes one package, as sw_to_nup_folder puts each in dlc/<id>/<n>/. A decrypted package needs no keys; an encrypted one needs the user's own.
-    `check` tests every romfs against the checksums its NCA stores. The caller closes the files once the NUP is written."""
+    `check` tests every romfs against the checksums its NCA stores, and `checking(title, x)` hears how far that is. The caller closes the files once the NUP is written."""
     chosen, left_out = sw_select(infos)
     out, handles = [], {}
     try:
@@ -13732,12 +13746,13 @@ def sw_addon_packages(infos, keys, check=False, stopped=lambda: False):
                 handles[i["path"]] = sw_open(i["path"])
             f = handles[i["path"]]
             data = got = 0
-            for _nm, o, _sz in t["ncas"]:
+            for k, (_nm, o, _sz) in enumerate(t["ncas"]):
                 hd, h = sw_nca_head(f, o, keys)
                 if hd["ctype"] not in (4, 5):
                     continue
                 data += 1
-                files, _stored = sw_nca_files(f, o, hd, h, sw_content_key(f, o, hd, h, keys, i["tiks"]), None, check, stopped)
+                files, _stored = sw_nca_files(f, o, hd, h, sw_content_key(f, o, hd, h, keys, i["tiks"]), None, check, stopped,
+                                              sw_check_share(chosen, t, k, len(t["ncas"]), checking))
                 if not files:
                     continue
                 got += 1
@@ -16889,7 +16904,7 @@ def plain_reason(job):
         return sentence(f"a disk problem stopped it ({r})" if r else "a disk problem stopped it")
     if r:
         return sentence(r)
-    return sentence(st.lower() if st and not st.startswith(("Working", "Queued")) else "it did not finish. The log has the details")
+    return sentence(st.lower() if st and st != "Queued" and not st.endswith(("…", "%")) else "it did not finish. The log has the details")
 
 
 class App:
@@ -18456,6 +18471,8 @@ class App:
         want = {}
         for c in cols:
             texts = [self.tree.heading(c, "text")] + [self.tree.set(i, c) for i in self.tree.get_children()]
+            if c == "status":                                 # room for the longest steps: the columns are not fitted again while a conversion runs
+                texts.append("Rebuilding the disc image 100%")
             want[c] = min(caps[c], max(f.measure(t) for t in texts) + pad)
         free = [c for c in ("file", "result") if c not in self.manual_cols]
         over = sum(want[c] if c not in self.manual_cols else self.tree.column(c, "width") for c in cols) - avail
@@ -19782,8 +19799,7 @@ class App:
                 self.post("job_end", job)
                 stats["fail"] += 1
                 continue
-            job.status = "Working…"
-            self.post("job", job)
+            self.begin_step(job, "Starting")
             started = time.time()
             file_log(f"job {i + 1}/{total}: {job.path.name}  [{job.platform}, {job.kind} -> {job.target or 'default'}, {fmt_size(job.size)}]")
             try:
@@ -20104,16 +20120,7 @@ class App:
         try:
             for i in ([job.disc_pick - 1] if job.disc_pick else range(n)):
                 label = f" disc {i + 1} of {n}" if n > 1 else ""
-                last = [-1]
-
-                def prog(x, label=label):
-                    pct = int(100 * x)
-                    if pct != last[0]:
-                        last[0] = pct
-                        job.status = f"Unpacking{label} {pct}%"
-                        self.post("job", job)
-                        self.post("progress", pct)
-
+                prog = self.cso_progress(job, f"Unpacking{label}")
                 self.post("log", f"\n{job.path.name}{label}  [{'joining the pieces' if job.container == 'ps3parts' else 'unpacking the package' if job.container == 'god' else 'unpacking ' + job.path.suffix[1:].upper()}]", "info")
                 cues.append(self.unpack_job(job, bases[i], out, f"{stem} (Disc {i + 1})" if n > 1 else stem, prog))
         except UnpackError as e:
@@ -20154,16 +20161,7 @@ class App:
                     continue
                 shutil.rmtree(tmp, ignore_errors=True)
                 tmp.mkdir(parents=True, exist_ok=True)
-                last = [-1]
-
-                def prog(x, label=label):
-                    pct = int(100 * x)
-                    if pct != last[0]:
-                        last[0] = pct
-                        job.status = f"Unpacking{label} {pct}%"
-                        self.post("job", job)
-                        self.post("progress", pct)
-
+                prog = self.cso_progress(job, f"Unpacking{label}")
                 tag = f"{stem} (Disc {i + 1})" if n > 1 else stem
                 self.post("log", f"\n{job.path.name}{label}  [{'joining the pieces' if job.container == 'ps3parts' else 'unpacking the package' if job.container == 'god' else 'unpacking ' + job.path.suffix[1:].upper()}]", "info")
                 try:
@@ -20510,16 +20508,7 @@ class App:
             self.post("log", f"{job.path.name}: missing {', '.join(job.missing)}", "err")
             return False
         if job.container:
-            last = [-1]
-
-            def prog(x):
-                pct = int(100 * x)
-                if pct != last[0]:
-                    last[0] = pct
-                    job.status = f"Unpacking {pct}%"
-                    self.post("job", job)
-                    self.post("progress", pct)
-
+            prog = self.cso_progress(job, "Unpacking")
             unp = tmp / "unp"
             unp.mkdir()
             self.post("log", f"\n{job.path.name}  [{'joining the pieces' if job.container == 'ps3parts' else 'unpacking the package' if job.container == 'god' else 'unpacking ' + job.path.suffix[1:].upper()}]", "info")
@@ -20546,16 +20535,7 @@ class App:
         elif not job.container and (temp_cue := case_fixed_sheet(src)):
             src = temp_cue
         elif job.target == "pbp" and src.suffix.lower() == ".iso":
-            last = [-1]
-
-            def cprog(x):
-                pct = int(100 * x)
-                if pct != last[0]:
-                    last[0] = pct
-                    job.status = f"Rebuilding sectors {pct}%"
-                    self.post("job", job)
-                    self.post("progress", pct)
-
+            cprog = self.cso_progress(job, "Rebuilding sectors")
             self.post("log", f"{job.path.name}: rebuilding raw CD sectors from the plain ISO (a PBP needs them).", "info")
             raw = tmp / "raw.bin"
             try:
@@ -20573,7 +20553,7 @@ class App:
         cmd = [CHDMAN, "createdvd" if typ == "DVD" and self.has_dvd else "createcd", "-i", str(src), "-o", str(tchd), "-c", "none"]
         self.post("log", "$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd), "cmd")
         try:
-            rc = self.run_create(cmd, job, "Preparing")
+            rc = self.run_create(cmd, job, "Making a temporary CHD")
         finally:
             if temp_cue:
                 temp_cue.unlink(missing_ok=True)
@@ -20582,7 +20562,26 @@ class App:
             return False
         return True
 
+    def begin_step(self, job, label):
+        """Names the step an item is at in its Status, before (or without) a first percentage: some steps read a lot before they can tell how far they are."""
+        job.status = f"{label}…"
+        self.post("job", job)
+        self.post("progress", 0)
+
+    def sw_checking(self, job):
+        """The `checking` of sw_to_nup_folder and sw_addon_packages: shows which part of a Switch game is being tested against its checksums."""
+        steps = {}
+
+        def checking(t, x):
+            label = "Checking " + {"base": "the game", "update": f"update v{sw_update_number(t['version'])}"}.get(t["kind"], "extra content")
+            if label not in steps:
+                steps[label] = self.cso_progress(job, label)
+            steps[label](x)
+        return checking
+
     def cso_progress(self, job, label):
+        """The progress function of one step, which shows `label` at once and then its percentage."""
+        self.begin_step(job, label)
         last = [-1]
 
         def prog(x):
@@ -21207,7 +21206,7 @@ class App:
         tmpdir.mkdir(parents=True, exist_ok=True)
         dest = tmpdir / "t.iso"
         self.post("log", f"{job.path.name}: emptying the firmware update inside it ({fmt_size(total)}), in a temporary copy. The original is not changed.", "info")
-        copy_zeroing(job.path, dest, ranges, self.cso_progress(job, "Preparing"), lambda: self.stop_flag)
+        copy_zeroing(job.path, dest, ranges, self.cso_progress(job, "Removing the firmware update"), lambda: self.stop_flag)
         return dest
 
     def do_iso_to_cso(self, job, o, lz4=False):
@@ -21843,10 +21842,10 @@ class App:
             for i, t in sw_select(infos)[1]:
                 self.post("log", f"{i['path'].name}: the {t['kind'] or 'title'} version {t['version']} was left out, because a newer one for the same game is in the list, and a Switch "
                                  "update is a patch against the game itself, so only the newest is needed.", "info")
-            build_xci(plan, part, keys, lambda x: prog(x * (0.7 if verify else 1.0)), stop)
+            build_xci(plan, part, keys, prog, stop)
             if verify:
                 self.post("log", "Reading the new XCI back against the packages…", "info")
-                xci_verify(part, plan, lambda x: prog(0.7 + x * 0.3), stop)
+                xci_verify(part, plan, self.cso_progress(job, "Verifying"), stop)
             self.sw_finish(job, out, part, "XCI")
         except (UnpackError, ValueError) as e:
             if self.stop_flag:
@@ -21883,10 +21882,10 @@ class App:
             for i, t in sw_select(job.nsps)[1]:
                 self.post("log", f"{i['path'].name}: the {t['kind'] or 'title'} version {t['version']} was left out, because a newer one is in the list.", "info")
             files = sw_nsp_files(job.nsps)
-            build_nsp(files, part, lambda x: prog(x * (0.6 if verify else 1.0)), stop)
+            build_nsp(files, part, prog, stop)
             if verify:
                 self.post("log", "Reading the new NSP back against " + ("the names of its NCA files (each is the start of its checksum)…" if nsz else "its source…"), "info")
-                nsp_verify(part, files, lambda x: prog(0.6 + x * 0.4), stop)
+                nsp_verify(part, files, self.cso_progress(job, "Verifying"), stop)
             self.sw_finish(job, out, part, "NSP")
         except (UnpackError, ValueError) as e:
             if self.stop_flag:
@@ -21931,13 +21930,13 @@ class App:
             for i, t in sw_select(infos)[1]:
                 self.post("log", f"{i['path'].name}: the {t['kind'] or 'title'} version {t['version']} was left out, because a newer one is in the list.", "info")
             tiks = {i["path"]: i["tiks"] for i in infos}
-            result = build_nsz(sw_nsp_files(infos), part, keys, lambda p: tiks.get(p, {}), level, lambda x: prog(x * (0.6 if verify else 1.0)), stop,
+            result = build_nsz(sw_nsp_files(infos), part, keys, lambda p: tiks.get(p, {}), level, prog, stop,
                                lambda m: self.post("log", m, "info"))
             if not any(r[4] for r in result):
                 self.post("log", "Nothing in it could be compressed, so the NSZ holds the same files as an NSP would.", "warn")
             if verify:
                 self.post("log", "Unpacking the new NSZ again and checking every file against its source…", "info")
-                nsz_verify(part, result, lambda x: prog(0.6 + x * 0.4), stop)
+                nsz_verify(part, result, self.cso_progress(job, "Verifying"), stop)
             self.sw_finish(job, out, part, "NSZ")
         except (UnpackError, ValueError) as e:
             if self.stop_flag:
@@ -21988,7 +21987,7 @@ class App:
         stop = lambda: self.stop_flag  # noqa: E731
         try:
             shutil.rmtree(work, ignore_errors=True)
-            total, left_out = sw_to_nup_folder(infos, keys, work, lambda x: prog(x * 0.4), stop, check=verify)
+            total, left_out = sw_to_nup_folder(infos, keys, work, prog, stop, check=verify, checking=self.sw_checking(job))
             job.zar_raw = total
             for i, t in left_out:
                 self.post("log", f"{i['path'].name}: the {t['kind'] or 'title'} version {t['version']} was left out, because a newer one is in the list, and a Switch "
@@ -21998,10 +21997,10 @@ class App:
             if err:
                 raise UnpackError(err)
             prog = self.cso_progress(job, "Building NUP")
-            build_nup(pkgs, part, lambda x: prog(x * (0.35 if verify else 0.6)), stop, compress=compress)
+            build_nup(pkgs, part, prog, stop, compress=compress)
             if verify:
                 self.post("log", "Reading the new NUP back against the unpacked files…", "info")
-                nup_verify(part, pkgs, lambda x: prog(0.35 + x * 0.25), stop)
+                nup_verify(part, pkgs, self.cso_progress(job, "Verifying"), stop)
             os.replace(part, out)
         except (UnpackError, ValueError) as e:
             if self.stop_flag:
@@ -22047,7 +22046,8 @@ class App:
         ok = False
         try:
             shutil.rmtree(work, ignore_errors=True)
-            _total, left_out = sw_to_nup_folder(infos, keys, work, prog, lambda: self.stop_flag, check=verify, game_folder=True)
+            _total, left_out = sw_to_nup_folder(infos, keys, work, prog, lambda: self.stop_flag, check=verify, game_folder=True,
+                                                checking=self.sw_checking(job))
             for i, t in left_out:
                 self.post("log", f"{i['path'].name}: the {t['kind'] or 'title'} version {t['version']} was left out, because a newer one is in the list, and a Switch "
                                  "update is a patch against the game itself, so only the newest is needed.", "info")
@@ -22097,10 +22097,10 @@ class App:
         prog = self.cso_progress(job, "Building NUP")
         stop = lambda: self.stop_flag  # noqa: E731
         try:
-            build_nup(pkgs, part, lambda x: prog(x * (0.6 if verify else 1.0)), stop, compress=compress)
+            build_nup(pkgs, part, prog, stop, compress=compress)
             if verify:
                 self.post("log", "Reading the new NUP back against the folder…", "info")
-                nup_verify(part, pkgs, lambda x: prog(0.6 + x * 0.4), stop)
+                nup_verify(part, pkgs, self.cso_progress(job, "Verifying"), stop)
             os.replace(part, out)
         except (UnpackError, ValueError) as e:
             if self.stop_flag:
@@ -22134,21 +22134,20 @@ class App:
         self.post("log", f"\n{job.path.name}  [NUP + extra content → NUP{'' if compress else ', uncompressed'}: {names}]  (the NUP's own files are "
                          "copied as they are stored, the extra content is added as a package of its own)", "info")
         verify = self.verify_wanted()
-        prog = self.cso_progress(job, "Adding extra content")
         stop = lambda: self.stop_flag  # noqa: E731
         handles = []
         try:
-            extras, handles, left_out = sw_addon_packages(job.nup_dlc, keys, check=verify, stopped=stop)
+            extras, handles, left_out = sw_addon_packages(job.nup_dlc, keys, check=verify, stopped=stop, checking=self.sw_checking(job))
             for i, t in left_out:
                 self.post("log", f"{i['path'].name}: the extra content {t['tid']:016X} version {t['version']} was left out, because a newer one is in the list.", "info")
-            plan, replaced = nup_add_packages(job.path, extras, part, lambda x: prog(x * (0.5 if verify else 1.0)), stop, compress=compress)
+            plan, replaced = nup_add_packages(job.path, extras, part, self.cso_progress(job, "Adding extra content"), stop, compress=compress)
             for p in replaced:
                 self.post("log", f"The extra content {p['title_id']:016X} that was already in {job.path.name} was replaced by the one added.", "info")
             for h in handles:
                 h.close()
             if verify:
                 self.post("log", "Reading the new NUP back, every file against its checksum…", "info")
-                nup_verify_plan(part, plan, lambda x: prog(0.5 + x * 0.5), stop)
+                nup_verify_plan(part, plan, self.cso_progress(job, "Verifying"), stop)
             os.replace(part, out)
         except SwitchKeyError as e:
             job.status, job.result = "Failed (setup needed)", (f"{e}. Extra content that is still encrypted needs your own keys: Console setup, "
@@ -22813,17 +22812,6 @@ class App:
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
         ext, made = job.path.suffix.lower(), None
-        last = [-1]
-
-        def prog(label):
-            def f(x):
-                pct = int(100 * x)
-                if pct != last[0]:
-                    last[0] = pct
-                    job.status = f"{label} {pct}%"
-                    self.post("job", job)
-                    self.post("progress", pct)
-            return f
         try:
             self.post("log", f"\n{job.path.name}  [rebuilding EDC/ECC]", "info")
             if ext == ".chd":
@@ -22835,7 +22823,7 @@ class App:
                     job.status = "Stopped" if self.stop_flag else f"Failed (code {rc})"
                     return
             elif job.container:
-                cue = self.unpack_job(job, pbp_discs(job.path)[0] if job.container == "pbp" else None, tmp, "t", prog("Unpacking"))
+                cue = self.unpack_job(job, pbp_discs(job.path)[0] if job.container == "pbp" else None, tmp, "t", self.cso_progress(job, "Unpacking"))
             elif job.wrap_cue:
                 cue = tmp / "t.cue"
                 cue.write_text(f'FILE "{job.path}" BINARY\n  TRACK 01 {job.wrap_cue}\n    INDEX 01 00:00:00\n', "utf-8")
@@ -22857,7 +22845,7 @@ class App:
             for f in files:
                 dst = out_cue.with_name(names[f.name.lower()])
                 part_files.append(dst)
-                changed += repair_bin(f, dst, prog("Rebuilding"), lambda: self.stop_flag)
+                changed += repair_bin(f, dst, self.cso_progress(job, "Rebuilding"), lambda: self.stop_flag)
             text = sheet_text(cue)
             text = re.sub(r'(FILE\s+)(?:"([^"]+)"|(\S+))', lambda mt: mt.group(1) + '"' + names.get(Path(mt.group(2) or mt.group(3)).name.lower(), "x.bin") + '"', text, flags=re.I)
             out_cue.write_text(text, "utf-8")
@@ -22892,15 +22880,6 @@ class App:
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
         job.out_path = out
-        last = [-1]
-
-        def prog(label, x):
-            pct = int(100 * x)
-            if pct != last[0]:
-                last[0] = pct
-                job.status = f"{label} {pct}%"
-                self.post("job", job)
-                self.post("progress", pct)
 
         def fail(status, why):
             job.status, job.result = status, why
@@ -22950,10 +22929,10 @@ class App:
             title = re.sub(r"\s*\((?:disc|cd)\s*\d+\)", "", out.stem, flags=re.I)
             title = re.sub(r"\s*\[[^\]]*\]", "", title).strip() or out.stem
             try:
-                write_pbp(part, layouts, ids, title, lambda x: prog("Writing PBP", x), lambda: self.stop_flag, donor=donor,
+                write_pbp(part, layouts, ids, title, self.cso_progress(job, "Writing PBP"), lambda: self.stop_flag, donor=donor,
                           level=o["pbp_level"], art=self.pbp_art(o, out.stem, ids[0], title))
                 if o["verify_after"]:
-                    if not verify_pbp(part, layouts, lambda x: prog("Verifying", x), lambda: self.stop_flag):
+                    if not verify_pbp(part, layouts, self.cso_progress(job, "Verifying"), lambda: self.stop_flag):
                         return fail("Verify failed", "the finished PBP didn't match the disc it was made from; it was discarded.")
             except UnpackError as e:
                 if self.stop_flag:
@@ -22986,15 +22965,6 @@ class App:
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
         job.out_path = out
-        last = [-1]
-
-        def prog(label, x):
-            pct = int(100 * x)
-            if pct != last[0]:
-                last[0] = pct
-                job.status = f"{label} {pct}%"
-                self.post("job", job)
-                self.post("progress", pct)
 
         def fail(status, why):
             job.status, job.result = status, why
@@ -23010,8 +22980,8 @@ class App:
                 job.status = "Stopped" if self.stop_flag else f"Failed (code {rc})"
                 return
             try:
-                write_cdi(part, cue, lambda x: prog("Writing CDI", x), lambda: self.stop_flag)
-                if o["verify_after"] and not verify_cdi(part, cue, lambda x: prog("Verifying", x), lambda: self.stop_flag):
+                write_cdi(part, cue, self.cso_progress(job, "Writing CDI"), lambda: self.stop_flag)
+                if o["verify_after"] and not verify_cdi(part, cue, self.cso_progress(job, "Verifying"), lambda: self.stop_flag):
                     return fail("Verify failed", "the finished CDI didn't match the disc it was made from; it was discarded.")
             except UnpackError as e:
                 if self.stop_flag:
@@ -23044,15 +23014,6 @@ class App:
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
         job.out_path = out
-        last = [-1]
-
-        def prog(label, x):
-            pct = int(100 * x)
-            if pct != last[0]:
-                last[0] = pct
-                job.status = f"{label} {pct}%"
-                self.post("job", job)
-                self.post("progress", pct)
 
         def fail(status, why):
             job.status, job.result = status, why
@@ -23068,8 +23029,8 @@ class App:
                 job.status = "Stopped" if self.stop_flag else f"Failed (code {rc})"
                 return
             try:
-                write_vcd(part, cue, lambda x: prog("Writing VCD", x), lambda: self.stop_flag)
-                if o["verify_after"] and not verify_vcd(part, cue, lambda x: prog("Verifying", x), lambda: self.stop_flag):
+                write_vcd(part, cue, self.cso_progress(job, "Writing VCD"), lambda: self.stop_flag)
+                if o["verify_after"] and not verify_vcd(part, cue, self.cso_progress(job, "Verifying"), lambda: self.stop_flag):
                     return fail("Verify failed", "the finished VCD didn't match the disc it was made from; it was discarded.")
             except UnpackError as e:
                 if self.stop_flag:
@@ -23125,7 +23086,7 @@ class App:
                 mode2 = ttype == "MODE2/2352"
                 off = 24 if mode2 else 16           # Mode 2 sectors carry an 8-byte subheader before the data
                 total = max(1, src.stat().st_size // 2352)
-                done, last = 0, -1
+                done, prog = 0, self.cso_progress(job, "Making ISO")
                 with open(src, "rb") as f, open(part, "wb") as g:
                     while True:
                         chunk = f.read(2352 * 1024)
@@ -23137,12 +23098,7 @@ class App:
                             break
                         g.write(b"".join(mv[i + off:i + off + 2048] for i in range(0, len(chunk) - 2351, 2352)))
                         done += len(chunk) // 2352
-                        pct = int(100 * done / total)
-                        if pct != last:
-                            last = pct
-                            job.status = f"Making ISO {pct}%"
-                            self.post("job", job)
-                            self.post("progress", pct)
+                        prog(done / total)
                         if self.stop_flag:
                             break
             if form2:
@@ -23245,6 +23201,7 @@ class App:
             extra = dict(preexec_fn=(lambda: os.nice(10)) if low else None)
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                      bufsize=0, cwd=cwd, **extra)
+        self.begin_step(job, label)
         buf, last = b"", -1
         self.last_msg = self.reason_msg = ""
         while True:
