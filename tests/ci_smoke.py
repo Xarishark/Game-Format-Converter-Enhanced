@@ -405,6 +405,50 @@ def check_nsz(m, tmp):
     print("ok  Switch NSP -> NSZ -> NSP, the same file")
 
 
+def check_updater_without_api(m, sums, names):
+    """GitHub's API answers 403 once its hourly quota is used up: both update checks then read github.com's own pages."""
+    import io
+    import urllib.error
+    app, mame = f"https://github.com/{m.APP_REPO}/releases/", "https://github.com/mamedev/mame/releases/"
+    tag = "v" + m.APP_VER
+    exes = [f"mame0999b_{a}.exe" for a in ("x64", "arm64")]
+    pages = {app + "latest": (app + "tag/" + tag, "<pre><code>" + "\n".join(f"{sums[k]}  {names[k]}" for k in names) + "</code></pre>"),
+             f"https://raw.githubusercontent.com/{m.APP_REPO}/{tag}/docs/releases/{m.APP_VER}.md": ("", "**What's new**"),
+             mame + "latest": (mame + "tag/mame0999", "<html>"),
+             mame + "download/mame0999/SHA256SUMS": ("", "".join(f"{'a' * 64} *{n}\n" for n in exes))}
+    code = [403]
+
+    class Answer(io.BytesIO):
+        def geturl(self):
+            return self.url
+
+    def fake(url, timeout=30, method="GET"):
+        if url.startswith("https://api.github.com/"):
+            raise urllib.error.HTTPError(url, code[0], "rate limit exceeded", {}, None)
+        r = Answer(b"" if method == "HEAD" else pages[url][1].encode())
+        r.url, r.headers = url if method == "HEAD" else pages[url][0] or url, {"Content-Length": "1234"}
+        return r
+
+    real, m.http_get = m.http_get, fake
+    try:
+        for code[0] in (403, 429):
+            r, kind = m.fetch_app_release(), m.app_asset_kind()
+            assert (r["tag"], r["name"], r["sha"], r["size"]) == (tag, names[kind], sums[kind], 1234), r
+            assert r["url"] == app + f"download/{tag}/{names[kind]}" and m.release_notes_lines(r["notes"]) == [("What's new", "")], r
+            r = m.fetch_latest()
+            assert r["num"] == 999 and r["exe"][0] in exes and r["exe"][2] == 1234 and r["sums"].endswith("/mame0999/SHA256SUMS"), r
+        code[0] = 500
+        for check in (m.fetch_app_release, m.fetch_latest):
+            try:
+                check()
+            except urllib.error.HTTPError:
+                continue
+            raise AssertionError("only a refusal may be answered from the public pages")
+    finally:
+        m.http_get = real
+    print("ok  update checks work when GitHub's API refuses them")
+
+
 def check_updater(m):
     v = m.APP_VER
     kinds = {"win64": "win64.zip", "win-arm64": "win-arm64.zip", "appimage": "x86_64.AppImage",
@@ -421,6 +465,7 @@ def check_updater(m):
     assert first == sums["win64"], "the win64 line must come first: releases before 2.1.1.1 take the first checksum"
     assert m.ver_tuple("v2.1.1") < m.ver_tuple("v2.1.1.1") < m.ver_tuple("v2.1.1.2") < m.ver_tuple("v2.1.2") < m.ver_tuple("v2.1.2.1")
     print("ok  updater picks", ", ".join(kinds), "| this machine:", m.app_asset_kind())
+    check_updater_without_api(m, sums, names)
 
 
 def make_switch_nca(m, tid, ctype, text):
