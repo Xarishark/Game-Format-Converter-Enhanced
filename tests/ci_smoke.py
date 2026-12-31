@@ -498,6 +498,13 @@ def check_window(m, tmp):
     listed = {"add_btn", "all_btn", "clear_btn", "log_btn"}
     assert shown() == {"title_lab", "log_btn"}, shown()
     assert app.empty.winfo_manager(), "an empty list has no place to drop files"
+    end = time.time() + 2                       # what starting up still does; after that there is nothing left to draw
+    while time.time() < end:
+        app.breathe()
+        time.sleep(0.02)
+    end = time.time() + 5
+    while root.tk.dooneevent(2):                # 2: TCL_DONT_WAIT
+        assert time.time() < end, "the window never comes to rest: something in it is drawn again and again"
     make_rom(tmp / "window" / "Game.z64")
     app.v["out_dir"].set(str(tmp / "window" / "out"))
     app.v["out_mode"].set("custom")
@@ -878,8 +885,6 @@ def check_file_dialogs(m):
 def main():
     sys.stdout.reconfigure(line_buffering=True)        # each result is in the log at once, so a run that hangs shows how far it got
     faulthandler.dump_traceback_later(HANG_AFTER, exit=True)       # and then every thread says where it is; a normal run takes about a minute
-    if sys.platform == "darwin":            # temporary: see mac_probe.py
-        subprocess.run([sys.executable, str(ROOT / "tests" / "mac_probe.py")])
     m = load_program()
     with tempfile.TemporaryDirectory(prefix="gfce-ci-") as t:
         tmp = Path(t)
