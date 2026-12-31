@@ -17257,6 +17257,8 @@ class App:
         self.layout_main()
         self.refresh_chd_controls()
         self.root.after(120, self.fit_toolbar)
+        if sys.platform == "darwin":
+            self.root.after(200, self.settle_settings)
         self.enable_file_drop()
 
     # the pages of the settings window, plain choices first
@@ -18738,6 +18740,20 @@ class App:
         m.add_checkbutton(label="Keep sub-folders (when a whole folder was added)", variable=v["keep_structure"],
                           state="normal" if self.out_custom() else "disabled")
 
+    def settle_settings(self, shown=False):
+        """macOS: a window that has never been on the screen is redrawn for ever, which keeps the processor busy. So the settings window is
+        shown once, fully transparent, and hidden again. Not when it was opened meanwhile."""
+        if getattr(self, "_settings_placed", False):
+            return
+        w = self.settings_win
+        if shown:
+            w.withdraw()
+            w.attributes("-alpha", 1.0)
+        else:
+            w.attributes("-alpha", 0.0)
+            w.deiconify()
+            self.root.after(400, lambda: self.settle_settings(True))
+
     def open_settings(self, tab="General"):
         w = self.settings_win
         if not getattr(self, "_settings_placed", False):
@@ -18746,6 +18762,8 @@ class App:
             hh = min(self.px(620), w.winfo_screenheight() - 90)
             w.geometry(f"{ww}x{hh}+{max(self.root.winfo_rootx() + 80, 0)}+{max(self.root.winfo_rooty() + 40, 0)}")
             self._settings_placed = True
+            if sys.platform == "darwin":
+                w.attributes("-alpha", 1.0)                 # (see settle_settings)
         w.deiconify()
         w.lift()
         names = {self.nb.tab(i, "text"): i for i in range(self.nb.index("end"))}
