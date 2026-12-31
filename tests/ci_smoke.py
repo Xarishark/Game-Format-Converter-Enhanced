@@ -3,6 +3,7 @@
 They use no games, no keys and no network: every input is made here, in a temporary folder.
 Run:  python tests/ci_smoke.py   (from the repository's folder; exits non-zero on the first failure)
 """
+import faulthandler
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -22,6 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAM = ROOT / "CHD_Manager.pyw"
 NO_TK = []                              # a folder with a 'tkinter' that can't be imported; every command line run gets it, so none may need Tk
+HANG_AFTER = 300                        # seconds
 
 
 def load_program():
@@ -496,6 +498,13 @@ def check_window(m, tmp):
     listed = {"add_btn", "all_btn", "clear_btn", "log_btn"}
     assert shown() == {"title_lab", "log_btn"}, shown()
     assert app.empty.winfo_manager(), "an empty list has no place to drop files"
+    end = time.time() + 2                       # what starting up still does; after that there is nothing left to draw
+    while time.time() < end:
+        app.breathe()
+        time.sleep(0.02)
+    end = time.time() + 5
+    while root.tk.dooneevent(2):                # 2: TCL_DONT_WAIT
+        assert time.time() < end, "the window never comes to rest: something in it is drawn again and again"
     make_rom(tmp / "window" / "Game.z64")
     app.v["out_dir"].set(str(tmp / "window" / "out"))
     app.v["out_mode"].set("custom")
@@ -510,7 +519,7 @@ def check_window(m, tmp):
     assert shown() == listed | {"stop_btn", "cur_bar"}, shown()
     end = time.time() + 60
     while app.running and time.time() < end:
-        root.update()
+        app.breathe()
         time.sleep(0.02)
     assert app.jobs[0].status == "Done", (app.jobs[0].status, app.jobs[0].result)
     assert shown() == listed | {"open_btn"}, shown()
@@ -538,13 +547,13 @@ def check_settings(m, tmp):
         assert label in box.cget("values"), (label, box.cget("values"))
         box.set(label)
         box.event_generate("<<ComboboxSelected>>")
-        root.update()
+        app.breathe()
         return box.get()
 
     assert [app.nb.tab(i, "text") for i in range(app.nb.index("end"))] == ["General", "CHD", "Consoles", "Updates and about"]
     for page in ("CHD", "Consoles", "Updates and about", "General"):
         app.open_settings(page)
-        root.update()
+        app.breathe()
         assert app.nb.tab("current", "text") == page
     for label, value in app.EXISTS:
         pick(app.exists_box, label)
@@ -571,6 +580,53 @@ def check_settings(m, tmp):
     assert (app.exists_box.get(), app.compression_box.get()) == ("Skip it", "Normal (recommended)"), (app.exists_box.get(), app.compression_box.get())
     root.destroy()
     print("ok  the settings window: four pages, and every drop-down stores what it says")
+
+
+def check_setup_window(m, tmp):
+    """Console setup's window: a row per console, its menu, keys taken and removed; and a game that needs keys says so in the list and leads there.
+    The keys are made up and nothing is saved. Skipped where no window can be opened."""
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+    except Exception as e:  # noqa: BLE001  (no tkinter, or no display)
+        print(f"--  the Console setup window: not checked here ({e})")
+        return
+    root.withdraw()
+    app = m.App(root, silent=True)
+    app.save_settings = lambda: None
+
+    def entries(cid):
+        menu = app.fill_setup_menu(cid)
+        return [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) != "separator"]
+
+    make_rom(tmp / "keys" / "Game.z64")
+    app.add_paths([str(tmp / "keys" / "Game.z64")])
+    job = app.jobs[0]
+    job.status, job.result = "Failed (setup needed)", "this needs the PS3 package key: Console setup, PS3 packages, and choose your RPCS3"
+    if not m.console_ready("ps3"):
+        assert job.needs_setup() == "ps3" and job.status_cell() == "Needs keys\nClick to set up", job.status_cell()
+    job.status, job.result = "Failed (setup needed)", "this needs chdman, which wasn't found"
+    assert not job.needs_setup() and "chdman" in job.status_cell(), job.status_cell()
+    app.v["switch_keys"].set("")
+    app.show_console_setup("switch")
+    app.breathe()
+    assert list(app.setup_btns) == [r["id"] for r in m.SETUP_ROWS]
+    assert "Licence list…" in entries("vita") and "Open download page in your browser" in entries("wii")
+    assert "Remove these keys" not in entries("switch") and any("prod.keys" in x for x in entries(""))
+    dump = tmp / "keys" / "dump"
+    dump.mkdir()
+    (dump / "prod.keys").write_text(f"header_key = {os.urandom(32).hex()}\nmaster_key_00 = {os.urandom(16).hex()}\n", "utf-8")
+    job.status, job.result = "Failed (setup needed)", "this needs your own keys: Console setup, Switch, and choose your prod.keys"
+    assert job.needs_setup() == "switch"
+    app.setup_dropped([str(dump)], "")
+    switch = m.setup_row("switch")
+    assert app.setup_line(switch, {}) == ("ready", "From prod.keys in dump"), app.setup_line(switch, {})
+    assert "Remove these keys" in entries("switch")
+    assert (job.status, job.result) == ("Queued", ""), "a game that failed for want of keys doesn't wait for Start once they are there"
+    app.setup_remove("switch")
+    assert app.setup_line(switch, {})[0] == "needs"
+    root.destroy()
+    print("ok  the Console setup window: its rows and menus, keys taken and removed, and the list leads to it")
 
 
 def check_steps(m, tmp):
@@ -827,6 +883,8 @@ def check_file_dialogs(m):
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)        # each result is in the log at once, so a run that hangs shows how far it got
+    faulthandler.dump_traceback_later(HANG_AFTER, exit=True)       # and then every thread says where it is; a normal run takes about a minute
     m = load_program()
     with tempfile.TemporaryDirectory(prefix="gfce-ci-") as t:
         tmp = Path(t)
@@ -856,6 +914,8 @@ def main():
         check_rows(m, tmp)
         check_window(m, tmp)
         check_settings(m, tmp)
+        check_setup_window(m, tmp)
+    faulthandler.cancel_dump_traceback_later()
     print("all checks passed")
 
 
