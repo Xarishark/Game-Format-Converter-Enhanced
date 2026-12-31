@@ -15,15 +15,15 @@ It is portable: one folder, nothing installed. CHD conversions are done by `chdm
 ![Game Format Converter Enhanced, dark theme](docs/screenshot-dark.png)
 
 <details>
-<summary>Light theme and settings</summary>
+<summary>Light theme, settings and Console setup</summary>
 
 ![Game Format Converter Enhanced, light theme](docs/screenshot-light.png)
 
-![The Formats page of the settings window](docs/screenshot-formats.png)
+![The General page of the settings window](docs/screenshot-settings.png)
 
-![The Convert page of the settings window](docs/screenshot-settings.png)
+![The Updates and about page of the settings window](docs/screenshot-about.png)
 
-![The About page of the settings window](docs/screenshot-about.png)
+![Console setup](docs/screenshot-console-setup.png)
 
 </details>
 
@@ -31,7 +31,7 @@ It is portable: one folder, nothing installed. CHD conversions are done by `chdm
 
 Everything in this section is by Xarishark and is not in the original project. **No keys are included or downloaded**; the conversions that need them read them from an emulator you already have (see [Keys](#keys-and-what-the-program-does-not-contain)).
 
-- **Console setup:** one window with a card per console that needs keys (Wii, PS3, PSP, PS Vita, PS4 fake packages, Switch). Each card has its own *Set up…* button, or you drop an emulator release onto it (its folder, program, `.zip`, `.7z`, AppImage or `.dmg`). The keys are found by fingerprint, checked and kept; the emulator is never run. Dolphin, DolphinTool and RPCS3 are no longer run for any conversion, and chdman is only needed for the formats that use it.
+- **Console setup:** one window with a row per console that needs keys (Wii, PS3, PSP, PS Vita, PS4 fake packages, Switch). Each row has its own *Set up* menu, or you drop an emulator release onto the window (its folder, program, `.zip`, `.7z`, AppImage or `.dmg`). The keys are found by fingerprint, checked and kept; the emulator is never run. Dolphin, DolphinTool and RPCS3 are no longer run for any conversion, and chdman is only needed for the formats that use it.
 - **PS4 and PS5 fake packages to a game folder or ZAR,** with no other tool: PS4 needs keys from your shadPS4 0.7.0 or older, the ShadPs4Plus PkgExtractor or SharpEmu; PS5 needs none. Retail packages are refused.
 - **PS3, PS4, PS5 and PS Vita game folders to ZAR,** named as decompilation and recompilation projects look for them (`CUSA12345.zar`, `-UPDATE.zar`, `-DLC-<label>.zar`), and back to folders. PS3 ZAR is experimental.
 - **PS Vita and PSP packages,** unpacked as pkg2zip does: a Vita game, patch or DLC to its NoNpDrm folder or a ZAR, its licence found by itself; a PSP game to its `EBOOT.PBP` folder or an ISO; a PS1 classic to its `EBOOT.PBP`.
@@ -51,8 +51,12 @@ Everything in this section is by Xarishark and is not in the original project. *
 - **A Linux AppImage:** one file with Python, Tk and chdman inside, so it runs on Bazzite, SteamOS and other systems where nothing can be installed. It keeps its settings next to itself and updates itself. See [Linux](#linux-experimental).
 - **Version numbers follow the original's:** the first three numbers are the original's version this fork is based on, and a fourth counts this fork's own releases on top of it: 2.1.1.1 is the original's 2.1.1 plus this fork's first release of its own, then 2.1.1.2 and so on. Once the original's next version is merged in, the count starts again on top of it: the first release with the original's 2.1.2 inside is 2.1.2.1. The updater reads this repository's releases and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2.1, so every one is offered. See [Versioning](#versioning).
 
-## Coming in the next release
+## What's new in 2.1.2.2
 
+This fork's second release on top of the original's 2.1.2: a simpler window, and a fix for Macs.
+
+- **Fix (macOS): the window no longer freezes when files are added.** It also no longer keeps the processor busy while it does nothing. Version 2.1.2.1 had this problem.
+- **Switch games become a NUP by default,** and NUP is first in the list, when the game itself is there and your keys open it. The same goes for the command line without `--to`: a script that counts on an XCI now needs `--to xci`. The right-click menu offers NUP too, and a Windows menu added earlier gets it by itself.
 - **The Status column says what is happening from the start:** instead of *Working…* for a long time, it names the step (*Checking the game*, *Checking update v6*, *Unpacking the game*, *Building NUP*, *Verifying*), and each step counts from 0 to 100%. Checking a Switch game before it is unpacked reads all of it, and now shows how far it is.
 - **A list that fits its window:** four columns with two lines per row instead of seven that were cut off. *Platform* also holds the size (and CD or DVD, where a console has both), and *Status* also holds the result: the sizes and time, or why it failed. Point at a cell that is still too long to read all of it.
 - **A simpler main window:** it shows only what fits the moment. With an empty list that is one large place to drop games; with games in it, where to save and *Start*; while it works, the progress and *Stop*; and afterwards how it went and *Open folder*. The banner, the *More* menu, the settings line under the list and the version buttons at the bottom are gone. What they held is in *Settings* (the theme on the *General* page; the versions, the support report and the log file on *Updates and about*), and *Verify CHD* is in the list's right-click menu. An update shows as a button at the top when there is one.
@@ -254,13 +258,13 @@ Windows 10/11, 64-bit (x64), or Windows 11 on ARM. Python is not needed. Setting
    The first line is only needed once: it allows the script to run as a program, which the right-click menu relies on. To start the program again later, run just the second line.
 4. If something it needs is missing, it says what and why, shows the exact install command, and asks. Type `y` and press Enter to install it, or just press Enter to skip it. (On SteamOS it only shows the command; use the AppImage there.)
 
-It needs `python3` with tkinter (the command line works without tkinter) and a `chdman` (for example the `mame-tools` package). Optional: `tkdnd` for drag and drop (2.9 or later; the 2.6 in Ubuntu 22.04 can't open files whose path has letters like é or 日), `python3-zstandard` for RVZ, ZSO, ZAR, NUP and the 3DS compressed formats. The Windows-only parts are replaced or switched off (your desktop's trash instead of the Recycle Bin, no chdman updater). Settings, the log and the right-click menu (a KDE Dolphin service menu, GNOME Files scripts and an "Open with" entry, all inside your own `~/.local/share`) work on Linux; see *More, What to install (and why)* in the app.
+It needs `python3` with tkinter (the command line works without tkinter) and a `chdman` (for example the `mame-tools` package). Optional: `tkdnd` for drag and drop (2.9 or later; the 2.6 in Ubuntu 22.04 can't open files whose path has letters like é or 日), `python3-zstandard` for RVZ, ZSO, ZAR, NUP and the 3DS compressed formats. The Windows-only parts are replaced or switched off (your desktop's trash instead of the Recycle Bin, no chdman updater). Settings, the log and the right-click menu (a KDE Dolphin service menu, GNOME Files scripts and an "Open with" entry, all inside your own `~/.local/share`) work on Linux; see *Settings, Updates and about, What to install* in the app.
 
 Files and folders are chosen in your desktop's own file window, through `kdialog` (KDE) or `zenity` (GNOME and others). Most desktops come with one of them; without either, a plain built-in one is used.
 
 I tested the source version on Ubuntu 24.04 under WSL2 and the AppImage on Bazzite. A user reports that on Arch Linux both the source version and the Windows exe under Wine work; I have not tested either there myself. Linux has **not** been tried on a Steam Deck or ARM64 Linux hardware, or in a real Dolphin, GNOME Files or Thunar right-click menu. Treat it as experimental and please report what you find.
 
-**macOS (beta):** run it from the source zip like on Linux (`./chd-manager.sh`, with your own Python with Tk and chdman). GitHub's automatic checks convert a few small made-up files with it on a Mac, from the command line; nobody has tried the window or a real game there yet.
+**macOS (beta):** run it from the source zip like on Linux (`./chd-manager.sh`, with your own Python with Tk and chdman). GitHub's automatic checks convert a few small made-up files with it on a Mac, and open and use the window by themselves; nobody has tried the window by hand or a real game there yet.
 
 ## Coming from CHD Manager?
 
@@ -478,8 +482,9 @@ This fork **follows the original project's version numbers** ([Game Format Conve
 | 2.1.1.3 | Its third |
 | 2.1.1.4 | Its fourth |
 | 2.1.2.1 | The original's 2.1.2 merged in, with everything above |
+| 2.1.2.2 | This fork's second release on top of 2.1.2 |
 
-Releases are tagged `v` and the version (`v2.1.1.1`). The built-in updater only reads **this repository's** releases, never the original's, and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2.1, so every release of this fork is offered to an installed copy. A version written with a fourth number of 0 (2.1.1.0) is the same as 2.1.1. The version you have is shown in the window's title, on the program's version button and on the *About* page of the settings.
+Releases are tagged `v` and the version (`v2.1.1.1`). The built-in updater only reads **this repository's** releases, never the original's, and orders them 2.1.1 < 2.1.1.1 < 2.1.1.2 < 2.1.2.1 < 2.1.2.2, so every release of this fork is offered to an installed copy. A version written with a fourth number of 0 (2.1.1.0) is the same as 2.1.1. The version you have is shown in the window's title and on the *Updates and about* page of the settings.
 
 ## How releases are made
 
