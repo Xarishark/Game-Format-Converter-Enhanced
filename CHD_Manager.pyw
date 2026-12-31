@@ -396,15 +396,54 @@ def ver_to_int(s):
     return int(digits) if digits else 0
 
 
-def http_get(url, timeout=30):
-    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VER}"})
+def http_get(url, timeout=30, method="GET"):
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VER}"}, method=method)
     return urllib.request.urlopen(req, timeout=timeout)
+
+
+def api_refused(e):
+    """True when GitHub's API turned a request down for its quota: 60 an hour without an account, shared by everything behind one internet address."""
+    return isinstance(e, urllib.error.HTTPError) and e.code in (403, 429)
+
+
+def public_release(repo):
+    """The latest release read from github.com's own page, which has no API quota -> (repo as it is called now, tag, page address, page HTML)."""
+    with http_get(f"https://github.com/{repo}/releases/latest") as r:       # it forwards to .../releases/tag/<tag>
+        page, text = r.geturl(), r.read().decode("utf-8", "replace")
+    m = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)/releases/tag/([^/?#]+)", page)
+    if not m:
+        raise RuntimeError(f"no release was found on github.com/{repo}")
+    return m.group(1), m.group(2), page, text
+
+
+def public_asset(repo, tag, name):
+    """A release file as the API describes it, but without its size (see remote_size)."""
+    return {"name": name, "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{name}", "size": 0}
+
+
+def remote_size(url):
+    with http_get(url, method="HEAD") as r:
+        return int(r.headers.get("Content-Length") or 0)
+
+
+def public_mame_release():
+    """The parts of the API's answer that fetch_latest needs, from github.com and the release's SHA256SUMS."""
+    repo, tag, _, _ = public_release("mamedev/mame")
+    sums = public_asset(repo, tag, "SHA256SUMS")
+    with http_get(sums["browser_download_url"]) as r:
+        names = re.findall(r"^[0-9a-fA-F]{64}\s+\*?(\S+)\s*$", r.read().decode("utf-8", "replace"), re.M)
+    return {"tag_name": tag, "assets": [public_asset(repo, tag, n) for n in names] + [sums]}
 
 
 def fetch_latest():
     """Latest official MAME release -> dict(tag, num, exe=(name,url,size), sums_url)."""
-    with http_get(RELEASE_API) as r:
-        data = json.loads(r.read().decode("utf-8"))
+    try:
+        with http_get(RELEASE_API) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if not api_refused(e):
+            raise
+        data = public_mame_release()
     arch = "arm64" if "ARM" in platform.machine().upper() else "(?:x64|64bit)"   # MAME renamed 64bit -> x64 in 0.281
     exe, sums = None, None
     for a in data.get("assets", []):
@@ -419,6 +458,8 @@ def fetch_latest():
     for url in (exe[1], sums):
         if not url.startswith("https://github.com/mamedev/mame/"):
             raise RuntimeError("Unexpected download address: " + url)
+    if not exe[2]:
+        exe = (exe[0], exe[1], remote_size(exe[1]))
     return {"tag": data["tag_name"], "num": ver_to_int(data["tag_name"]), "exe": exe, "sums": sums}
 
 
@@ -891,6 +932,20 @@ def release_notes_lines(body):
     return out
 
 
+def public_app_release():
+    """The API's answer for this program's latest release, from github.com: the files and checksums from the release page, the notes from the
+    repository at that tag (left empty if they can't be read: the update itself doesn't need them)."""
+    repo, tag, page, text = public_release(APP_REPO)
+    sums = dict((n, h) for h, n in re.findall(r"\b([0-9a-fA-F]{64})\s+\*?(Game-Format-Converter-[\w.-]+)", text))
+    try:
+        with http_get(f"https://raw.githubusercontent.com/{repo}/{tag}/docs/releases/{tag.lstrip('v')}.md") as r:
+            notes = r.read().decode("utf-8", "replace")
+    except OSError:
+        notes = ""
+    body = notes.rstrip() + "\n\n## Checksums (SHA-256)\n" + "\n".join(f"{h}  {n}" for n, h in sums.items())
+    return {"tag_name": tag, "html_url": page, "body": body, "assets": [public_asset(repo, tag, n) for n in sums]}
+
+
 def fetch_app_release():
     """Latest Game Format Converter Enhanced release -> dict(tag, name, url, size, sha, page, notes, kind)."""
     try:
@@ -899,8 +954,13 @@ def fetch_app_release():
     except urllib.error.HTTPError as e:
         if e.code == 404:                                   # GitHub's answer for a repo with no release yet
             raise RuntimeError(f"no release has been published on github.com/{APP_REPO} yet") from None
-        raise
-    return parse_app_release(data, app_asset_kind())
+        if not api_refused(e):
+            raise
+        data = public_app_release()
+    info = parse_app_release(data, app_asset_kind())
+    if info["url"] and not info["size"]:
+        info["size"] = remote_size(info["url"])
+    return info
 
 
 def stage_app_update(info, dest_dir, progress=None):
